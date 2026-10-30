@@ -7,6 +7,12 @@ import pandas as pd
 from .preparation import FrozenEncoder
 from .progress import phase,PredictionProgress,current_progress
 
+CORRECTION_BASES={
+    'CatBoostCorrection':'analogs',
+    'AAKR+CatBoostCorrection':'AAKR',
+    'MSET+CatBoostCorrection':'MSET',
+}
+
 
 def snapshot_model(model):
     """Copy mutable pipeline state, retaining immutable fitted CatBoost estimators.
@@ -147,11 +153,13 @@ class NormalModel:
                 sensor_mode=getattr(self,'sensor_input_mode',None)
                 all_other=sensor_mode=='all_other'
                 classic=sensor_mode=='all'
+                conditional=sensor_mode=='correction_inputs_only'
                 p=y.shape[1]
-                nb=np.array([[i for i in range(p) if i!=j] for j in range(p)],dtype=np.int32).reshape(p,max(0,p-1)) if all_other else None
+                nb=(np.empty((p,0),dtype=np.int32) if conditional else
+                    np.array([[i for i in range(p) if i!=j] for j in range(p)],dtype=np.int32).reshape(p,max(0,p-1)) if all_other else None)
                 self.kernel = klass(memory=self.cfg['memory_rows'], neighbors=max(0,p-1) if all_other else min(10,max(0,p-1)),
-                    mode=sensor_mode if (all_other or classic) else 'per_sensor',robust=not (all_other or classic),
-                    linear=not classic,seed=self.cfg['seed'])
+                    mode=sensor_mode if (all_other or classic) else 'per_sensor',robust=not (all_other or classic or conditional),
+                    linear=not (classic or conditional),seed=self.cfg['seed'])
                 if classic and self.method=='MSET':
                     self.kernel.full_memory=True;self.kernel.lam=0.
                 self.kernel.fit(y, c, np.empty((len(c), 0)),nb=nb)
@@ -511,8 +519,7 @@ class RelatedModel:
             raise ValueError(f'Related inputs for {target} must exclude the target')
         return f[keep+['sensor::'+c for c in siblings]]
 
-    def fit_initial(self, features, targets):
-        self.targets = list(targets)
+    def _select_related(self, features, targets):
         from .config import DEFAULTS
         policy={**DEFAULTS['related_policy'],**self.cfg.get('related_policy',{})}
         available={c.removeprefix('sensor::') for c in features if c.startswith('sensor::')}
@@ -538,7 +545,17 @@ class RelatedModel:
             for sibling in chosen:
                 self.related_diagnostics.append(dict(target=target,input=sibling,source=source,
                     correlation=float(correlations.loc[target,sibling]) if correlations is not None and sibling in correlations else np.nan))
-        self.members = {c: NormalModel('CatBoost', self.cfg).fit_initial(self._inputs(features, c), targets[[c]]) for c in targets}
+
+    def _new_member(self):
+        return NormalModel('CatBoost',self.cfg)
+
+    def fit_initial(self, features, targets):
+        self.targets=list(targets)
+        self._select_related(features,targets)
+        self.members={}
+        for number,c in enumerate(self.targets,1):
+            with phase(f'{self.method}: цель {number}/{len(self.targets)} «{c}»'):
+                self.members[c]=self._new_member().fit_initial(self._inputs(features,c),targets[[c]])
         self.scale = np.array([self.members[c].scale[0] for c in targets])
         self.memory_f = features.iloc[balanced_rows(features, self.cfg['memory_rows'])].copy()
         self.memory_y = targets.reindex(self.memory_f.index)
@@ -568,12 +585,38 @@ class RelatedModel:
     candidate = NormalModel.candidate
 
 
+class CorrectionKernelBase(NormalModel):
+    """Conditional kernel regression: measured outputs never enter similarities.
+
+    MSET uses the existing regularized local solver (20 dictionary vectors),
+    avoiding one dense full-memory inverse per output in a related chain.
+    """
+    sensor_input_mode='correction_inputs_only'
+
+    def fit_initial(self,features,targets):
+        super().fit_initial(features,targets)
+        from sklearn.neighbors import NearestNeighbors
+        self.nn=NearestNeighbors(n_neighbors=min(self.cfg['neighbors'],len(self.memory_f))).fit(self.encoder.numeric(self.memory_f))
+        return self
+
+    def expected(self,features,actual,**kwargs):
+        dummy=pd.DataFrame(np.nan,index=features.index,columns=self.targets)
+        return super().expected(features,dummy,**kwargs)
+
+
+def correction_reference(method,cfg):
+    if method=='analogs':return NormalModel('analogs',cfg)
+    if method in ('AAKR','MSET'):return CorrectionKernelBase(method,cfg)
+    raise ValueError('Unknown correction base: '+str(method))
+
+
 class AnalogCorrection:
     """CatBoost predicts out-of-sample analog bias, never the current observed error."""
     method = 'CatBoostCorrection'
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, base_method='analogs'):
         self.cfg, self.updates = cfg, 0
+        self.base_method=base_method
 
     def _correction_inputs(self, features):
         dummy = pd.DataFrame(np.nan, index=features.index, columns=self.targets)
@@ -592,7 +635,7 @@ class AnalogCorrection:
         if np.sum(~first) < self.cfg['min_sensor_rows']:
             raise ValueError('Insufficient out-of-sample healthy analog residuals')
         self.targets = list(targets)
-        self.base = NormalModel('analogs',self.cfg).fit_initial(features.loc[first],targets.loc[first])
+        self.base = correction_reference(self.base_method,self.cfg).fit_initial(features.loc[first],targets.loc[first])
         self.centers=self.base.centers.copy()
         cf, med = self._correction_inputs(features.loc[~first])
         self.correction = NormalModel('CatBoost',self.cfg).fit_initial(cf,targets.loc[~first]-med)
@@ -629,6 +672,108 @@ class AnalogCorrection:
         return self.correction.tree_counts()
 
     candidate = NormalModel.candidate
+
+
+class RelatedAnalogCorrection(AnalogCorrection):
+    """One output; deferred bootstrap and strictly later correction examples."""
+    def __init__(self,cfg,selection_end,base_method='analogs'):
+        super().__init__(deepcopy(cfg),base_method)
+        self.selection_end=pd.Timestamp(selection_end)
+
+    def fit_initial(self,features,targets):
+        if len(targets.columns)!=1:raise ValueError('Related correction requires one output per chain')
+        self.targets=list(targets);self.input_columns=list(features)
+        if 'sensor::'+self.targets[0] in features:
+            raise ValueError('Own current sensor cannot enter an analog/correction chain')
+        self.base=None;self.correction=None
+        finite=targets.replace([np.inf,-np.inf],np.nan)
+        self.centers=finite.median().fillna(0).to_numpy(float)
+        self.scale=finite.std().fillna(0).clip(lower=1e-3).to_numpy(float)
+        rules=json.loads(Path(self.cfg['sensor_rules']).read_text(encoding='utf-8')) if Path(self.cfg['sensor_rules']).exists() else {}
+        rule={**rules.get('defaults',{}),**rules.get('sensors',{}).get(self.targets[0],{})}
+        self.floor=np.maximum(self.scale*.1,max(float(rule.get('scale_floor',0)),float(rule.get('resolution',0))))
+        self.engineering_floor=self.floor.copy()
+        self.pending_f=features.iloc[:0].copy();self.pending_y=finite.iloc[:0].copy()
+        self.bootstrap_audit=dict(status='waiting_for_measurements',base_rows=0,correction_rows=0)
+        self._bootstrap(features,finite)
+        return self
+
+    def _bootstrap(self,features,targets):
+        observed=np.isfinite(targets[self.targets[0]])
+        f=pd.concat([self.pending_f,features.loc[observed]]).sort_index(kind='stable')
+        y=pd.concat([self.pending_y,targets.loc[observed]]).reindex(f.index)
+        keep=~f.index.duplicated(keep='last');f=f.loc[keep];y=y.loc[keep]
+        times=f.index.get_level_values(0);minimum=self.cfg['min_sensor_rows'];n=len(f)
+        boundaries=np.flatnonzero(np.asarray(times[1:]!=times[:-1]))+1
+        choices=boundaries[(boundaries>=minimum)&(n-boundaries>=minimum)]
+        choices=np.array([k for k in choices if times[k]>=self.selection_end],dtype=int)
+        if len(choices):
+            split=int(choices[np.argmin(abs(choices-.7*n))])
+            self.base=correction_reference(getattr(self,'base_method','analogs'),self.cfg).fit_initial(f.iloc[:split],y.iloc[:split])
+            cf,med=self._correction_inputs(f.iloc[split:])
+            self.correction=NormalModel('CatBoost',self.cfg).fit_initial(cf,y.iloc[split:]-med)
+            self.centers=self.base.centers.copy();self.scale=self.base.scale.copy()
+            self.floor=self.base.floor.copy();self.engineering_floor=self.base.engineering_floor.copy()
+            self.bootstrap_audit=dict(status='trained',base_rows=split,correction_rows=n-split,
+                base_last_time=str(times[split-1]),correction_first_time=str(times[split]),
+                selection_end=str(self.selection_end))
+            rows=balanced_rows(f,self.cfg['memory_rows'])
+            self.memory_f,self.memory_y=f.iloc[rows].copy(),y.iloc[rows].copy()
+            self.pending_f=f.iloc[:0].copy();self.pending_y=y.iloc[:0].copy()
+        else:
+            limit=max(2*minimum,int(np.ceil(minimum/.3))+1)
+            self.pending_f=f.tail(limit).copy();self.pending_y=y.reindex(self.pending_f.index).copy()
+            self.bootstrap_audit=dict(status='waiting_for_measurements',observed_rows=n,
+                buffered_rows=len(self.pending_f),required_each_partition=minimum,
+                selection_end=str(self.selection_end))
+
+    def update(self,features,targets):
+        if list(features)!=self.input_columns or list(targets)!=self.targets:
+            raise ValueError('Schema changed: related correction cannot reinterpret old inputs')
+        if not len(features):return self
+        targets=targets.replace([np.inf,-np.inf],np.nan)
+        if self.base is None:
+            self._bootstrap(features,targets)
+            self.updates+=1
+        else:
+            observed=targets[self.targets[0]].notna()
+            if observed.any():super().update(features.loc[observed],targets.loc[observed])
+        return self
+
+    def expected(self,features,actual):
+        if self.base is None or not len(features):
+            empty=pd.DataFrame(np.nan,index=features.index,columns=self.targets)
+            return empty,empty.copy()
+        return super().expected(features,actual)
+
+    def tree_counts(self):
+        return super().tree_counts() if self.correction is not None else {c:0 for c in self.targets}
+
+
+class RelatedCorrectionModel(RelatedModel):
+    """Independent analog/correction chains with frozen, self-free sibling inputs."""
+    def __init__(self,cfg,related,base_method='analogs'):
+        super().__init__(cfg,related)
+        self.base_method=base_method
+        self.method=('CatBoostCorrection' if base_method=='analogs' else base_method+'+CatBoostCorrection')+'-related'
+
+    def _select_related(self,features,targets):
+        times=features.index.get_level_values(0)
+        self.selection_end=pd.Timestamp(times[min(len(times)-1,int(len(times)*.7))])
+        first=times<self.selection_end
+        super()._select_related(features.loc[first],targets.loc[first])
+        for row in self.related_diagnostics:row['selection_end']=str(self.selection_end)
+
+    def _new_member(self):
+        return RelatedAnalogCorrection(self.cfg,self.selection_end,getattr(self,'base_method','analogs'))
+
+    def update(self,features,targets):
+        super().update(features,targets)
+        self.scale=np.array([self.members[c].scale[0] for c in self.targets])
+        return self
+
+    def target_availability(self):
+        return [dict(sensor=c,**self.members[c].bootstrap_audit) for c in self.targets]
 
 
 class MultiTargetModel(NormalModel):

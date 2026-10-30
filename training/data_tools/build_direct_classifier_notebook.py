@@ -55,6 +55,12 @@ for p in (TRAINING_DIR, TRAINING_DIR/"lib"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 from notebook_reports import notebook_config
+# Refresh preparation code if another notebook already imported it in this kernel.
+import importlib
+for name in ("monitoring_v3.input_grid", "monitoring_v3.preparation",
+             "monitoring_v3.regime_evidence", "monitoring_v3.event_registry",
+             "monitoring_v3.data", "classifier_export"):
+    importlib.reload(importlib.import_module(name))
 from monitoring_v3.data import load_sources
 print("Папка проекта:", TRAINING_DIR)
 ''','direct-bootstrap')

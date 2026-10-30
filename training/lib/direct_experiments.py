@@ -212,6 +212,8 @@ def rolling_direct_folds(contexts,cfg,rolling):
 def run_direct_suite(contexts,cfg,options,entries,methods,variants,horizons,rolling,root,max_mb=2048,progress=print):
     """Only one active feature matrix, horizon label frame, and fitted model in RAM."""
     import joblib
+    from classifier_export import ensure_preparation
+    ensure_preparation(contexts,cfg)
     root=Path(root);root.mkdir(parents=True,exist_ok=True)
     marker=root/'evaluation_v3.json'
     if not marker.exists():

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import uuid
+from copy import deepcopy
 import numpy as np
 import pandas as pd
 
@@ -26,7 +27,34 @@ def _json(path,value):
     Path(path).write_text(json.dumps(_plain(value),ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
 
 
+def ensure_preparation(contexts,cfg):
+    """Recover legacy notebook provenance only after reproducing its actual inputs."""
+    missing={u:c for u,c in contexts.items()
+             if 'preparation_rules' not in c or 'preparation_config' not in c}
+    if not missing:return
+    from monitoring_v3.data import read_rules
+    from monitoring_v3.preparation import clean,regimes
+    from monitoring_v3.regime_evidence import evidence_features
+    rules=read_rules(cfg['sensor_rules'])
+    preparation={k:deepcopy(cfg[k]) for k in ('step','startup_hours','load_hold_hours','regime_policy')}
+    for unit,c in missing.items():
+        checked=[s for s,r in c['roles'].items() if r in ('target','load','condition')]
+        cleaned,flags,changes=clean(c['frame'],checked,rules,cfg['step'])
+        mode=regimes(cleaned[c['load']],c['threshold'],cfg,evidence_features(cleaned,c['regime_spec']))
+        matches=cleaned.equals(c['cleaned']) and mode.equals(c['regime'])
+        del cleaned,flags,changes,mode
+        if not matches:
+            raise ValueError(f'{unit}: текущие настройки дают другую подготовку. '
+                'Повторите раздел 2 (подготовка источников), затем разделы 3–6. '
+                'Ранее сохранённые модели не удалены.')
+    for c in missing.values():
+        c['preparation_rules']=deepcopy(rules)
+        c['preparation_config']=deepcopy(preparation)
+    print('Настройки подготовки восстановлены; совпадение данных проверено: '+', '.join(missing),flush=True)
+
+
 def freeze_preparation(contexts,cfg):
+    ensure_preparation(contexts,cfg)
     units={}
     for unit,c in contexts.items():
         units[unit]=dict(roles=c['roles'],aliases=c.get('aliases',{}),declared_units=c.get('declared_units',{}),

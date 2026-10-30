@@ -14,6 +14,7 @@ from .pipeline import score_context,scoring_context
 from .preparation import regimes
 from .alarm_scores import alarm_stream,view_policy
 from .checkpoint_cache import STATE_CONTRACT
+from .models import CORRECTION_BASES
 
 EXPORT_VERSION='monitoring-3.2'
 
@@ -98,6 +99,11 @@ def load(folder=None):
                     group=spec['group'], cond_spec=dict(mills={}),
                     training_update='incremental', calibration_strategy='current_version_heldout',
                     label_status='causes require reviewed episodes')
+    if spec['method'] in CORRECTION_BASES:
+        metadata['correction_base']=CORRECTION_BASES[spec['method']]
+        metadata['correction_inputs']='conditions_and_selected_siblings_without_self' if spec['variant']=='related' else 'conditions'
+        if CORRECTION_BASES[spec['method']]=='MSET':
+            metadata['correction_kernel']=dict(solver='local_regularized',neighbors=20,ridge=1.,linear=False)
     if fingerprint is not None:
         metadata['checkpoint_fingerprint']=fingerprint
     (folder/'config.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')

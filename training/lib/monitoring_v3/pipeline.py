@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from .config import load
 from .data import load_sources, healthy, read_rules
-from .models import NormalModel, RelatedModel, RelatedKernelModel, AnalogCorrection, MultiTargetModel, balanced_rows, snapshot_model,operating_support
+from .models import NormalModel, RelatedModel, RelatedKernelModel, RelatedCorrectionModel, AnalogCorrection, MultiTargetModel, balanced_rows, snapshot_model,operating_support,CORRECTION_BASES
 from .alarm_scores import sensor_scale, score_views, calibrate_threshold, alarm_stream, evaluate,view_policy
 from .progress import Progress
 from .artifacts import export_ready, publish_export, record_export
@@ -110,11 +110,13 @@ def experiments(cfg):
                 targets = donors if scenario == 'local' else [u for u in members if u not in donors] if scenario == 'transfer' else members
                 if not targets:
                     continue
-                for method in cfg['models']:
+                methods=list(dict.fromkeys(m for chosen in cfg['models']
+                    for m in (CORRECTION_BASES if chosen=='CatBoostCorrection' else (chosen,))))
+                for method in methods:
                     for variant in cfg['feature_sets']:
                         if variant == 'forecast' and method != 'CatBoost':
                             continue
-                        if variant == 'related' and method not in ('CatBoost','AAKR','MSET'):
+                        if variant == 'related' and method not in ('CatBoost','AAKR','MSET') and method not in CORRECTION_BASES:
                             continue
                         for horizon in (cfg['horizons'] if variant == 'forecast' else [0]):
                             yield dict(group=group, scenario=scenario, sources=donors, recipients=targets,
@@ -213,8 +215,9 @@ def update_at(contexts, spec, cutoff, cfg, previous=None, progress=None):
     cal_start=times[cal].min()
     if previous is None:
         model = (RelatedKernelModel(spec['method'],cfg) if spec['variant']=='related' and spec['method'] in ('AAKR','MSET') else
+                 RelatedCorrectionModel(cfg,cfg['related_inputs'],CORRECTION_BASES[spec['method']]) if spec['variant']=='related' and spec['method'] in CORRECTION_BASES else
                  RelatedModel(cfg, cfg['related_inputs']) if spec['variant'] == 'related' else
-                 AnalogCorrection(cfg) if spec['method'] == 'CatBoostCorrection' else
+                 AnalogCorrection(cfg,CORRECTION_BASES[spec['method']]) if spec['method'] in CORRECTION_BASES else
                  MultiTargetModel(spec['method'],cfg) if spec['method'] == 'CatBoostMulti' else NormalModel(spec['method'], cfg))
         with phase(f'первоначальное обучение: {int(train.sum())} строк, {len(y.columns)} целей'):
             model.fit_initial(f.loc[train], y.loc[train])

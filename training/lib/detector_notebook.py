@@ -89,7 +89,7 @@ def preparation_report(contexts,issues,cfg):
                                     'missing_fraction':x.isna().mean().to_numpy()})
                 preview=y.index[y.notna().any(axis=1)][:5]
                 part+=details(f'{variant}, горизонт {horizon} ч: {x.shape[1]} входных признаков; {y.shape[1]} целей',
-                    '<p>Для CatBoost/related это общий набор кандидатов: собственный датчик исключается из входов его модели. '
+                    '<p>Для CatBoost и CatBoostCorrection/related это общий набор кандидатов: собственный датчик исключается из входов его модели. '
                     'В pooled/transfer набор дополнительно согласуется между котлами.</p>'+
                     table('Все признаки',names)+table('Пример X: первые допустимые строки',x.loc[preview].reset_index())+
                     table('Пример y для этих же строк',y.loc[preview].reset_index()))
@@ -105,8 +105,10 @@ def preparation_report(contexts,issues,cfg):
                 f'Полных векторов до разделения на норму/обучение: {int(complete.sum())} из {len(complete)}. '
                 f'Полных допущенных нормальных векторов до first_test: {admitted_complete}. '
                 'Вычисляемые режимные признаки не входят. Пропущенные значения не подставляются.</p>'+
-                table('Состав вектора',pd.DataFrame({'channel':list(x)+list(y),
-                    'role':['condition/state']*len(x)+['target']*len(y)})))
+                table('Состав вектора',pd.DataFrame(
+                    [dict(channel=s,role=c['roles'].get(s,'condition/state')) for s in x.columns]+
+                    [dict(channel=s,role='target') for s in y.columns],
+                    columns=['channel','role'])))
         part+=figure_html(plot_preparation(c),root/unit/'preparation.png')
         body+=details(unit+' · подготовка данных',part)
     event_frame=pd.concat(events,ignore_index=True) if events else pd.DataFrame()
@@ -343,7 +345,8 @@ def render_detector_results(cfg,contexts,options=None):
             from monitoring_v3.pipeline import align_contexts,transfer_preparation
             members=list(dict.fromkeys(item['spec']['sources']+item['spec']['recipients']))
             c=transfer_preparation(align_contexts(contexts,members),item['spec'],cfg)[item['unit']]
-        title=item['method']+' · '+item['unit']+' · '+item['variant']+' · '+item['scenario']
+        method_title=item['method']+(' (база analogs)' if item['method']=='CatBoostCorrection' else '')
+        title=method_title+' · '+item['unit']+' · '+item['variant']+' · '+item['scenario']
         part='<p><b>'+escape(title)+'</b></p>'
         model_dir=directory/'model'
         if all((model_dir/name).is_file() for name in ('state.joblib','config.json','manifest.json')):

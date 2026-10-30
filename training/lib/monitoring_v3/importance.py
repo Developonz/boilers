@@ -31,7 +31,7 @@ def regressor_importance(model):
     threads=model.cfg['threads'];parts=[]
     if hasattr(model,'members'):
         parts=[regressor_importance(m) for m in model.members.values()]
-    elif hasattr(model,'correction'):
+    elif hasattr(model,'correction') and model.correction is not None:
         parts=[regressor_importance(model.correction)]
     elif hasattr(model,'shared'):
         parts=[_safe_native(model.shared,'__shared_targets__',threads)] if model.shared is not None else []

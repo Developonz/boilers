@@ -49,6 +49,10 @@ def signatures(contexts,cutoff,cfg,spec):
     state_description=dict(contract=STATE_CONTRACT,cfg=semantic_config(cfg),spec=spec)
     if spec['variant']=='related' and spec['method'] in ('AAKR','MSET'):
         state_description['kernel_related_contract']='classical_all_pinv_complete_v2'
+    if spec['variant']=='related' and spec['method'] in ('CatBoostCorrection','AAKR+CatBoostCorrection','MSET+CatBoostCorrection'):
+        state_description['correction_related_contract']='self_free_temporal_chains_v1'
+    if spec['method'] in ('AAKR+CatBoostCorrection','MSET+CatBoostCorrection'):
+        state_description['correction_base_contract']='conditional_kernel_local_mset_v1'
     state=hashlib.sha256(json.dumps(state_description,sort_keys=True,ensure_ascii=False).encode())
     for chunk in _data_chunks(contexts,cutoff,cfg,spec):
         implementation.update(chunk);state.update(chunk)

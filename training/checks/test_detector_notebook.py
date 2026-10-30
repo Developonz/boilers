@@ -22,6 +22,26 @@ import detector_notebook as DR
 
 
 class DetectorNotebookTests(unittest.TestCase):
+    def test_preparation_report_classical_vector_uses_channels_not_hour_count(self):
+        import matplotlib
+        matplotlib.use('Agg')
+        from monitoring_v3.pipeline import dataset
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg=load(overrides={**fixture(tmp),'feature_sets':['related'],'models':['AAKR','MSET']})
+            contexts,issues=load_sources(cfg)
+            captured={};original=DR.table
+            def capture(title,frame,opened=False):
+                if title=='Состав вектора':captured[title]=frame.copy()
+                return original(title,frame,opened)
+            with patch.object(DR,'show_html'),patch.object(DR,'table',side_effect=capture):
+                summary=DR.preparation_report(contexts,issues,cfg)
+            self.assertEqual(len(summary),1)
+            c=contexts['К-1'];x,y=dataset(c,'related',0,cfg,method='AAKR')
+            vector=captured['Состав вектора']
+            self.assertNotEqual(len(x),len(x.columns))
+            self.assertEqual(vector.channel.tolist(),list(x.columns)+list(y.columns))
+            self.assertEqual(vector.role.tolist(),[c['roles'][s] for s in x.columns]+['target']*len(y.columns))
+
     def test_classifier_inspection_reads_only_saved_test_scores(self):
         import matplotlib
         matplotlib.use('Agg')

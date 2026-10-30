@@ -12,9 +12,36 @@ BACKEND=next(p for p in (ROOT.parent/'backend',ROOT.parent/'dashboard/backend',R
 sys.path[:0]=[str(ROOT/'lib'),str(ROOT/'checks'),str(BACKEND)]
 from test_direct_risk import context
 from direct_risk import direct_options,direct_dataset,direct_fit,direct_features,direct_native
-from classifier_export import export_classifier,export_direct_suite
+from classifier_export import export_classifier,export_direct_suite,freeze_preparation
 from classifier_service import ClassifierService,_load
 from catboost import Pool
+
+
+class PreparationCompatibilityTests(unittest.TestCase):
+    def test_legacy_context_recovers_only_matching_preparation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            c,cfg=context(120)
+            expected=deepcopy(c['preparation_config'])
+            c.pop('preparation_rules');c.pop('preparation_config')
+            cfg['sensor_rules']=str(Path(temp)/'rules.json')
+            Path(cfg['sensor_rules']).write_text('{}')
+            original=c['cleaned'].copy()
+            with redirect_stdout(io.StringIO()):frozen=freeze_preparation({'К-1':c},cfg)
+            self.assertEqual(frozen['preparation'],expected)
+            self.assertEqual(frozen['sensor_rules'],{})
+            pd.testing.assert_frame_equal(c['cleaned'],original)
+            cfg['regime_policy']['unrelated_test']=True
+            self.assertNotIn('unrelated_test',c['preparation_config']['regime_policy'])
+
+    def test_changed_rules_do_not_get_attached_to_old_data(self):
+        with tempfile.TemporaryDirectory() as temp:
+            c,cfg=context(120)
+            c.pop('preparation_rules');c.pop('preparation_config')
+            cfg['sensor_rules']=str(Path(temp)/'rules.json')
+            Path(cfg['sensor_rules']).write_text('{"sensors":{"temperature":{"max":0}}}')
+            with self.assertRaisesRegex(ValueError,'другую подготовку'):
+                freeze_preparation({'К-1':c},cfg)
+            self.assertNotIn('preparation_rules',c)
 
 
 class ClassifierDeploymentTests(unittest.TestCase):
