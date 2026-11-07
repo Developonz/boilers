@@ -47,12 +47,13 @@ def plot_timeline(directory, view='mean::instant', budget=1., start=None, end=No
     if d.empty:
         raise ValueError('No timeline rows in this interval')
     fig,axes=plt.subplots(3,1,figsize=(15,9),sharex=True,gridspec_kw={'height_ratios':[3,1,2]})
-    axes[0].plot(d.index,d.ratio,linewidth=.7,label='Отклонение / порог')
-    axes[0].axhline(1,color='red',linestyle='--',label='Порог тревоги')
+    axes[0].plot(d.index,d.smoothed,linewidth=.7,label='Сглаженное отклонение')
+    threshold=d['threshold'] if 'threshold' in d else d['threshold_budget_'+str(float(budget))]
+    axes[0].step(d.index,threshold.where(np.isfinite(threshold)),where='post',color='red',linestyle='--',label='Порог тревоги')
     axes[0].fill_between(d.index,0,1,where=d.active.fillna(False).to_numpy(bool),
                          transform=axes[0].get_xaxis_transform(),color='red',alpha=.12,label='Подтверждённая тревога')
     notice=d.loc[d.notification.fillna(False)]
-    axes[0].scatter(notice.index,notice.ratio,color='red',s=18,label='Уведомление',zorder=3)
+    axes[0].scatter(notice.index,notice.smoothed,color='red',s=18,label='Уведомление',zorder=3)
     axes[0].set_yscale('symlog',linthresh=1)
     axes[0].set_title(f'{directory.name} · {directory.parent.name} · {view} · бюджет {budget}/720 ч')
     axes[0].legend(loc='upper left',fontsize=8)

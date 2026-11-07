@@ -166,7 +166,7 @@ def load_timeline(item,view,budget,cfg,context):
                 old_cfg=getattr(saved_state['state']['model'],'cfg',{})
                 del saved_state
             if token is None or semantic_config(old_cfg)!=semantic_config(cfg):continue
-            expected=score_fingerprint(context,end,token)
+            expected=score_fingerprint(context,end,token,value.get('threshold_token'))
             if value.get('fingerprint')==expected:month=value;break
         if month is None:continue
         scores=month['month']['views'].get(view)
@@ -179,10 +179,13 @@ def load_timeline(item,view,budget,cfg,context):
     threshold='threshold_budget_'+str(float(budget))
     if threshold not in d:raise ValueError('Нет сохранённого порога '+threshold)
     d['ratio']=d.smoothed/d[threshold].where(np.isfinite(d[threshold]))
+    d['threshold']=d[threshold]
+    if 'threshold_status_budget_'+str(float(budget)) in d:d['threshold_status']=d['threshold_status_budget_'+str(float(budget))]
     stream,_=alarm_stream(d.ratio,view_policy(cfg,view))
     d['active']=stream.active;d['notification']=stream.notification
     d['eligible']=context['eligible'].reindex(ix).fillna(False)
-    d['background_eligible']=context['frame']['Состояние'].reindex(ix).eq('Работа')
+    from monitoring_v3.journal_policy import background_mask
+    d['background_eligible']=background_mask(context,cfg).reindex(ix).fillna(False)
     d['load_observed']=context['cleaned'][context['load']].reindex(ix).notna()
     return d,True
 
@@ -216,18 +219,18 @@ def timeline_figure(timeline,context,cfg,title,start,end,budget=None):
     if d.empty:
         axes[0].text(.5,.5,'В выбранном периоде ещё нет результатов',ha='center',transform=axes[0].transAxes)
         return fig
-    axes[0].plot(d.index,d.ratio,lw=.7,label='Отклонение / действующий порог')
-    axes[0].axhline(1,color='red',ls='--',label='Порог тревоги')
+    key='threshold_budget_'+str(float(budget if budget is not None else cfg['alarm_budget']))
+    threshold=d[key] if key in d else d['smoothed'].div(d.ratio).replace([np.inf,-np.inf],np.nan)
+    axes[0].plot(d.index,d.smoothed,lw=.7,label='Сглаженное отклонение')
+    axes[0].step(d.index,threshold.where(np.isfinite(threshold)),where='post',lw=1,color='red',ls='--',label='Фактический порог этой схемы')
     active=d.active.fillna(False).to_numpy(bool)
     axes[0].fill_between(d.index,0,1,where=active,transform=axes[0].get_xaxis_transform(),color='red',alpha=.12,label='Тревога')
     notices=d.loc[d.notification.fillna(False)]
-    axes[0].scatter(notices.index,notices.ratio,s=12,color='red',label='Уведомление')
-    axes[0].set_yscale('symlog',linthresh=1);axes[0].set_ylabel('Отклонение / порог');axes[0].set_title(title)
-    key='threshold_budget_'+str(float(budget if budget is not None else cfg['alarm_budget']))
-    threshold=d[key] if key in d else d['smoothed'].div(d.ratio).replace([np.inf,-np.inf],np.nan)
-    axes[1].plot(d.index,d.smoothed,lw=.7,label='Сглаженное отклонение')
-    axes[1].plot(d.index,threshold,lw=1,color='red',ls='--',label='Фактический порог этой схемы')
-    axes[1].set_yscale('symlog',linthresh=1);axes[1].set_ylabel('Балл')
+    axes[0].scatter(notices.index,notices.smoothed,s=12,color='red',label='Уведомление')
+    axes[0].set_yscale('symlog',linthresh=1);axes[0].set_ylabel('Балл отклонения');axes[0].set_title(title)
+    axes[1].plot(d.index,d.ratio,lw=.7,label='Отклонение / действующий порог')
+    axes[1].axhline(1,color='red',ls='--',label='Граница тревоги')
+    axes[1].set_yscale('symlog',linthresh=1);axes[1].set_ylabel('Отклонение / порог')
     mode=context['regime']['mode'].reindex(d.index)
     axes[2].step(d.index,mode.map({'стоит':0,'неизвестно':1,'пуск':2,'работа':3}),where='post',lw=.8)
     axes[2].set_yticks([0,1,2,3],['стоит','неизвестно','пуск','работа']);axes[2].set_ylabel('Режим')
@@ -327,6 +330,7 @@ def prediction_plot(directory,context,start,end,sensors=None):
 def render_detector_results(cfg,contexts,options=None):
     """Rebuild all inline output from saved monthly / final results, no RESULT needed."""
     from monitoring_v3.alarm_scores import evaluate,view_policy
+    from monitoring_v3.threshold_policy import split_view,view_title
     options={'views':['mean::instant','top5::instant','max::instant','fraction::instant','mean::slow48'],
              'budgets':None,'start':None,'end':None,'units':None,'experiments':None,'sensors':None,**(options or {})}
     root=Path(cfg['output']);(root/'notebook_report').mkdir(parents=True,exist_ok=True)
@@ -351,6 +355,11 @@ def render_detector_results(cfg,contexts,options=None):
         model_dir=directory/'model'
         if all((model_dir/name).is_file() for name in ('state.joblib','config.json','manifest.json')):
             part+='<p>Сохранённый экспорт модели для дашборда: <code>'+escape(str(model_dir.resolve()))+'</code></p>'
+            for filename,label in [('threshold_policies.csv','Модели порога: периоды, коэффициенты и резервные варианты'),
+                ('threshold_regime_diagnostics.csv','Нормальное отклонение по нагрузке и режимам'),
+                ('threshold_feature_importance.csv','Важность признаков модели порога (ненулевые)')]:
+                report=read_csv(model_dir/filename)
+                if len(report):part+=table(label,report)
         else:
             part+='<p><b>Готовый экспорт модели для дашборда не найден.</b></p>'
         status=statuses.loc[statuses.experiment.eq(item['experiment'])] if 'experiment' in statuses else pd.DataFrame()
@@ -404,14 +413,18 @@ def render_detector_results(cfg,contexts,options=None):
         views=list(detailed_views or [])
         if detailed_views is None:
             def decode(stem):
-                name,mode=stem.rsplit('__',1)[0].rsplit('__',1)
-                return (name.replace('group_','group:',1) if name.startswith('group_') else name)+'::'+mode
+                raw=stem.rsplit('__',1)[0];prefix=''
+                if raw.split('__',1)[0] in ('regime','quantile','conformal'):
+                    method,raw=raw.split('__',1);prefix=method+'::'
+                name,mode=raw.rsplit('__',1)
+                return prefix+(name.replace('group_','group:',1) if name.startswith('group_') else name)+'::'+mode
             views=[decode(p.stem) for p in directory.glob('*__*.parquet')]
             views=list(dict.fromkeys(views)) or ['mean::instant']
         # Summary covers ALL saved schemes, even when detailed figures are limited.
         summary=read_csv(root/'comparison.csv')
         existing=summary.loc[summary.experiment.eq(item['experiment'])&summary.unit.eq(item['unit'])] if {'experiment','unit'}.issubset(summary) else pd.DataFrame()
         all_pairs={(str(row.view),float(row.budget)) for row in existing.itertuples()}
+        views=list(dict.fromkeys(views+[v for v,b in all_pairs if split_view(v)[1] in views]))
         budgets=options['budgets'] if options['budgets'] is not None else [float(cfg['alarm_budget'])]
         pairs=sorted(all_pairs|{(v,float(b)) for v in views for b in budgets})
         timeline_count=0
@@ -433,21 +446,25 @@ def render_detector_results(cfg,contexts,options=None):
                     hourly_average_precision=float(average_precision_score(y,score)) if two else np.nan,
                     hourly_random_ap=float(y.mean()) if len(y) else np.nan,
                     hourly_rows=len(y),hourly_positive_rows=int(y.sum()),hourly_precision=float(hp[0]),hourly_recall=float(hr[0]),hourly_f1=float(hf[0]))
+            usable=timeline.ratio.notna()
+            fallback=float(timeline.loc[usable,'threshold_status'].fillna('').str.contains('fallback').mean()) if 'threshold_status' in timeline and usable.any() else np.nan
             rows.append(dict(experiment=item['experiment'],unit=item['unit'],method=item['method'],variant=item['variant'],
-                view=view,budget=budget,partial=partial,**metrics,**hm))
+                view=view,threshold_method=split_view(view)[0],threshold_fallback_fraction=fallback,budget=budget,partial=partial,**metrics,**hm))
             if view not in views or budget not in budgets:continue
             slug=view.replace(':','_')+'__'+str(budget);out=report_dir/slug
             report,hm=classification_html(y,score,pred,out)
             subset=pd.DataFrame([dict(view=view,budget=budget,**metrics)])
             if partial:report='<p><b>Промежуточный результат: эксперимент был остановлен; используются только готовые месячные оценки.</b></p>'+report
             report=table('Аварии и уведомления (отдельно от почасового classification report)',subset,True)+report
-            report+=figure_html(timeline_figure(timeline,c,cfg,title+' · '+view,left,right,budget),out/'timeline.png')
+            report+=figure_html(timeline_figure(timeline,c,cfg,title+' · '+view_title(view),left,right,budget),out/'timeline.png')
             report+=table('Какие аварии обнаружены',events)
             from monitoring_v3.alarm_scores import alarm_stream
             _,episodes=alarm_stream(timeline.ratio,policy)
             report+=table('Все эпизоды тревоги',episodes)
+            if 'threshold_status' in timeline:
+                report+=table('Применение порога и резервные варианты',timeline.threshold_status.value_counts().rename_axis('status').reset_index(name='rows'))
             if len(y):pd.DataFrame({'label':y,'score':score,'predicted_alarm':pred}).to_parquet(out/'hourly_evaluation.parquet')
-            part+=details(view+f' · бюджет {budget}/720 ч',report,view=='mean::instant')
+            part+=details(view_title(view)+f' · бюджет {budget}/720 ч',report,view=='mean::instant')
         if not timeline_count:
             part+='<p><b>Нет сохранённых оценок тревог в выбранном периоде.</b> Смотрите статус и журнал месячных решений выше.</p>'
             if item['variant']=='related' and status.empty and not (model_dir/'state.joblib').exists() and not cfg.get('related_inputs'):
@@ -462,7 +479,7 @@ def render_detector_results(cfg,contexts,options=None):
         show_html('<p>Готовых оценок выбранных экспериментов нет. Проверьте output, выбор моделей и журнал месячных обновлений выше.</p>')
     else:
         result.to_csv(root/'notebook_report'/'all_metrics.csv',index=False,encoding='utf-8-sig')
-        preferred=['unit','method','variant','view','budget','partial','events','detected','recall','precision','average_precision','random_precision',
+        preferred=['unit','method','variant','threshold_method','view','budget','threshold_fallback_fraction','partial','events','detected','recall','precision','average_precision','random_precision',
                    'hourly_roc_auc','hourly_precision','hourly_recall','hourly_f1','alarms_per_720h','background_fraction','lead_hours','availability_operating']
         show_html(table('Итоговая таблица: котлы, модели и все рассчитанные схемы',result.reindex(columns=preferred),len(result)<=30)+
                   table('Все метрики, включая числители и исключённые часы/события',result))

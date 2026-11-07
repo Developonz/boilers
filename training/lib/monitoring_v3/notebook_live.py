@@ -4,6 +4,8 @@ from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
 import json
+import base64
+from html import escape
 import math
 from numbers import Real
 import pandas as pd
@@ -32,6 +34,7 @@ class Panel:
         self.context=({'regime':context['regime'][['mode']],'events':context['events']}
                       if 'regime' in context and 'events' in context else context)
         self.timeline=None;self.risk=None;self.statuses={};self.done=0;self.total=0
+        self.timelines={}
         self.risk_rows=None
         self.view=None;self.chart=None;self.table=None;self.snapshot={}
         if notebook_display() is not None:
@@ -53,27 +56,55 @@ class Panel:
         import matplotlib.pyplot as plt
         options=self.report.options
         figure,table=plot_training_timeline(self.timeline,self.context,self.report.cfg,self.title,
-            self.risk if options['show_risk'] else None,self.statuses,view=options['view'],start=options['start'],end=options['end'])
+            self.risk if options['show_risk'] else None,self.statuses,view=options['view'],start=options['start'],end=options['end'],show_risk=options['show_risk'])
         buffer=BytesIO()
         try:
             figure.savefig(buffer,format='png',dpi=105,bbox_inches='tight')
             self.directory.mkdir(parents=True,exist_ok=True)
             (self.directory/'training_plot.png').write_bytes(buffer.getvalue())
             table.to_csv(self.directory/'alarm_risk.csv',index=False,encoding='utf-8-sig')
-            if self.chart:self.chart.update(Image(data=buffer.getvalue()))
+            pictures=['<img style="max-width:100%" src="data:image/png;base64,'+base64.b64encode(buffer.getvalue()).decode()+'">']
+            from .alarm_scores import evaluate
+            from .threshold_policy import view_title,split_view
+            from detector_notebook import hourly_examples
+            from sklearn.metrics import roc_auc_score,precision_recall_fscore_support
+            metrics=[]
+            start=options['start'] or self.report.cfg['first_test']
+            requested_end=pd.Timestamp(options['end'])+pd.Timedelta(self.report.cfg['step']) if options['end'] is not None else None
+            for view,timeline in (self.timelines or {options['view']:self.timeline}).items():
+                observed_end=timeline.index[-1]+pd.Timedelta(self.report.cfg['step'])
+                end=min(requested_end,observed_end) if requested_end is not None else observed_end
+                row,_=evaluate(timeline,self.context['events'],self.report.cfg,start=start,end=end)
+                y,s,p=hourly_examples(timeline,self.context['events'],self.report.cfg,start,end=end)
+                hp,hr,hf,_=precision_recall_fscore_support(y,p,labels=[1],zero_division=0) if len(y) else ([float('nan')],[float('nan')],[float('nan')],None)
+                metrics.append(dict(view=view,threshold_method=split_view(view)[0],hourly_roc_auc=float(roc_auc_score(y,s)) if y.nunique()==2 else float('nan'),
+                    hourly_precision=float(hp[0]),hourly_recall=float(hr[0]),hourly_f1=float(hf[0]),**row))
+                if view==options['view']:continue
+                extra,extra_table=plot_training_timeline(timeline,self.context,self.report.cfg,self.title,
+                    self.risk if options['show_risk'] else None,self.statuses,view=view,start=options['start'],end=options['end'],show_risk=options['show_risk'])
+                payload=BytesIO()
+                try:
+                    extra.savefig(payload,format='png',dpi=105,bbox_inches='tight')
+                    png=payload.getvalue();(self.directory/('training_plot_'+view.replace(':','_')+'.png')).write_bytes(png)
+                    pictures.append('<details open><summary>'+escape(view_title(view))+'</summary><img style="max-width:100%" src="data:image/png;base64,'+base64.b64encode(png).decode()+'"></details>')
+                finally:plt.close(extra)
+            pd.DataFrame(metrics).to_csv(self.directory/'live_threshold_metrics.csv',index=False,encoding='utf-8-sig')
+            if self.chart:self.chart.update(HTML(''.join(pictures)))
             from .risk_reporting import readiness_rows
             ready=readiness_rows(self.statuses,self.report.cfg)
             content=('<p><b>Помесячный риск:</b> продолжение классификаторов в общем цикле на начало месяца. '
                 'Максимум внутри тревоги — последующее развитие, не прогноз при её начале.</p>'
                 if self.risk is not None else '<p>Исторический риск пока не рассчитан. «Нет оценки» не означает низкий риск.</p>')
-            if not options['show_risk']:content='<p>Подписи скрыты в LIVE.show_risk; классификаторы продолжают обучаться помесячно.</p>'
+            if not options['show_risk']:content='<p>Подписи риска скрыты настройкой LIVE.show_risk.</p>'
             if len(ready):content+='<details open><summary>Готовность классификаторов на текущий месяц</summary>'+ready.to_html(index=False,escape=True)+'</details>'
             metrics_path=self.directory/'risk_metrics.csv'
             if metrics_path.exists() and metrics_path.stat().st_size>4:
-                try:metrics=pd.read_csv(metrics_path)
-                except pd.errors.EmptyDataError:metrics=pd.DataFrame()
-                if len(metrics):content+='<details><summary>Precision риска: прошлые помесячные прогнозы с уже известным исходом</summary>'+metrics.to_html(index=False,escape=True,na_rep='—')+'</details>'
+                try:risk_metrics=pd.read_csv(metrics_path)
+                except pd.errors.EmptyDataError:risk_metrics=pd.DataFrame()
+                if len(risk_metrics):content+='<details><summary>Precision риска: прошлые помесячные прогнозы с уже известным исходом</summary>'+risk_metrics.to_html(index=False,escape=True,na_rep='—')+'</details>'
             content+='<details><summary>Все тревоги и результаты риска</summary>'+table.to_html(index=False,escape=True,na_rep='—')+'</details>'
+            columns=['view','events','detected','recall','precision','average_precision','random_precision','hourly_roc_auc','hourly_precision','hourly_recall','hourly_f1','alarms_per_720h','background_fraction']
+            content+='<details open><summary>Метрики всех способов порога</summary><div style="overflow:auto">'+pd.DataFrame(metrics).reindex(columns=columns).to_html(index=False,escape=True,na_rep='—')+'</div></details>'
             if self.table:self.table.update(HTML(content))
         finally:plt.close(figure)
 
@@ -96,7 +127,8 @@ class LiveTrainingReport:
         interval=self.options['update_every_months']
         if isinstance(interval,bool) or not isinstance(interval,int) or interval<1:raise ValueError('LIVE.update_every_months должен быть целым >= 1')
         if not isinstance(self.options['view'],str) or not self.options['view']:raise ValueError('LIVE.view должен быть названием схемы')
-        view=self.options['view']
+        from .threshold_policy import split_view
+        view=split_view(self.options['view'])[1]
         standard={name+'::'+mode for name in ('mean','max','top5','fraction') for mode in ('instant','slow48')}
         if view not in standard|{'rare_changes::event'} and not (view.startswith('group:') and view.rsplit('::',1)[-1] in ('instant','slow48')):
             raise ValueError('LIVE.view: неизвестная схема '+view)
@@ -133,6 +165,7 @@ class LiveTrainingReport:
     def month(self,name,spec,number,pieces,contexts,progress):
         from .alarm_scores import alarm_stream,view_policy
         import numpy as np
+        from .threshold_policy import split_view
         view=self.options['view'];budget=float(self.options['budget'] or self.cfg['alarm_budget'])
         for unit in spec['recipients']:
             panel=self.panels[(name,unit)];panel.done=number
@@ -145,12 +178,23 @@ class LiveTrainingReport:
                 d=d.reindex(ix)
                 threshold=d['threshold_budget_'+str(budget)]
                 d['ratio']=d.smoothed/threshold.where(np.isfinite(threshold))
+                d['threshold']=threshold
                 stream,_=alarm_stream(d.ratio,view_policy(self.cfg,view))
                 d['active']=stream.active;d['notification']=stream.notification
                 d['eligible']=contexts[unit]['eligible'].reindex(ix).fillna(False)
                 d['background_eligible']=contexts[unit]['frame']['Состояние'].reindex(ix).eq('Работа')
                 d['load_observed']=contexts[unit]['cleaned'][contexts[unit]['load']].reindex(ix).notna()
                 panel.timeline=d
+                panel.timelines={view:d}
+                for other,other_parts in pieces[unit].items():
+                    if other==view or split_view(other)[1]!=split_view(view)[1] or not other_parts:continue
+                    extra=pd.concat(other_parts).sort_index().reindex(ix)
+                    extra['threshold']=extra['threshold_budget_'+str(budget)]
+                    extra['ratio']=extra.smoothed/extra.threshold.where(np.isfinite(extra.threshold))
+                    stream,_=alarm_stream(extra.ratio,view_policy(self.cfg,other))
+                    extra['active']=stream.active;extra['notification']=stream.notification
+                    extra['eligible']=d.eligible;extra['background_eligible']=d.background_eligible;extra['load_observed']=d.load_observed
+                    panel.timelines[other]=extra
                 if number%self.options['update_every_months']==0 or number==panel.total:panel.draw()
         progress.set_detail(progress.detail)
 

@@ -6,20 +6,25 @@ import json
 import os
 import sys
 import traceback
+import uuid
 import importlib.metadata
 import joblib
 import numpy as np
 import pandas as pd
 from .config import load
-from .data import load_sources, healthy, read_rules
+from .data import load_sources, healthy, read_rules,prepared_sources_valid
 from .models import NormalModel, RelatedModel, RelatedKernelModel, RelatedCorrectionModel, AnalogCorrection, MultiTargetModel, balanced_rows, snapshot_model,operating_support,CORRECTION_BASES
 from .alarm_scores import sensor_scale, score_views, calibrate_threshold, alarm_stream, evaluate,view_policy
 from .progress import Progress
-from .artifacts import export_ready, publish_export, record_export
+from .artifacts import export_ready, publish_export, record_export,newer_export
 from .threads import numerical_threads
 from .target_training import initial_targets
 from .checkpoint_cache import signatures,checkpoint_compatible,backup_checkpoint,semantic_config
+from .threshold_policy import calibration_parts,fit_thresholds,apply_thresholds,signature as threshold_signature,context_features,CONTRACT as THRESHOLD_RUNTIME_CONTRACT
 from .partitioning import partition_history
+from .journal_policy import background_mask
+
+DETECTOR_NOTEBOOK_CONTRACT=1
 
 
 def atomic_dump(value, path):
@@ -27,6 +32,23 @@ def atomic_dump(value, path):
     tmp = path.with_suffix(path.suffix+'.tmp')
     joblib.dump(value, tmp, compress=3)
     os.replace(tmp, path)
+
+
+def reuse_global_thresholds(state,cfg):
+    """Dropping extra policies does not require fitting an existing global one."""
+    if 'journal_comparison' not in cfg and 'detector_policy' not in cfg:return None
+    from .threshold_policy import options,split_view
+    old_cfg=getattr(state['model'],'cfg',{})
+    old,new=options(old_cfg),options(cfg)
+    if new['methods']!=['global'] or state.get('threshold_policy_signature')!=threshold_signature(old_cfg):return None
+    if {k:v for k,v in old.items() if k!='methods'}!={k:v for k,v in new.items() if k!='methods'}:return None
+    def keep(snapshot):
+        return {**snapshot,'thresholds':{unit:{name:value for name,value in views.items()
+            if split_view(name)[0]=='global'} for unit,views in snapshot['thresholds'].items()},
+            'adaptive_thresholds':{},'threshold_policy_signature':threshold_signature(cfg)}
+    result=keep(state)
+    if state.get('frozen') is not None:result['frozen']=keep(state['frozen'])
+    return result
 
 
 def write_update_reports(dest,rows):
@@ -164,7 +186,7 @@ def _pooled(tables):
     return f
 
 
-def update_at(contexts, spec, cutoff, cfg, previous=None, progress=None):
+def update_at(contexts, spec, cutoff, cfg, previous=None, progress=None,recalibrate_only=False):
     tag=f'{spec["method"]} · {"+".join(spec["sources"])} · {pd.Timestamp(cutoff):%Y-%m}'
     phase=lambda text:progress.stage(tag+' · '+text) if progress else nullcontext()
     fparts, yparts,admission = {}, {},{}
@@ -192,24 +214,47 @@ def update_at(contexts, spec, cutoff, cfg, previous=None, progress=None):
     f, y = _pooled(fparts), _pooled(yparts)
     original_previous=previous
     retracted=set(previous.get('ingested',()))-set(f.index) if previous else set()
-    if retracted:previous=None
+    if retracted and not recalibrate_only:previous=None
     def unavailable(audit):
         audit.update(retracted_normal_rows=len(retracted),previous_retained=original_previous is not None)
+        if original_previous is not None and ('journal_comparison' in cfg or 'detector_policy' in cfg):
+            # This comparison must keep scoring with the last actual model and
+            # its calibrated thresholds. Keep the retraction warning visible.
+            reason=audit['status']
+            audit.update(status='using_previous_model',update_unavailable_reason=reason,
+                         using_previous_model=True,accepted=False,new_rows=0)
+            retained={**original_previous,'cutoff':pd.Timestamp(cutoff),
+                'unsafe_normal':bool(retracted) or original_previous.get('unsafe_normal',False),
+                'audit':{**original_previous['audit'],**audit}}
+            return retained,audit
         if retracted:
             audit['unavailable_reason']=audit['status'];audit['status']='unsafe_retracted_normal_history'
             retained={**original_previous,'cutoff':pd.Timestamp(cutoff),'unsafe_normal':True,
                 'audit':{**original_previous['audit'],**audit}}
             return retained,audit
         return None,audit
+    if recalibrate_only and (previous is None or retracted):
+        raise ValueError('Нельзя только перекалибровать пороги: отсутствует модель или изменился допуск нормальной истории. Повторите обычный запуск.')
     # Whole timestamps, including every unit at that timestamp, stay in one partition.
     mature_end = pd.Timestamp(cutoff)-pd.Timedelta(days=cfg['admission_delay_days'])
     times = f.index.get_level_values('time')
-    train,val,cal,reserved_cal,reserved_val,partition_audit=partition_history(f,cfg,original_previous)
-    if train.sum()<cfg['min_train_rows'] or cal.sum()<cfg['calibration_rows']:
-        reason='insufficient_training_data' if train.sum()<cfg['min_train_rows'] else 'insufficient_unseen_calibration'
-        if classical:reason='insufficient_complete_training_vectors' if train.sum()<cfg['min_train_rows'] else 'insufficient_complete_calibration_vectors'
+    small=cfg.get('journal_comparison',cfg.get('detector_policy',{}))
+    if small.get('allow_small_samples',False) and previous is None:
+        first_normal=times.min() if len(times) else pd.NaT
+        earliest=(first_normal+pd.DateOffset(months=small.get('minimum_history_months',1))
+                  if pd.notna(first_normal) else pd.NaT)
+        if pd.isna(earliest) or pd.Timestamp(cutoff)<earliest:
+            return unavailable(dict(status='waiting_for_normal_history_month',cutoff=str(cutoff),
+                available_healthy_rows=len(f),first_normal_at=str(first_normal),
+                earliest_test_at=str(earliest),admission_by_unit=admission))
+    required_train=max(cfg['min_train_rows'],2 if small.get('allow_small_samples') and spec['method'] in CORRECTION_BASES else 1)
+    partition_cfg={**cfg,'min_train_rows':required_train} if required_train!=cfg['min_train_rows'] else cfg
+    train,val,cal,reserved_cal,reserved_val,partition_audit=partition_history(f,partition_cfg,original_previous)
+    if train.sum()<required_train or cal.sum()<cfg['calibration_rows']:
+        reason='insufficient_training_data' if train.sum()<required_train else 'insufficient_unseen_calibration'
+        if classical:reason='insufficient_complete_training_vectors' if train.sum()<required_train else 'insufficient_complete_calibration_vectors'
         return unavailable(dict(status=reason,cutoff=str(cutoff),**partition_audit,
-                         required_train=cfg['min_train_rows'],required_calibration=cfg['calibration_rows'],
+                         required_train=required_train,required_calibration=cfg['calibration_rows'],
                          complete_vector_missingness=vector_missingness,
                          admission_by_unit=admission))
     cal_start=times[cal].min()
@@ -221,17 +266,20 @@ def update_at(contexts, spec, cutoff, cfg, previous=None, progress=None):
                  MultiTargetModel(spec['method'],cfg) if spec['method'] == 'CatBoostMulti' else NormalModel(spec['method'], cfg))
         with phase(f'первоначальное обучение: {int(train.sum())} строк, {len(y.columns)} целей'):
             model.fit_initial(f.loc[train], y.loc[train])
-            reference = snapshot_model(model)
+            reference = model
         ingested = set(f.index[train].tolist())
         audit = dict(status='rebuilt_after_normal_retraction' if retracted else 'initial', accepted=True,
             new_rows=int(train.sum()),retracted_normal_rows=len(retracted))
     else:
         model, reference, ingested = snapshot_model(previous['model']), snapshot_model(previous['reference']), set(previous['ingested'])
-        new = train & np.array([key not in ingested for key in f.index])
-        nf, ny = f.loc[new], y.loc[new]
-        if len(nf) > cfg['update_rows']:
-            keep = balanced_rows(nf, cfg['update_rows']); nf, ny = nf.iloc[keep], ny.iloc[keep]
-        if not len(nf):
+        if not recalibrate_only:
+            new = train & np.array([key not in ingested for key in f.index])
+            nf, ny = f.loc[new], y.loc[new]
+            if len(nf) > cfg['update_rows']:
+                keep = balanced_rows(nf, cfg['update_rows']); nf, ny = nf.iloc[keep], ny.iloc[keep]
+        if recalibrate_only:
+            audit=dict(status='thresholds_recalibrated',accepted=False,new_rows=0,previous_retained=True)
+        elif not len(nf):
             audit = dict(status='no_new_admitted_rows', accepted=False, new_rows=0)
         elif spec['method'] == 'HistGradientBoosting':
             audit = dict(status='frozen_comparison_baseline', accepted=False, new_rows=0)
@@ -254,10 +302,18 @@ def update_at(contexts, spec, cutoff, cfg, previous=None, progress=None):
             if audit['accepted']:
                 ingested.update(nf.index.tolist())
     errors, ref_errors = {}, {}
+    parts=calibration_parts(f.loc[cal].index,cfg)
+    fit_index=parts.index[parts.eq('fit')]
     with phase('ошибки калибровки · обновляемая модель · вся отложенная история'):
-        all_errors=calibration_errors(model,f.loc[cal],y.loc[cal])
-    with phase('ошибки калибровки · исходная эталонная модель · вся отложенная история'):
-        all_reference_errors=calibration_errors(reference,f.loc[cal],y.loc[cal])
+        all_errors=calibration_errors(model,f.loc[cal],y.loc[cal],fit_index=fit_index)
+    if reference is model:
+        # The initial reference is exactly the newly fitted model, including the
+        # measured floor. One prediction suffices; subsequent months are distinct.
+        reference=snapshot_model(model)
+        all_reference_errors=all_errors.copy(deep=False)
+    else:
+        with phase('ошибки калибровки · исходная эталонная модель · вся отложенная история'):
+            all_reference_errors=calibration_errors(reference,f.loc[cal],y.loc[cal],fit_index=fit_index)
     for u in spec['sources']:
         source=all_errors.index.get_level_values('unit')==u
         e=all_errors.loc[source].droplevel('unit')
@@ -266,18 +322,18 @@ def update_at(contexts, spec, cutoff, cfg, previous=None, progress=None):
         # allocate every shutdown hour in a potentially many-year sparse history.
         errors[u] = e
         ref_errors[u] = reference_error
-    scale = sensor_scale(pd.concat(errors.values()))
-    ref_scale = sensor_scale(pd.concat(ref_errors.values()))
+    scale = sensor_scale(all_errors.loc[fit_index])
+    ref_scale = sensor_scale(all_reference_errors.loc[fit_index])
     rules = read_rules(cfg['sensor_rules'])
     groups = {col:rules.get('sensors', {}).get(col, {}).get('group', '') for col in model.targets}
     event_sensors=[c for c in model.targets if rules.get('sensors',{}).get(c,{}).get('kind') in ('rare','discrete')]
-    thresholds = {}
+    thresholds = {};adaptive_thresholds={}
     for u, e in errors.items():
         with phase(f'{u} · подбор порогов тревог'):
             changed=pd.DataFrame({c:contexts[u]['changes'][c+'::changed'] for c in event_sensors})
             views, _ = score_views(e, scale, cfg, groups,event_sensors,changed)
-            thresholds[u] = {view:{str(b):(dict(threshold=.5,status='observed_change',hours=float(data.score.notna().sum())) if view.endswith('::event') else calibrate_threshold(data.smoothed, cfg, b)) for b in cfg['alarm_budgets']}
-                             for view, data in views.items()}
+            unit_parts=parts.loc[parts.index.get_level_values('unit')==u].droplevel('unit')
+            thresholds[u],adaptive_thresholds[u]=fit_thresholds(views,contexts[u],cfg,unit_parts)
     ready=[u for u,t in thresholds.items() if np.isfinite(t['mean::instant'][str(cfg['alarm_budget'])]['threshold'])]
     if not ready:
         return unavailable(dict(status='insufficient_valid_calibration_scores',cutoff=str(cutoff),
@@ -300,24 +356,29 @@ def update_at(contexts, spec, cutoff, cfg, previous=None, progress=None):
                  last_train_time=str(max(k[0] for k in ingested)),calibration_ready_units=ready,
                  validation_recent_rows=int(val.sum()),calibration_by_unit=thresholds,admission_by_unit=admission)
     audit['calibration_sensor_diagnostics']=all_errors.attrs.get('calibration_sensor_diagnostics',[])
+    audit['threshold_partitions']=parts.value_counts().to_dict()
     if classical:audit['complete_vector_missingness']=vector_missingness
     audit['model_fitted_at']=str(cutoff) if previous is None or audit.get('accepted') else previous['audit'].get('model_fitted_at',str(previous['cutoff']))
     audit['calibration_last_time']=str(times[cal].max())
+    weights_revision=(previous.get('weights_revision') if previous is not None and not audit.get('accepted') else None) or uuid.uuid4().hex
     frozen=original_previous.get('frozen') if original_previous else None
+    if frozen is not None and pd.Timestamp(frozen['cutoff'])==pd.Timestamp(cutoff) and frozen.get('threshold_policy_signature')!=threshold_signature(cfg):frozen=None
     if frozen is None:
         frozen_model=snapshot_model(model)
         frozen=dict(model=frozen_model,reference=frozen_model,scale=scale.copy(),reference_scale=scale.copy(),
-                    cutoff=pd.Timestamp(cutoff),thresholds=thresholds,groups=groups,event_sensors=event_sensors,audit=dict(audit))
-    return dict(model=model, reference=reference, ingested=ingested, cutoff=pd.Timestamp(cutoff),frozen=frozen,
+                    cutoff=pd.Timestamp(cutoff),thresholds=thresholds,adaptive_thresholds=adaptive_thresholds,
+                    threshold_policy_signature=threshold_signature(cfg),groups=groups,event_sensors=event_sensors,audit=dict(audit))
+    return dict(model=model, reference=reference, ingested=ingested, cutoff=pd.Timestamp(cutoff),frozen=frozen,weights_revision=weights_revision,
                 reserved_calibration=reserved_cal,reserved_validation=reserved_val,
-                scale=scale, reference_scale=ref_scale, thresholds=thresholds, groups=groups,event_sensors=event_sensors, audit=audit), audit
+                scale=scale, reference_scale=ref_scale, thresholds=thresholds,adaptive_thresholds=adaptive_thresholds,
+                threshold_policy_signature=threshold_signature(cfg),groups=groups,event_sensors=event_sensors, audit=audit), audit
 
 
-def calibration_errors(model,features,actual):
+def calibration_errors(model,features,actual,fit_index=None):
     """An out-of-training measured floor complements explicit instrument scales."""
     if not len(features):return pd.DataFrame(index=features.index,columns=model.targets,dtype=float)
     if isinstance(model,RelatedModel):
-        parts=[calibration_errors(m,model._inputs(features,c),actual[[c]]) for c,m in model.members.items()]
+        parts=[calibration_errors(m,model._inputs(features,c),actual[[c]],fit_index=fit_index) for c,m in model.members.items()]
         result=pd.concat(parts,axis=1)
         result.attrs['calibration_sensor_diagnostics']=[r for p in parts for r in p.attrs.get('calibration_sensor_diagnostics',[])]
         return result
@@ -325,7 +386,8 @@ def calibration_errors(model,features,actual):
         model.floor=getattr(model,'engineering_floor',model.floor).copy()
     med,spread=model.expected(features,actual)
     if hasattr(model,'floor'):
-        measured=actual.reindex(columns=model.targets).sub(med).abs().median().to_numpy()/0.67448975
+        residual=actual.reindex(columns=model.targets).sub(med)
+        measured=residual.loc[fit_index].abs().median().to_numpy()/0.67448975 if fit_index is not None else residual.abs().median().to_numpy()/0.67448975
         floor=np.maximum(getattr(model,'engineering_floor',model.floor),np.nan_to_num(measured,nan=0.))
         model.floor=floor
         spread=spread.clip(lower=pd.Series(floor,index=model.targets),axis=1)
@@ -356,27 +418,21 @@ def score_context(state, context, spec, cfg, return_expected=False,with_features
     med,spread=state['model'].expected(f,y,**options)
     inputs=[c for c,r in context['roles'].items() if r in ('load','condition','state')]
     input_coverage=context['cleaned'][inputs].notna().mean(axis=1) if inputs else pd.Series(0.,index=f.index)
-    usable=context['eligible']&input_coverage.ge(cfg['minimum_coverage'])&(not state.get('unsafe_normal',False))
+    reuse_previous='journal_comparison' in cfg or 'detector_policy' in cfg
+    usable=context['eligible']&input_coverage.ge(cfg['minimum_coverage'])&(reuse_previous or not state.get('unsafe_normal',False))
     e = y.reindex(columns=state['model'].targets).sub(med).div(spread).where(usable,np.nan)
     re = (e if state['reference'] is state['model'] else state['reference'].errors(f, y).where(usable, np.nan)) if with_features else None
     rare=state.get('event_sensors',[])
     changed=pd.DataFrame({c:context['changes'][c+'::changed'] for c in rare})
     views, matrices = score_views(e, state['scale'], cfg, state['groups'],rare,changed)
-    default = state['thresholds'].get(context['unit'])
-    if default is None:
-        # Strict transfer: no recipient data are used to fit thresholds or sensor scales.
-        default = {}
-        for view in next(iter(state['thresholds'].values())):
-            default[view] = {}
-            for b in cfg['alarm_budgets']:
-                donors = [t[view][str(b)] for t in state['thresholds'].values() if np.isfinite(t[view][str(b)]['threshold'])]
-                threshold = max((d['threshold'] for d in donors),default=np.inf)
-                default[view][str(b)] = dict(threshold=threshold, status='donor_threshold', hours=sum(d['hours'] for d in donors))
+    views,matrices=apply_thresholds(views,matrices,state,context,cfg)
     for view, d in views.items():
-        d['threshold'] = default[view][str(cfg['alarm_budget'])]['threshold']
-        d['ratio'] = d.smoothed/d.threshold.where(np.isfinite(d.threshold))
         d['eligible'] = context['eligible']
-        d['background_eligible'] = context['frame']['Состояние'].eq('Работа')
+        d['background_eligible'] = background_mask(context,cfg)
+        if reuse_previous:
+            d['previous_model_used']=bool(state.get('unsafe_normal',False) or state['audit'].get('accepted') is False)
+            d['retracted_training_history']=bool(state.get('unsafe_normal',False))
+            d['model_fitted_at']=state['audit'].get('model_fitted_at',state['cutoff'])
     if not with_features:
         base=(views,matrices,e,None)
         return base+(med,spread) if return_expected else base
@@ -411,8 +467,11 @@ def scoring_context(context, spec, cfg, start, end):
                  value.index.equals(context['frame'].index) else value) for key,value in context.items()}
 
 
-def score_fingerprint(context, end, model_token):
+def score_fingerprint(context, end, model_token,threshold_token=None):
     digest=hashlib.sha256(model_token.encode())
+    if 'comparison_exclusions' in context:
+        digest.update(b'journal_previous_scoring_v2')
+    if threshold_token is not None:digest.update(threshold_token.encode())
     frame=context['frame'].loc[lambda f:f.index<end]
     digest.update(pd.util.hash_pandas_object(frame,index=True).to_numpy().tobytes())
     for key in ('roles','aliases','declared_units'):
@@ -446,37 +505,24 @@ def score_month(state, context, spec, cfg, cutoff, end, with_features=True):
             absolute_error_sum=float((a-p).abs().sum()),squared_error_sum=float(((a-p)**2).sum()),
             target_sum=float(a.sum()),target_squared_sum=float((a*a).sum()))
     diagnostics=list(by_sensor.values())
-    thresholds=state['thresholds'].get(context['unit'])
-    if thresholds is None:
-        thresholds={view:{str(b):{'threshold':max(d[view][str(b)]['threshold']
-            for d in state['thresholds'].values())} for b in cfg['alarm_budgets']}
-            for view in views}
     result={}
     for view,scores in views.items():
         scores=scores.loc[mask].copy()
         scores['model_cutoff']=state['cutoff']
-        for budget in cfg['alarm_budgets']:
-            scores['threshold_budget_'+str(budget)]=thresholds[view][str(budget)]['threshold']
         result[view]=scores
     frozen={}
     if state.get('frozen') is not None:
         baseline=state['frozen']
         fv,_,_,_=score_context(baseline,c,spec,cfg,with_features=False)
-        bt=baseline['thresholds'].get(context['unit'])
         for view,frame in fv.items():
             frame=frame.loc[mask].copy();frame['model_cutoff']=baseline['cutoff']
-            for budget in cfg['alarm_budgets']:
-                threshold=bt[view][str(budget)]['threshold'] if bt is not None else max(
-                    (d[view][str(budget)]['threshold'] for d in baseline['thresholds'].values()
-                     if np.isfinite(d[view][str(budget)]['threshold'])),default=np.inf)
-                frame['threshold_budget_'+str(budget)]=threshold
             frozen[view]=frame
     predictions=med.loc[mask].copy();predictions.attrs={}
     return dict(views=result,frozen_views=frozen,errors=errors.loc[mask],predictions=predictions,
                 features=features.loc[mask] if features is not None else None,diagnostics=diagnostics)
 
 
-def run(cfg,live_report=None,interpretation=None,live_options=None,train_classifiers=True):
+def run(cfg,live_report=None,interpretation=None,live_options=None,train_classifiers=True,contexts=None):
     """Run detectors; disable the classifier lifecycle explicitly for notebook 02."""
     if not isinstance(train_classifiers,bool):raise ValueError('train_classifiers must be bool')
     cfg=load(overrides=cfg)
@@ -488,7 +534,7 @@ def run(cfg,live_report=None,interpretation=None,live_options=None,train_classif
         live_report=LiveTrainingReport(cfg,live_options)
     try:
         with numerical_threads(cfg['threads']),report_scope(live_report):
-            result=_run(cfg,interpretation,train_classifiers=train_classifiers)
+            result=_run(cfg,interpretation,train_classifiers=train_classifiers,contexts=contexts)
     except BaseException as exc:
         path=Path(cfg['output'])/'status.csv'
         if path.exists():
@@ -509,7 +555,7 @@ def run(cfg,live_report=None,interpretation=None,live_options=None,train_classif
     return result
 
 
-def _run(cfg,interpretation=None,train_classifiers=True):
+def _run(cfg,interpretation=None,train_classifiers=True,contexts=None):
     root=Path(cfg['output']);root.mkdir(parents=True,exist_ok=True)
     progress=Progress(root)
     from .notebook_live import current_report
@@ -525,7 +571,11 @@ def _run(cfg,interpretation=None,train_classifiers=True):
             raise RuntimeError('В текущем ядре '+sys.executable+' отсутствуют пакеты: '+', '.join(missing)+
                                '. Установите зависимости в этом ядре: %pip install -r requirements.txt')
     with progress.stage('загрузка данных и аудит'):
-        contexts,_=load_sources(cfg,root/'audit')
+        if prepared_sources_valid(contexts,cfg):
+            progress.set_detail('Используются уже подготовленные данные; источники и правила проверены')
+        else:
+            contexts,_=load_sources(cfg,root/'audit')
+        for context in contexts.values():context_features(context,cfg)
     specs=list(experiments(cfg))
     progress.say(f'Запланировано экспериментов: {len(specs)}. Модели сохраняются после каждого месячного среза.')
     summaries,statuses,frozen_summaries,period_summaries=[],[],[],[]
@@ -592,9 +642,22 @@ def _run(cfg,interpretation=None,train_classifiers=True):
                 with progress.stage(tag+' · загрузка checkpoint'):
                     saved = joblib.load(path)
                     if checkpoint_compatible(saved,token,state_token,selected,cutoff,cfg,spec):
-                        state = saved['state']; audit = dict(state['audit'], restored=True)
+                        loaded=saved['state']
+                        if loaded.get('threshold_policy_signature')!=threshold_signature(cfg):
+                            restricted=reuse_global_thresholds(loaded,cfg)
+                            if restricted is not None:
+                                loaded=restricted
+                                progress.say('Оставлен сохранённый единый порог; дополнительные виды порогов отключены')
+                            else:
+                                if state is not None and state.get('frozen') is not None:
+                                    loaded={**loaded,'frozen':state['frozen']}
+                                with progress.stage(tag+' · новая калибровка порогов без обучения регрессора'):
+                                    refreshed,recalibration=update_at(selected,spec,cutoff,cfg,loaded,progress,recalibrate_only=True)
+                                if refreshed is None:raise ValueError('Не удалось перекалибровать сохранённую модель: '+str(recalibration))
+                                loaded=refreshed
+                        state=loaded; audit = dict(state['audit'], restored=True)
                         restored=True
-                        if saved.get('fingerprint')!=token or saved.get('compatibility')!=state_token:
+                        if saved.get('fingerprint')!=token or saved.get('compatibility')!=state_token or saved['state'].get('threshold_policy_signature')!=threshold_signature(cfg):
                             atomic_dump(dict(fingerprint=token,compatibility=state_token,state=state),path)
                             progress.say('Совместимый checkpoint восстановлен после обновления кода: '+str(path),
                                          status='checkpoint_migrated')
@@ -631,7 +694,7 @@ def _run(cfg,interpretation=None,train_classifiers=True):
             importance_dir=dest/'feature_importance'/f'{cutoff:%Y-%m-%d}'
             older=sorted(p for p in importance_dir.parent.glob('*') if p.is_dir() and p.name<importance_dir.name)
             with progress.stage(tag+' · важность входных признаков'):
-                write_regressor_importance(state['model'],importance_dir,token,older[-1] if older else None)
+                write_regressor_importance(state['model'],importance_dir,token,older[-1] if older else None,weights_token=state.get('weights_revision'))
                 import shutil
                 for file in importance_dir.glob('feature_importance*.csv'):shutil.copy2(file,dest/file.name)
             for u in spec['recipients']:
@@ -645,7 +708,8 @@ def _run(cfg,interpretation=None,train_classifiers=True):
                 with progress.stage(tag+f' · {u} · экспорт модели для дашборда'):
                     if not export_ready(history,export_token):
                         export(state,c,spec,cfg,history,fingerprint=export_token,importance_dir=importance_dir)
-                    if not export_ready(current,export_token):
+                    keep_newer=newer_export(current,state['cutoff'])
+                    if not keep_newer and not export_ready(current,export_token):
                         publish_export(history,current)
                     record_export(root,name,u,spec,state,cutoff,current,history)
                 progress.say('Готовая модель для дашборда: '+str(current.resolve()),model_dir=str(current.resolve()))
@@ -654,7 +718,7 @@ def _run(cfg,interpretation=None,train_classifiers=True):
                     continue
                 cached=dest/'scored'/f'{cutoff:%Y-%m-%d}'/(u+('' if train_classifiers else '.detector')+'.joblib')
                 with progress.stage(tag+f' · {u} · оценки месяца и признаки'):
-                    score_token=score_fingerprint(c,end,state_token)
+                    score_token=score_fingerprint(c,end,state_token,threshold_signature(cfg))
                     saved=joblib.load(cached) if cached.exists() else None
                     if saved and saved.get('fingerprint')==score_token:
                         month=saved['month']
@@ -664,7 +728,7 @@ def _run(cfg,interpretation=None,train_classifiers=True):
                         progress.say('Восстановлены сохранённые оценки месяца: '+str(cached))
                     else:
                         month=score_month(state,c,spec,cfg,cutoff,end,with_features=train_classifiers)
-                        atomic_dump(dict(fingerprint=score_token,model_token=state_token,
+                        atomic_dump(dict(fingerprint=score_token,model_token=state_token,threshold_token=threshold_signature(cfg),
                                          report_config=semantic_config(cfg),month=month),cached)
                 prediction_diagnostics[u].extend(month['diagnostics'])
                 for view,scores in month['views'].items():
@@ -704,14 +768,14 @@ def _run(cfg,interpretation=None,train_classifiers=True):
                 for view, parts in pieces[u].items():
                     data = pd.concat(parts).sort_index().reindex(full_index)
                     data['eligible']=selected[u]['eligible'].reindex(full_index).fillna(False)
-                    data['background_eligible']=selected[u]['frame']['Состояние'].reindex(full_index).eq('Работа')
+                    data['background_eligible']=background_mask(selected[u],cfg).reindex(full_index).fillna(False)
                     data['load_observed']=selected[u]['cleaned'][selected[u]['load']].reindex(full_index).notna()
                     # Persistence remains continuous across month boundaries.
                     for b in cfg['alarm_budgets']:
                         threshold = data['threshold_budget_'+str(b)]
                         ratio = data.smoothed/threshold.where(np.isfinite(threshold))
                         stream, episodes = alarm_stream(ratio, view_policy(cfg,view))
-                        scored = data.assign(ratio=ratio, active=stream.active, notification=stream.notification)
+                        scored = data.assign(threshold=threshold,threshold_status=data.get('threshold_status_budget_'+str(b)),ratio=ratio, active=stream.active, notification=stream.notification)
                         metrics, events = evaluate(scored, selected[u]['events'], cfg, start=first)
                         summaries.append(dict(experiment=name, unit=u, view=view, budget=b, **metrics))
                         period_summaries.extend(period_metrics(scored,selected[u]['events'],cfg,first,name,u,view,b,'adaptive'))
@@ -730,13 +794,13 @@ def _run(cfg,interpretation=None,train_classifiers=True):
                 for view,parts in frozen_pieces[u].items():
                     data=pd.concat(parts).sort_index().reindex(full_index)
                     data['eligible']=selected[u]['eligible'].reindex(full_index).fillna(False)
-                    data['background_eligible']=selected[u]['frame']['Состояние'].reindex(full_index).eq('Работа')
+                    data['background_eligible']=background_mask(selected[u],cfg).reindex(full_index).fillna(False)
                     data['load_observed']=selected[u]['cleaned'][selected[u]['load']].reindex(full_index).notna()
                     for budget in cfg['alarm_budgets']:
                         threshold=data['threshold_budget_'+str(budget)]
                         ratio=data.smoothed/threshold.where(np.isfinite(threshold))
                         stream,episodes=alarm_stream(ratio,view_policy(cfg,view))
-                        scored=data.assign(ratio=ratio,active=stream.active,notification=stream.notification)
+                        scored=data.assign(threshold=threshold,threshold_status=data.get('threshold_status_budget_'+str(budget)),ratio=ratio,active=stream.active,notification=stream.notification)
                         metrics,_=evaluate(scored,selected[u]['events'],cfg,start=first)
                         frozen_summaries.append(dict(experiment=name,unit=u,view=view,budget=budget,policy='frozen_initial',**metrics))
                         period_summaries.extend(period_metrics(scored,selected[u]['events'],cfg,first,name,u,view,budget,'frozen_initial'))

@@ -5,6 +5,7 @@ import json
 import pandas as pd
 import math
 from numbers import Real
+from .threshold_policy import DEFAULTS as THRESHOLD_DEFAULTS,METHODS as THRESHOLD_METHODS
 
 
 DEFAULTS = dict(
@@ -33,6 +34,7 @@ DEFAULTS = dict(
                      min_calibration_groups=2, confidence=.7),
     critical_sensors=[],
     event_overrides=[],
+    threshold_policy=deepcopy(THRESHOLD_DEFAULTS),
 )
 
 
@@ -42,7 +44,7 @@ def load(path=None, overrides=None):
         cfg.update(json.loads(Path(path).read_text(encoding='utf-8')))
     if overrides:
         cfg.update(overrides)
-    for key in ('history_policy','regime_policy','risk_policy','related_policy'):
+    for key in ('history_policy','regime_policy','risk_policy','related_policy','threshold_policy'):
         if not isinstance(cfg[key],dict):raise ValueError(key+' must be a dictionary')
         extra=set(cfg[key])-set(DEFAULTS[key])
         if extra:raise ValueError(f'Unknown {key} keys: {sorted(extra)}')
@@ -50,7 +52,7 @@ def load(path=None, overrides=None):
     for key,default in DEFAULTS.items():
         if type(default) in (int,float) and (isinstance(cfg[key],bool) or not isinstance(cfg[key],Real) or not math.isfinite(cfg[key])):
             raise ValueError(key+' must be a finite number')
-    for policy in ('history_policy','regime_policy','risk_policy','related_policy'):
+    for policy in ('history_policy','regime_policy','risk_policy','related_policy','threshold_policy'):
         for key,default in DEFAULTS[policy].items():
             value=cfg[policy][key]
             if type(default) in (int,float) and (isinstance(value,bool) or not isinstance(value,Real) or not math.isfinite(value)):
@@ -64,12 +66,28 @@ def load(path=None, overrides=None):
     if pd.isna(first) or first.tz is not None:raise ValueError('first_test must be a valid local timestamp without timezone')
     cfg['alarm_budgets']=[float(b) for b in cfg['alarm_budgets']]
     cfg['alarm_budget']=float(cfg['alarm_budget'])
-    unknown = set(cfg) - set(DEFAULTS)
+    unknown = set(cfg) - set(DEFAULTS) - {'journal_comparison','detector_policy'}
     if unknown:
         raise ValueError(f'Unknown configuration keys: {sorted(unknown)}')
+    if 'journal_comparison' in cfg or 'detector_policy' in cfg:
+        from .journal_policy import options
+        options(cfg)
     if not isinstance(cfg['validate_candidate'],bool):
         raise ValueError('validate_candidate must be True or False')
     related=cfg['related_policy']
+    tp=cfg['threshold_policy']
+    if not isinstance(tp['methods'],list) or 'global' not in tp['methods'] or set(tp['methods'])-THRESHOLD_METHODS:
+        raise ValueError('threshold_policy.methods: global плюс regime / quantile / conformal')
+    tp['methods']=list(dict.fromkeys(tp['methods']))
+    if not isinstance(tp['inputs'],list) or any(not isinstance(c,str) for c in tp['inputs']):
+        raise ValueError('threshold_policy.inputs должен быть списком имён условий/состояний')
+    if not isinstance(tp['include_fuel'],bool) or not 0<tp['quantile']<1 or not 0<tp['learning_rate']<=1:
+        raise ValueError('Invalid threshold_policy fuel/quantile/learning_rate')
+    if not 0<tp['min_multiple']<=1<=tp['max_multiple']:raise ValueError('Invalid threshold_policy safety limits')
+    for key in ('min_fit_rows','min_conformal_rows','min_budget_rows','min_regime_rows','load_bins','iterations','depth','workers'):
+        value=tp[key]
+        if isinstance(value,bool) or int(value)!=value or value<=0:raise ValueError('threshold_policy.'+key+' must be a positive integer')
+        tp[key]=int(value)
     if related['mode'] not in ('auto','manual') or not 0<=related['min_abs_correlation']<=1:
         raise ValueError('Invalid related_policy mode/correlation')
     for key in ('max_inputs','sample_rows'):

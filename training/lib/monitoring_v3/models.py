@@ -240,7 +240,7 @@ class NormalModel:
                     boost_from_average=False if old is not None else None)
                 callbacks={'callbacks':[reporter]} if reporter.progress else {}
                 from .continuation import fit_continued
-                fit_continued(model,native.loc[good],y,old,cat_features=cats,**callbacks)
+                model=fit_continued(model,native.loc[good],y,old,cat_features=cats,**callbacks)
                 self.predictors[col] = ('catboost', model)
             if store:store.save(scope,col,self.predictors[col],'trained')
             reporter.done('trained')
@@ -816,7 +816,7 @@ class MultiTargetModel(NormalModel):
             allow_const_label=True,boost_from_average=False if old is not None else None)
         from .continuation import fit_continued
         scales=pd.Series(self.scale,index=self.targets).loc[columns]
-        fit_continued(self.shared,self.encoder.native(f.loc[observed]),y.loc[observed].div(scales),old,
+        self.shared=fit_continued(self.shared,self.encoder.native(f.loc[observed]),y.loc[observed].div(scales),old,
                         cat_features=list(self.encoder.categories))
 
     def update(self, features, targets):

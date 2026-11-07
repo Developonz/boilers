@@ -276,7 +276,7 @@ def _train_classifier(features,labels,groups,cfg,dest,previous=None,*,horizon_ho
         if not any(native[c].nunique(dropna=False)>1 for c in native):return finish('no_variable_inputs')
         with phase(f'обучение рабочей головы: {len(xf)} строк, {len(xf.columns)} входов'):
             from .continuation import fit_continued
-            fit_continued(model,native,yf,previous['model'] if previous else None,cat_features=list(encoder.categories),
+            model=fit_continued(model,native,yf,previous['model'] if previous else None,cat_features=list(encoder.categories),
                       sample_weight=_weights(yf,gf))
     calibrator=None
     cal_groups={c:g.loc[cal & y.astype(str).eq(c)].nunique() for c in classes}

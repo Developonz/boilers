@@ -32,6 +32,14 @@ def partition_history(features, cfg, previous=None):
     val=((block%hp['validation_every'])==1)&~cal&~seen_time if cfg['validate_candidate'] and previous else np.zeros(len(ix),bool)
     val|=pd.Index(times).isin({key[0] for key in reserved_val})&~cal
     train=~(cal|val)
+    if cfg.get('journal_comparison',cfg.get('detector_policy',{})).get('allow_small_samples',False) and previous is None:
+        unique=times.unique().sort_values()
+        if 1<len(unique)<668:
+            # Sparse paired AAKR: reserve the latest 20%, not an entire scheduled
+            # week that might consume nearly every available normal observation.
+            count=min(len(unique)-1,max(1,int(np.ceil(len(unique)*.2))))
+            cal=np.asarray(times.isin(unique[-count:]))
+            val=np.zeros(len(ix),bool);train=~cal
     needed=max(cfg['calibration_rows'],cfg['min_sensor_rows'])
     committed=pd.Index(times).isin({key[0] for key in reserved_cal})
     # If all operating campaigns happened to land on scheduled holdout weeks,

@@ -82,17 +82,26 @@ def save_tables(table,folder,previous=None):
     return table,summary,delta
 
 
-def write_regressor_importance(model,folder,token,previous=None):
+def write_regressor_importance(model,folder,token,previous=None,weights_token=None):
     folder=Path(folder);marker=folder/'importance.json'
     if marker.exists():
         meta=json.loads(marker.read_text(encoding='utf-8'))
         if meta.get('contract')==CONTRACT and meta.get('fingerprint')==token and all(
             (folder/file).exists() for file in ('feature_importance.csv','feature_importance_summary.csv','feature_importance_delta.csv')):
             return folder
-    save_tables(regressor_importance(model),folder,previous)
+    table=None
+    if weights_token and previous:
+        previous=Path(previous);old_marker=previous/'importance.json';old_table=previous/'feature_importance.csv'
+        if old_marker.exists() and old_table.exists():
+            old_meta=json.loads(old_marker.read_text(encoding='utf-8'))
+            if old_meta.get('contract')==CONTRACT and old_meta.get('weights_token')==weights_token:
+                candidate=pd.read_csv(old_table,keep_default_na=False)
+                if not candidate.status.eq('importance_failed').any():table=candidate
+    if table is None:table=regressor_importance(model)
+    save_tables(table,folder,previous)
     meta=dict(contract=CONTRACT,fingerprint=token,type='PredictionValuesChange',
         meaning='global model reliance, not direction or cause of a specific anomaly',
-        previous_version=str(previous) if previous else None,
+        previous_version=str(previous) if previous else None,weights_token=weights_token,
         aggregation='equal mean across available target models; constant/untrained targets excluded')
     marker.write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
     return folder

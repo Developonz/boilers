@@ -32,6 +32,17 @@ def export_ready(folder, token):
         return False
 
 
+def newer_export(folder,cutoff):
+    """A historical replay must not replace the latest complete dashboard model."""
+    folder=Path(folder)
+    try:
+        config=(folder/'config.json').read_bytes();meta=json.loads(config)
+        if pd.Timestamp(meta['available_at'])<=pd.Timestamp(cutoff):return False
+        manifest=json.loads((folder/'manifest.json').read_text(encoding='utf-8'))
+        return manifest.get('config.json')==hashlib.sha256(config).hexdigest() and bool(manifest) and all((folder/name).is_file() for name in manifest)
+    except (OSError,ValueError,KeyError,TypeError):return False
+
+
 def publish_export(source, destination):
     """Keep the previous complete folder until the replacement is fully copied."""
     source,destination=Path(source).resolve(),Path(destination).absolute()
@@ -67,8 +78,12 @@ def record_export(root, name, unit, spec, state, month, current, history):
     frame=pd.read_csv(path) if path.exists() else pd.DataFrame()
     if not frame.empty:
         frame=frame.loc[~(frame.experiment.eq(name)&frame.unit.eq(unit))]
+    cutoff=state['cutoff']
+    if newer_export(current,cutoff):
+        cutoff=json.loads((Path(current)/'config.json').read_text(encoding='utf-8'))['available_at']
+        month=cutoff;history=Path(history).parent/pd.Timestamp(cutoff).strftime('%Y-%m')
     row=dict(experiment=name,unit=unit,method=spec['method'],scenario=spec['scenario'],
-             variant=spec['variant'],evaluation_month=str(month),model_cutoff=str(state['cutoff']),
+             variant=spec['variant'],evaluation_month=str(month),model_cutoff=str(cutoff),
              model_dir=str(Path(current).resolve()),history_dir=str(Path(history).resolve()),status='ready')
     frame=pd.concat([frame,pd.DataFrame([row])],ignore_index=True)
     temporary=path.with_suffix('.csv.tmp');frame.to_csv(temporary,index=False,encoding='utf-8-sig')

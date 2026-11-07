@@ -16,7 +16,7 @@ STATE_CONTRACT=4
 LIBRARIES=('numpy','pandas','scipy','scikit-learn','catboost','joblib')
 
 
-def semantic_config(cfg):
+def semantic_config(cfg,model_only=False):
     result={**DEFAULTS,**cfg}
     # Selection and destination do not change one concrete experiment's model.
     result = {k:v for k,v in result.items() if k not in
@@ -25,6 +25,7 @@ def semantic_config(cfg):
     # conditions checkpoints when the default automatic selector is introduced.
     if result.get('related_policy')==DEFAULTS['related_policy']:
         result.pop('related_policy',None)
+    if model_only:result.pop('threshold_policy',None)
     return result
 
 
@@ -46,7 +47,7 @@ def signatures(contexts,cutoff,cfg,spec):
     implementation=hashlib.sha256(json.dumps(dict(cfg=cfg,spec=spec),sort_keys=True,ensure_ascii=False).encode())
     for source in sorted(Path(__file__).parent.glob('*.py')):implementation.update(source.read_bytes())
     implementation.update((Path(__file__).parent.parent/'kernel_models.py').read_bytes())
-    state_description=dict(contract=STATE_CONTRACT,cfg=semantic_config(cfg),spec=spec)
+    state_description=dict(contract=STATE_CONTRACT,cfg=semantic_config(cfg,model_only=True),spec=spec)
     if spec['variant']=='related' and spec['method'] in ('AAKR','MSET'):
         state_description['kernel_related_contract']='classical_all_pinv_complete_v2'
     if spec['variant']=='related' and spec['method'] in ('CatBoostCorrection','AAKR+CatBoostCorrection','MSET+CatBoostCorrection'):
@@ -79,7 +80,7 @@ def _legacy_code():
 
 def legacy_compatible(saved,contexts,cutoff,cfg,spec):
     old_cfg=getattr(saved['state']['model'],'cfg',None)
-    if old_cfg is None or semantic_config(old_cfg)!=semantic_config(cfg):return False
+    if old_cfg is None or semantic_config(old_cfg,model_only=True)!=semantic_config(cfg,model_only=True):return False
     description=json.dumps(dict(cfg=old_cfg,spec=spec),sort_keys=True,ensure_ascii=False).encode()
     candidates=[]
     for name,code in _legacy_code():

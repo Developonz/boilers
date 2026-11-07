@@ -179,7 +179,9 @@ class RuntimePerformanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp,redirect_stdout(io.StringIO()):
             cfg=fixture(tmp);root=Path(cfg['output'])
             with patch('monitoring_v3.pipeline.score_month',side_effect=RuntimeError('simulated scoring failure')):
-                with self.assertRaisesRegex(RuntimeError,'simulated scoring failure'):run(cfg)
+                failed=run(cfg)
+            self.assertTrue(failed['status'].status.eq('failed').all())
+            self.assertTrue(failed['status'].reason.str.contains('simulated scoring failure').all())
             index=pd.read_csv(root/'models.csv');export=Path(index.iloc[0].model_dir)
             self.assertTrue((export/'model.py').exists());self.assertTrue((export/'manifest.json').exists())
             model=Model(export);contexts,_=load_sources(cfg)

@@ -6,7 +6,7 @@ from .risk_reporting import alarm_risk_table
 
 
 def plot_training_timeline(timeline,context,cfg,title='',risk=None,statuses=None,
-                           view='mean::instant',start=None,end=None):
+                           view='mean::instant',start=None,end=None,show_risk=True):
     import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
     from matplotlib.lines import Line2D
@@ -28,7 +28,9 @@ def plot_training_timeline(timeline,context,cfg,title='',risk=None,statuses=None
     modes=context['regime']['mode'].reindex(d.index)
     running=modes.isin(['работа','пуск']);stopped=modes.eq('стоит')
     ratio=d.ratio.where(np.isfinite(d.ratio)).mask(stopped,0.)
-    daily=ratio.resample('1D').max()
+    score=d.get('smoothed',d.get('score',d.ratio));score=score.where(np.isfinite(score)&d.ratio.notna())
+    threshold=d['threshold'] if 'threshold' in d else score.div(d.ratio).fillna(1.).where(d.ratio.notna())
+    threshold=threshold.where(np.isfinite(threshold))
     def spans(mask):
         values=mask.to_numpy(bool);cont=d.index.to_series().diff().eq(pd.Timedelta(cfg['step'])).to_numpy()
         starts=np.flatnonzero(values&(~np.r_[False,values[:-1]]|~cont))
@@ -39,9 +41,10 @@ def plot_training_timeline(timeline,context,cfg,title='',risk=None,statuses=None
     for event in context['events'].itertuples():
         if pd.isna(event.start) or event.start>=right or event.end<=left:continue
         ax.axvspan(event.start,event.end,color=colors.get(event.type,'#8e44ad'),alpha=.25,lw=0)
-    ax.plot(daily.index,daily,color='#2c3e50',lw=1)
-    ax.axhline(1,color='#c0392b',ls='--',lw=1.2);_score_scale(ax,daily)
-    ax.set_ylabel('ошибка / порог')
+    ax.plot(d.index,score,color='#2c3e50',lw=.8)
+    ax.step(d.index,threshold,where='post',color='#c0392b',ls='--',lw=1.2)
+    _score_scale(ax,pd.concat([score,threshold]))
+    ax.set_ylabel('сглаженное отклонение / порог (баллы)')
     metrics,_=evaluate(timeline,context['events'],cfg,start=left,end=right)
     number=lambda v: f'{v:.3f}' if np.isfinite(v) else '—'
     ax.set_title(f'{title}\n{view}: PR AUC {number(metrics["average_precision"])} '
@@ -62,7 +65,7 @@ def plot_training_timeline(timeline,context,cfg,title='',risk=None,statuses=None
         # All alarms retain an ID. Long explanations are in the full table;
         # compact labels use staggered lanes and rotation to limit overlap.
         pieces=[]
-        for h in cfg['risk_horizons']:
+        for h in (cfg['risk_horizons'] if show_risk else []):
             value=getattr(alarm,f'risk_{h}h_at_confirmation',np.nan)
             raw=getattr(alarm,f'risk_{h}h_score_at_confirmation',np.nan)
             maximum=getattr(alarm,f'risk_{h}h_max_probability',np.nan)
@@ -80,7 +83,7 @@ def plot_training_timeline(timeline,context,cfg,title='',risk=None,statuses=None
             bbox=dict(facecolor='white',alpha=.8,edgecolor='none',pad=1),clip_on=True)
     ax2.set_ylim(0,2);ax2.set_yticks([.5,1.5],['тревога','котёл'],fontsize=9)
     ax2.grid(False);ax2.set_xlim(left,right);K.date_axis(ax2)
-    handles=[Line2D([0],[0],color='#2c3e50',label='ошибка / порог (максимум за сутки; 0 — стоит)'),
+    handles=[Line2D([0],[0],color='#2c3e50',label='сглаженное отклонение'),
         Line2D([0],[0],color='#c0392b',ls='--',label='порог'),
         Patch(color=colors['Авария'],alpha=.4,label='аварийный ремонт'),
         Patch(color=colors['План'],alpha=.4,label='плановый ремонт'),
@@ -89,6 +92,7 @@ def plot_training_timeline(timeline,context,cfg,title='',risk=None,statuses=None
         Patch(color='#c0392b',label='тревога'),Patch(facecolor='none',edgecolor='#8e44ad',hatch='///',label='режим неизвестен'),
         Patch(facecolor='none',edgecolor='#95a5a6',hatch='///',label='работа без оценки')]
     fig.legend(handles=handles,loc='lower center',ncol=4,bbox_to_anchor=(.5,-.08),fontsize=8)
-    fig.text(.01,-.12,'Риск: оценка при подтверждении → максимум ПОСЛЕ подтверждения. '
-        '«Балл» не является вероятностью. Даты и причины отсутствия — в таблице тревог.',fontsize=8)
+    if show_risk:
+        fig.text(.01,-.12,'Риск: оценка при подтверждении → максимум ПОСЛЕ подтверждения. '
+            '«Балл» не является вероятностью. Даты и причины отсутствия — в таблице тревог.',fontsize=8)
     fig.tight_layout();return fig,table

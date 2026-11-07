@@ -15,6 +15,7 @@ from .preparation import regimes
 from .alarm_scores import alarm_stream,view_policy
 from .checkpoint_cache import STATE_CONTRACT
 from .models import CORRECTION_BASES
+from .threshold_policy import split_view,write_tables as write_threshold_tables
 
 EXPORT_VERSION='monitoring-3.2'
 
@@ -27,6 +28,7 @@ def export(state, context, spec, cfg, folder, fingerprint=None,importance_dir=No
                    declared_units=context.get('declared_units',{}),
                    source_load_name=next((r['original'] for r in context.get('original_roles',[]) if r['role']=='load'),context['load']))
     joblib.dump(package, folder/'state.joblib', compress=3)
+    write_threshold_tables(state,context['unit'],folder)
     model=state['model']
     if getattr(model,'sensor_input_mode',None) in ('all_other','all'):
         mode=model.sensor_input_mode
@@ -82,7 +84,8 @@ def load(folder=None):
     (folder/'model.py').write_text(loader, encoding='utf-8')
     thresholds = state['thresholds'].get(context['unit']) or next(iter(state['thresholds'].values()))
     views = [dict(name=v, top=1, slow_h=cfg['slow_hours'] if v.endswith('slow48') else 0,
-                  thr=float(t[str(cfg['alarm_budget'])]['threshold']) if np.isfinite(t[str(cfg['alarm_budget'])]['threshold']) else None,
+                  thr=float(t[str(cfg['alarm_budget'])]['threshold']) if split_view(v)[0]=='global' and np.isfinite(t[str(cfg['alarm_budget'])]['threshold']) else None,
+                  threshold_method=split_view(v)[0],dynamic_threshold=split_view(v)[0]!='global',
                   kind='observed_change' if v.endswith('::event') else 'model_deviation') for v,t in thresholds.items()]
     metadata = dict(version=EXPORT_VERSION, core='incremental', input=spec['variant'], title=spec['method'],
                     run_col=context['load'], run_thr=context['threshold'], causal_cleaning=True,
@@ -173,8 +176,13 @@ class Model:
         start=pd.Timestamp(period_start) if period_start is not None else raw.index[0]
         context=scoring_context(context,self.spec,self.config,start,raw.index[-1]+pd.Timedelta(self.config['step']))
         raw=context['frame']
-        views,matrices,errors,features,med,spread=score_context(self.state,context,self.spec,self.config,return_expected=True)
+        interpreter=self.folder/'interpreter.joblib'
+        risk_heads=sorted(self.folder.glob('risk_*h.joblib'))
+        need_features=interpreter.exists() or bool(risk_heads)
+        views,matrices,errors,features,med,spread=score_context(self.state,context,self.spec,self.config,
+            return_expected=True,with_features=need_features)
         hourly, shares, episodes = {}, {}, []
+        share_cache={}
         for name, data in views.items():
             stream, eps = alarm_stream(data.ratio, view_policy(self.config,name))
             hourly[name, 'ошибка'] = data.score
@@ -185,27 +193,30 @@ class Model:
             hourly[name, 'тревога'] = stream.active
             hourly[name, 'уведомление'] = stream.notification
             hourly[name, 'покрытие'] = data.coverage
-            a = matrices[name]
-            shares[name] = a.div(a.sum(axis=1).replace(0,np.nan), axis=0)*100
+            _,base_view=split_view(name)
+            if base_view not in share_cache:
+                a=matrices[name]
+                share_cache[base_view]=a.div(a.sum(axis=1).replace(0,np.nan),axis=0)*100
+            shares[name]=share_cache[base_view]
             for e in eps.itertuples():
                 episodes.append({'вид':name, 'начало':e.confirmed, 'конец':e.end,
                                  'часов':float((e.end-e.confirmed)/pd.Timedelta('1h')), 'пик':e.peak,
                                  'главные датчики':'', 'первое превышение':e.start})
         from .pipeline import dataset
         f,y = dataset(context, self.spec['variant'], self.spec['horizon'], self.config,method=self.spec['method'])
-        from .risk_dataset import alarm_features
-        primary,_=alarm_stream(views['mean::instant'].ratio,self.config)
-        features=alarm_features(features,primary,self.config).drop(columns=['episode_group'],errors='ignore')
+        if need_features:
+            from .risk_dataset import alarm_features
+            primary,_=alarm_stream(views['mean::instant'].ratio,self.config)
+            features=alarm_features(features,primary,self.config).drop(columns=['episode_group'],errors='ignore')
         expected = pd.concat({'ожидание':med, 'разброс':spread, 'факт':y}, axis=1).swaplevel(0,1,axis=1).sort_index(axis=1)
         interpretation = pd.DataFrame(dict(label='unknown', confidence=np.nan), index=raw.index)
-        head = self.folder/'interpreter.joblib'
-        if head.exists():
+        if interpreter.exists():
             from .interpretation import predict_head
-            package=joblib.load(head)
+            package=joblib.load(interpreter)
             interpretation = predict_head(package, features)
             if package.get('available_at'):
                 interpretation.loc[interpretation.index < pd.Timestamp(package['available_at']),['label','confidence']]=['unknown',np.nan]
-        for risk_head in sorted(self.folder.glob('risk_*h.joblib')):
+        for risk_head in risk_heads:
             hours=risk_head.stem[len('risk_'):-1]
             if risk_head.exists():
                 from .interpretation import predict_head
@@ -223,7 +234,8 @@ class Model:
                     interpretation.loc[interpretation.index < pd.Timestamp(package['available_at']),f'risk_{hours}h']=np.nan
                     interpretation.loc[interpretation.index < pd.Timestamp(package['available_at']),f'risk_{hours}h_score']=np.nan
         interpretation.loc[~context['eligible'],'label']='unknown'
-        unusable=~context['eligible']|~features.features_valid.fillna(False)
+        unusable=~context['eligible']
+        if need_features:unusable=unusable|~features.features_valid.fillna(False)
         interpretation.loc[unusable,'confidence']=np.nan
         interpretation.loc[unusable,'label']='unknown'
         return SimpleNamespace(hourly=pd.DataFrame(hourly, index=raw.index), mode=context['regime']['mode'],

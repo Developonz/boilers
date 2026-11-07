@@ -18,6 +18,10 @@ def cell(kind,source,hidden=False):
 
 
 def build():
+    if TARGET.exists() and 'import detector_notebook_clean as DR' in TARGET.read_text(encoding='utf-8'):
+        from update_02_clean import update
+        update(TARGET,ROOT/'lib')
+        return TARGET
     # Keep the user's explicitly entered source/training configuration on rebuild.
     settings={'models':['CatBoost'],'feature_sets':['conditions'],'scenarios':['local']}
     rules={'defaults':{},'sensors':{}}
@@ -69,7 +73,7 @@ for _path in (TRAINING_DIR, TRAINING_DIR/"lib"):
 from notebook_reports import notebook_config
 from monitoring_v3.data import load_sources
 import monitoring_v3.pipeline as LF
-if not hasattr(LF, "CORRECTION_BASES") or len(LF.CORRECTION_BASES) != 3:
+if not hasattr(LF, "CORRECTION_BASES") or len(LF.CORRECTION_BASES) != 3 or getattr(LF, "THRESHOLD_RUNTIME_CONTRACT", 0) < 3:
     raise RuntimeError("В памяти Jupyter старая версия библиотек. После замены lib перезапустите ядро один раз, затем выполните ноутбук сверху вниз. Сохранённые модели удалять не нужно.")
 print("Python:", sys.executable)
 print("Папка проекта:", TRAINING_DIR)
@@ -135,6 +139,7 @@ print("Папка проекта:", TRAINING_DIR)
 # "feature_sets": ["conditions", "related"],
 # "first_test": "2025-03-01", "output": "runs/my_experiment",
 # "run_thresholds": {"К-5": 140}, "validate_candidate": False,
+# "threshold_policy": {"methods": ["global", "regime", "quantile", "conformal"], "quantile": 0.99},
 
 SENSOR_RULES = '''+pprint.pformat(rules,width=100,sort_dicts=False)+'''
 
@@ -168,8 +173,17 @@ DATA_SUMMARY = DR.preparation_report(CONTEXTS, ISSUES, CFG)
 
 Для каждого месячного среза используются только сведения, доступные к его началу.
 Допущенная прошлая норма разделяется на обучение, проверку кандидата (если включена) и калибровку.
+Сравниваются единый, режимный, квантильный и квантильный с конформной поправкой пороги.
+Ранняя отложенная история используется для масштаба ошибок и модели порога, следующая — для конформной
+поправки, последняя — для коэффициента под бюджет уведомлений. На будущих тестовых месяцах подбор не выполняется.
 Калибровка выбирает порог по ограничениям на частоту фоновых уведомлений и долю фона в тревоге;
-это **не** поиск лучшего F1 на тестовых авариях. Следующий месяц оценивается уже зафиксированной моделью и порогом.
+это **не** поиск лучшего F1 на тестовых авариях. В следующем месяце модели зафиксированы,
+а динамический порог зависит только от текущих разрешённых условий (по умолчанию нагрузка и топливный режим).
+Собственные отклонения и их лаги не подаются модели порога. При нехватке истории/неизвестном режиме используется
+явно отмеченный единый порог. Это не пропуск обучения основного регрессора.
+В каждом блоке показываются графики всех способов: сглаженное отклонение и ломаная действующего порога.
+Метрики считаются отдельно. По умолчанию подробные отчёты используют выбранный alarm_budget;
+для всех бюджетов задайте REPORT.budgets=CFG["alarm_budgets"]. Общая таблица содержит все бюджеты.
 Затем история расширяется и предыдущая модель обновляется. При непригодном обновлении сохраняется предыдущая модель.
 
 Существующий обновляемый индикатор показывает текущую операцию и датчик. После завершения запуска автоматически
@@ -185,7 +199,8 @@ DATA_SUMMARY = DR.preparation_report(CONTEXTS, ISSUES, CFG)
 TRAINING_RESULT = None
 try:
     if "train_classifiers" in inspect.signature(LF.run).parameters:
-        TRAINING_RESULT = LF.run(CFG, train_classifiers=False)
+        TRAINING_RESULT = LF.run(CFG, train_classifiers=False, contexts=CONTEXTS,
+            live_options={"show_risk": False, "start": REPORT.get("start"), "end": REPORT.get("end")})
     else:
         # Совместимость со старой библиотекой: обучение риска также отключено.
         print("Используется старая библиотека. Для ускорения расчёта без признаков риска обновите training/lib.")

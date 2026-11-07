@@ -68,7 +68,7 @@ class CheckpointCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp,redirect_stdout(io.StringIO()):
             cfg=fixture(tmp);old=Path(tmp)/'old';old.mkdir()
             with zipfile.ZipFile(archive) as package:package.extractall(old)
-            legacy={k:v for k,v in cfg.items() if k not in ('history_policy','regime_policy','risk_policy','critical_sensors','event_overrides')}
+            legacy={k:v for k,v in cfg.items() if k not in ('history_policy','regime_policy','risk_policy','critical_sensors','event_overrides','related_policy','threshold_policy')}
             config=Path(tmp)/'old_cfg.json';config.write_text(json.dumps(legacy,ensure_ascii=False),encoding='utf-8')
             program='\n'.join(['import sys,json',f'sys.path[:0]={repr([str(old/"training/lib"),str(ROOT/"lib")])}',
                 'from monitoring_v3.pipeline import run',f'run(json.load(open({str(config)!r},encoding="utf-8")))'])
