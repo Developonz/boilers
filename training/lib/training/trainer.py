@@ -38,6 +38,8 @@ class MonthlyTrainer:
         )
         original_previous = previous
         retracted = set(previous.get("ingested", ())) - set(f.index) if previous else set()
+        if previous:
+            retracted |= set(getattr(previous["model"], "aakr_tuning_indices", ())) - set(f.index)
         if retracted and (not recalibrate_only):
             previous = None
 
@@ -114,6 +116,20 @@ class MonthlyTrainer:
         train, val, cal, reserved_cal, reserved_val, partition_audit = partition_history(
             f, partition_cfg, original_previous
         )
+        tuning = np.zeros(len(f), bool)
+        reserved_kernel = (
+            set(original_previous.get("reserved_kernel", ())) if original_previous else set()
+        )
+        modern_aakr = ModelFactory.kernel_family(spec["method"]) == "AAKR" and cfg.get(
+            "aakr_policy", {}
+        ).get("enabled")
+        if modern_aakr and not recalibrate_only:
+            from .aakr import reserve_tuning
+
+            train, tuning, reserved_kernel = reserve_tuning(
+                f, train, partition_cfg, original_previous
+            )
+            partition_audit.update(train=int(train.sum()), kernel_tuning=int(tuning.sum()))
         if train.sum() < required_train or cal.sum() < cfg["calibration_rows"]:
             reason = (
                 "insufficient_training_data"
@@ -139,7 +155,7 @@ class MonthlyTrainer:
             )
         cal_start = times[cal].min()
         model, reference, ingested, audit = self._fit_or_update(
-            f, y, train, val, spec, previous, retracted, recalibrate_only, phase
+            f, y, train, val, spec, previous, retracted, recalibrate_only, phase, tuning=tuning
         )
         errors, ref_errors = ({}, {})
         parts = calibration_parts(f.loc[cal].index, cfg)
@@ -244,6 +260,13 @@ class MonthlyTrainer:
             "calibration_sensor_diagnostics", []
         )
         audit["threshold_partitions"] = parts.value_counts().to_dict()
+        if hasattr(model, "aakr_settings"):
+            audit["aakr"] = dict(
+                h=model.kernel.h,
+                memory_rows=len(model.memory_f),
+                tuning_status=model.aakr_tuning_status,
+                robust=model.method == "AAKRRobust",
+            )
         if classical:
             audit["complete_vector_missingness"] = vector_missingness
         audit["model_fitted_at"] = (
@@ -289,6 +312,7 @@ class MonthlyTrainer:
                 weights_revision=weights_revision,
                 reserved_calibration=reserved_cal,
                 reserved_validation=reserved_val,
+                reserved_kernel=reserved_kernel,
                 scale=scale,
                 reference_scale=ref_scale,
                 thresholds=thresholds,
@@ -304,7 +328,7 @@ class MonthlyTrainer:
     def _normal_history(self, contexts, spec, cutoff):
         cfg = self.config
         fparts, yparts, admission = ({}, {}, {})
-        classical = spec["variant"] == "related" and spec["method"] in ("AAKR", "MSET")
+        classical = ModelFactory.classical_kernel(spec["method"], spec["variant"])
         vector_missingness = []
         for u in spec["sources"]:
             c = contexts[u]
@@ -348,7 +372,9 @@ class MonthlyTrainer:
         f, y = (_pooled(fparts), _pooled(yparts))
         return (f, y, admission, vector_missingness, classical)
 
-    def _fit_or_update(self, f, y, train, val, spec, previous, retracted, recalibrate_only, phase):
+    def _fit_or_update(
+        self, f, y, train, val, spec, previous, retracted, recalibrate_only, phase, tuning=None
+    ):
         cfg = self.config
         balanced_rows = self.select_rows
         if previous is None:
@@ -357,6 +383,9 @@ class MonthlyTrainer:
                 f"первоначальное обучение: {int(train.sum())} строк, {len(y.columns)} целей"
             ):
                 model.fit_initial(f.loc[train], y.loc[train])
+                if tuning is not None and tuning.any():
+                    with phase("AAKR · подбор ширины ядра на независимой норме"):
+                        model.tune_bandwidth(f.loc[tuning], y.loc[tuning])
                 reference = model
             ingested = set(f.index[train].tolist())
             audit = dict(
@@ -426,11 +455,22 @@ class MonthlyTrainer:
                     else "обновление без проверки кандидата"
                 )
                 with phase(f"{label}: {len(nf)} новых строк"):
-                    model, audit = model.candidate(nf, ny, vf, vy)
+                    extra = {}
+                    if ModelFactory.kernel_family(spec["method"]) == "AAKR" and hasattr(
+                        model, "aakr_settings"
+                    ):
+                        extra["memory_history"] = (f.loc[train], y.loc[train])
+                        if tuning is not None and tuning.any():
+                            extra["tuning_data"] = (f.loc[tuning], y.loc[tuning])
+                    model, audit = model.candidate(nf, ny, vf, vy, **extra)
                 audit.update(
                     status="updated" if audit["accepted"] else "candidate_rejected",
                     new_rows=len(nf),
                 )
                 if audit["accepted"]:
-                    ingested.update(nf.index.tolist())
+                    ingested.update(
+                        f.index[train].tolist()
+                        if extra.get("memory_history") is not None
+                        else nf.index.tolist()
+                    )
         return (model, reference, ingested, audit)

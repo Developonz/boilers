@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from ..artifacts.serialization import load_artifact
+from ..models.registry import ModelFactory
 from .html import details, figure_html, read_csv, show_html, table
 
 
@@ -116,7 +117,9 @@ def preparation_report(contexts, issues, cfg):
                     + table("Пример y для этих же строк", y.loc[preview].reset_index()),
                 )
                 del x, y
-        if "related" in cfg["feature_sets"] and set(cfg["models"]) & {"AAKR", "MSET"}:
+        if any(
+            ModelFactory.classical_kernel(m, v) for m in cfg["models"] for v in cfg["feature_sets"]
+        ):
             x, y = dataset(c, "related", 0, cfg, method="AAKR")
             from ..models import RelatedKernelModel
             from ..preprocessing.history import healthy
@@ -214,7 +217,9 @@ def load_timeline(item, view, budget, cfg, context):
                 token = saved_state.get("compatibility")
                 old_cfg = getattr(saved_state["state"]["model"], "cfg", {})
                 del saved_state
-            if token is None or semantic_config(old_cfg) != semantic_config(cfg):
+            if token is None or semantic_config(old_cfg, method=item["method"]) != semantic_config(
+                cfg, method=item["method"]
+            ):
                 continue
             expected = score_fingerprint(context, end, token, value.get("threshold_token"))
             if value.get("fingerprint") == expected:

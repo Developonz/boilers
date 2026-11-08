@@ -18,6 +18,7 @@ _RELATED = frozenset({"conditions", "related"})
 _BUILTIN_VARIANTS = {
     "analogs": _CONDITIONS,
     "AAKR": _RELATED,
+    "AAKRRobust": _RELATED,
     "MSET": _RELATED,
     "CatBoost": frozenset({"conditions", "related", "forecast"}),
     "HistGradientBoosting": _CONDITIONS,
@@ -27,7 +28,7 @@ _BUILTIN_VARIANTS = {
 
 
 def predictor_class(method):
-    from .aakr import AAKRModel
+    from .aakr import AAKRModel, RobustAAKRModel
     from .analogs import AnalogsModel
     from .catboost import CatBoostModel
     from .histogram import HistogramModel
@@ -35,6 +36,7 @@ def predictor_class(method):
 
     classes = {
         "AAKR": AAKRModel,
+        "AAKRRobust": RobustAAKRModel,
         "MSET": MSETModel,
         "analogs": AnalogsModel,
         "CatBoost": CatBoostModel,
@@ -49,6 +51,14 @@ class ModelFactory:
     """Construct one model from an experiment specification."""
 
     _extensions: dict[tuple[str, str | None], Callable[[dict, dict], NormalPredictor]] = {}
+
+    @staticmethod
+    def kernel_family(method):
+        return {"AAKR": "AAKR", "AAKRRobust": "AAKR", "MSET": "MSET"}.get(method)
+
+    @classmethod
+    def classical_kernel(cls, method, variant):
+        return variant == "related" and cls.kernel_family(method) is not None
 
     @staticmethod
     def lifetime_classes():
@@ -112,6 +122,8 @@ class ModelFactory:
 
     @classmethod
     def create(cls, spec, cfg):
+        if spec["method"] == "AAKRRobust" and not cfg.get("aakr_policy", {}).get("enabled", True):
+            raise ValueError("AAKRRobust requires aakr_policy.enabled=True")
         if not cls.supports(spec["method"], spec["variant"]):
             raise ValueError(
                 f"Unsupported model/input combination: {spec['method']}/{spec['variant']}"
@@ -124,10 +136,12 @@ class ModelFactory:
         from .correction import AnalogCorrection, RelatedCorrectionModel
         from .multi import MultiTargetModel
         from .related import RelatedModel
-        from .related_kernel import RelatedKernelModel
+        from .related_kernel import RelatedKernelModel, RobustRelatedKernelModel
 
         method, variant = (spec["method"], spec["variant"])
-        if variant == "related" and method in ("AAKR", "MSET"):
+        if cls.classical_kernel(method, variant):
+            if method == "AAKRRobust":
+                return RobustRelatedKernelModel(method, cfg)
             return RelatedKernelModel(method, cfg)
         if variant == "related" and method in CORRECTION_BASES:
             return RelatedCorrectionModel(cfg, cfg["related_inputs"], CORRECTION_BASES[method])

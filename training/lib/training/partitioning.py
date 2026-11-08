@@ -17,6 +17,11 @@ def partition_history(features, cfg, previous=None):
     ordered = times.as_unit("ns").asi8[order]
     blocks = np.split(order, np.flatnonzero(np.diff(ordered)) + 1) if len(order) else []
     seen_time = pd.Index(times).isin({key[0] for key in ingested})
+    protected = (
+        pd.Index(times).isin({key[0] for key in previous.get("reserved_kernel", ())})
+        if previous
+        else np.zeros(len(ix), bool)
+    )
 
     def groups(mask, latest=False):
         return [
@@ -47,7 +52,9 @@ def partition_history(features, cfg, previous=None):
         else np.zeros(len(ix), bool)
     )
     val |= pd.Index(times).isin({key[0] for key in reserved_val}) & ~cal
-    train = ~(cal | val)
+    cal &= ~protected
+    val &= ~protected
+    train = ~(cal | val | protected)
     if (
         cfg.get("journal_comparison", cfg.get("detector_policy", {})).get(
             "allow_small_samples", False
@@ -57,9 +64,9 @@ def partition_history(features, cfg, previous=None):
         unique = times.unique().sort_values()
         if 1 < len(unique) < 668:
             count = min(len(unique) - 1, max(1, int(np.ceil(len(unique) * 0.2))))
-            cal = np.asarray(times.isin(unique[-count:]))
+            cal = np.asarray(times.isin(unique[-count:])) & ~protected
             val = np.zeros(len(ix), bool)
-            train = ~cal
+            train = ~(cal | protected)
     needed = max(cfg["calibration_rows"], cfg["min_sensor_rows"])
     committed = pd.Index(times).isin({key[0] for key in reserved_cal})
     shortage = max(0, cfg["min_train_rows"] - int(train.sum()))

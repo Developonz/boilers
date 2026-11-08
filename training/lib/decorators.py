@@ -10,7 +10,7 @@ def numerical_job(method):
 
     @wraps(method)
     def wrapped(self, *args, **kwargs):
-        with numerical_threads(self.config["threads"]):
+        with numerical_threads(self.config.get("threads", 2)):
             return method(self, *args, **kwargs)
 
     return wrapped

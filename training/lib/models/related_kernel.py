@@ -60,13 +60,13 @@ class RelatedKernelModel(KernelPredictor):
                 input_count=len(self.targets),
                 includes_self=True,
                 source="classical_all",
-                estimator="full_memory_MSET" if self.method == "MSET" else "AAKR",
+                estimator="full_memory_MSET" if self.method == "MSET" else self.method,
             )
             for c in self.targets
         ]
         return self
 
-    def update(self, features, targets):
+    def update(self, features, targets, *, memory_history=None):
         complete = self.complete_vectors(features, targets)
         self.vector_diagnostics = dict(
             input_rows=len(targets),
@@ -75,16 +75,42 @@ class RelatedKernelModel(KernelPredictor):
         )
         if not complete.any():
             return self
-        return super().update(self._conditions(features.loc[complete]), targets.loc[complete])
+        extra = (
+            {"memory_history": (self._conditions(memory_history[0]), memory_history[1])}
+            if memory_history is not None
+            else {}
+        )
+        return super().update(
+            self._conditions(features.loc[complete]), targets.loc[complete], **extra
+        )
 
     def expected(self, features, actual, **kwargs):
         complete = self.complete_vectors(features, actual.reindex(columns=self.targets))
         median = pd.DataFrame(np.nan, index=features.index, columns=self.targets)
         spread = median.copy()
+        if hasattr(self, "aakr_settings"):
+            median.attrs["aakr_support"] = pd.DataFrame(
+                {
+                    "aakr_context_distance": np.nan,
+                    "aakr_effective_context_analogs": 0.0,
+                    "aakr_supported": False,
+                    "aakr_support_limit": self.aakr_support_limit,
+                    "aakr_bandwidth": self.kernel.h,
+                },
+                index=features.index,
+            ).to_dict("records")
         if complete.any():
             m, s = super().expected(
                 self._conditions(features.loc[complete]), actual.loc[complete], **kwargs
             )
             median.loc[complete] = m
             spread.loc[complete] = s
+            if "aakr_support" in m.attrs:
+                support = pd.DataFrame(median.attrs["aakr_support"], index=features.index)
+                support.loc[complete] = pd.DataFrame(m.attrs["aakr_support"], index=m.index)
+                median.attrs["aakr_support"] = support.to_dict("records")
         return (median, spread)
+
+
+class RobustRelatedKernelModel(RelatedKernelModel):
+    """Full-vector AAKR with soft penalties for sparse abnormal input channels."""

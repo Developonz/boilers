@@ -12,6 +12,7 @@ import pandas as pd
 
 from .alarms.thresholds import DEFAULTS as THRESHOLD_DEFAULTS
 from .alarms.thresholds import METHODS as THRESHOLD_METHODS
+from .models.aakr_policy import options as aakr_options
 
 
 def comparison_options(overrides=None):
@@ -277,15 +278,23 @@ DEFAULTS = dict(
     critical_sensors=[],
     event_overrides=[],
     threshold_policy=deepcopy(THRESHOLD_DEFAULTS),
+    aakr_policy=aakr_options(),
 )
 
 
 def load(path=None, overrides=None):
     cfg = deepcopy(DEFAULTS)
+    requested = {}
     if path:
-        cfg.update(json.loads(Path(path).read_text(encoding="utf-8")))
+        requested.update(json.loads(Path(path).read_text(encoding="utf-8")))
     if overrides:
-        cfg.update(overrides)
+        requested.update(overrides)
+    cfg.update(requested)
+    # Preserve an explicitly configured historical memory budget. New runs with
+    # no override use the AAKR-specific 2500, without enlarging MSET dictionaries.
+    if "memory_rows" in requested and "memory_rows" not in requested.get("aakr_policy", {}):
+        cfg["aakr_policy"] = {**cfg["aakr_policy"], "memory_rows": requested["memory_rows"]}
+    cfg["aakr_policy"] = aakr_options(cfg["aakr_policy"])
     for key in (
         "history_policy",
         "regime_policy",

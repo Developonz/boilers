@@ -63,19 +63,22 @@ class NormalModel(object):
             {**rules.get("defaults", {}), **rules.get("sensors", {}).get(c, {})}
             for c in self.targets
         ]
+        self.target_kinds = {
+            c: rule.get("kind", "unreviewed") for c, rule in zip(self.targets, effective)
+        }
         limits = [
             max(float(rule.get("scale_floor", 0)), float(rule.get("resolution", 0)))
             for rule in effective
         ]
         self.floor = np.maximum(self.floor, limits)
         self.engineering_floor = self.floor.copy()
-        keep = balanced_rows(features, self.cfg["memory_rows"])
+        keep = self._memory_positions(features, targets)
         self.memory_f = features.iloc[keep].copy()
         self.memory_y = targets.iloc[keep].copy()
         self._fit_backend(features, targets)
         return self
 
-    def update(self, features, targets):
+    def update(self, features, targets, *, memory_history=None):
         if not len(features):
             return self
         if list(targets) != self.targets or list(features) != self.encoder.columns:
@@ -83,19 +86,28 @@ class NormalModel(object):
         if not self.incremental:
             return self
         self._update_backend(features, targets)
-        with phase(f"обновление памяти примеров: лимит {self.cfg['memory_rows']} строк"):
+        with phase(f"обновление памяти примеров: лимит {self._memory_limit()} строк"):
             self.counts += targets.count().to_numpy()
-            self.memory_f = pd.concat([self.memory_f, features])
-            self.memory_y = pd.concat([self.memory_y, targets])
-            keep = balanced_rows(self.memory_f, self.cfg["memory_rows"])
-            self.memory_f, self.memory_y = (self.memory_f.iloc[keep], self.memory_y.iloc[keep])
-            if self.rebuild_after_update:
-                self._rebuild_memory()
+            if memory_history is not None:
+                self.refresh_memory(*memory_history)
+            else:
+                self.memory_f = pd.concat([self.memory_f, features])
+                self.memory_y = pd.concat([self.memory_y, targets])
+                keep = self._memory_positions(self.memory_f, self.memory_y)
+                self.memory_f, self.memory_y = (self.memory_f.iloc[keep], self.memory_y.iloc[keep])
+                if self.rebuild_after_update:
+                    self._rebuild_memory()
             self.updates += 1
         return self
 
     def _fit_backend(self, features, targets):
         raise NotImplementedError("Initial fitting is not implemented")
+
+    def _memory_positions(self, features, targets=None):
+        return balanced_rows(features, self.cfg["memory_rows"])
+
+    def _memory_limit(self):
+        return self.cfg["memory_rows"]
 
     def _update_backend(self, features, targets):
         raise NotImplementedError("Incremental update is not implemented")
@@ -181,11 +193,27 @@ class NormalModel(object):
             )
         return rows
 
-    def candidate(self, features, targets, validation_f, validation_y):
+    def candidate(
+        self,
+        features,
+        targets,
+        validation_f,
+        validation_y,
+        *,
+        memory_history=None,
+        tuning_data=None,
+    ):
         with phase("копирование предыдущей модели"):
             candidate = snapshot_model(self)
         with phase("дообучение кандидата"):
-            candidate.update(features, targets)
+            candidate.update(
+                features,
+                targets,
+                **({"memory_history": memory_history} if memory_history is not None else {}),
+            )
+            if tuning_data is not None:
+                with phase("AAKR · подбор ширины ядра на независимой норме"):
+                    candidate.tune_bandwidth(*tuning_data)
         if not self.cfg.get("validate_candidate", True):
             progress = current_progress()
             if progress:

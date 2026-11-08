@@ -3,6 +3,7 @@
 import numpy as np
 import pandas as pd
 
+from ..models.registry import ModelFactory
 from ..preprocessing.rules import read_rules
 
 
@@ -10,9 +11,15 @@ def dataset(context, variant, horizon, cfg, method=None):
     f = context["features"].copy()
     y = context["cleaned"][context["targets"]].copy()
     eligible = context["eligible"].copy()
-    if variant == "related" and method in ("AAKR", "MSET"):
+    if ModelFactory.classical_kernel(method, variant):
         columns = [c for c, r in context["roles"].items() if r in ("load", "condition", "state")]
         f = context["cleaned"][columns].copy()
+        if ModelFactory.kernel_family(method) == "AAKR" and cfg.get("aakr_policy", {}).get(
+            "enabled"
+        ):
+            for name in ("evidence::fuel_mode", "regime_status"):
+                if name in context["regime"]:
+                    f["context::" + name] = context["regime"][name]
     elif variant == "related":
         f = pd.concat([f, y.add_prefix("sensor::")], axis=1)
     elif variant == "forecast":
@@ -30,6 +37,7 @@ def dataset(context, variant, horizon, cfg, method=None):
         )
     y = y.where(eligible, np.nan)
     f.attrs["load_column"] = context["load"]
+    f.attrs["state_columns"] = [c for c, r in context["roles"].items() if r == "state" and c in f]
     return (f, y)
 
 
@@ -98,5 +106,8 @@ def _pooled(tables):
         f.attrs["load_column"] = next(iter(loads))
     f.attrs["condition_columns"] = sorted(
         {c for d in tables.values() for c in d.attrs.get("condition_columns", []) if c in f}
+    )
+    f.attrs["state_columns"] = sorted(
+        {c for d in tables.values() for c in d.attrs.get("state_columns", []) if c in f}
     )
     return f

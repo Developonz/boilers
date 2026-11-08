@@ -6,6 +6,37 @@ import numpy as np
 import pandas as pd
 
 
+def aakr_support_figure(timeline):
+    """Saved per-hour support and selected bandwidth, not the latest model's values."""
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(3, 1, figsize=(14, 6), sharex=True)
+    axes[0].plot(
+        timeline.index,
+        timeline.aakr_context_distance,
+        lw=0.7,
+        label="Расстояние до нормальных условий",
+    )
+    axes[0].plot(
+        timeline.index, timeline.aakr_support_limit, lw=0.8, ls="--", label="Граница поддержки"
+    )
+    axes[0].set_yscale("symlog", linthresh=0.01)
+    axes[1].plot(
+        timeline.index,
+        timeline.aakr_effective_context_analogs,
+        lw=0.7,
+        label="Эффективное число аналогов по условиям",
+    )
+    axes[2].step(
+        timeline.index, timeline.aakr_bandwidth, where="post", lw=0.8, label="Ширина ядра h"
+    )
+    for ax in axes:
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.2)
+    fig.tight_layout()
+    return fig
+
+
 def plot_preparation(context):
     """Draw the actual prepared load and threshold, without reading a cached PNG."""
     import matplotlib.pyplot as plt

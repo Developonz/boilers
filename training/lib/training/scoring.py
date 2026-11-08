@@ -30,6 +30,7 @@ def calibration_errors(model, features, actual, fit_index=None):
     if hasattr(model, "floor"):
         model.floor = getattr(model, "engineering_floor", model.floor).copy()
     med, spread = model.expected(features, actual)
+    med.attrs.pop("aakr_support", None)
     if hasattr(model, "floor"):
         residual = actual.reindex(columns=model.targets).sub(med)
         measured = (
@@ -93,6 +94,8 @@ def score_context(state, context, spec, cfg, return_expected=False, with_feature
         else {}
     )
     med, spread = state["model"].expected(f, y, **options)
+    support_data = med.attrs.pop("aakr_support", None)
+    support = pd.DataFrame(support_data, index=med.index) if support_data is not None else None
     inputs = [c for c, r in context["roles"].items() if r in ("load", "condition", "state")]
     input_coverage = (
         context["cleaned"][inputs].notna().mean(axis=1) if inputs else pd.Series(0.0, index=f.index)
@@ -118,6 +121,9 @@ def score_context(state, context, spec, cfg, return_expected=False, with_feature
     views, matrices = score_views(e, state["scale"], cfg, state["groups"], rare, changed)
     views, matrices = apply_thresholds(views, matrices, state, context, cfg)
     for view, d in views.items():
+        if support is not None:
+            for column in support:
+                d[column] = support[column].reindex(d.index)
         d["eligible"] = context["eligible"]
         d["background_eligible"] = background_mask(context, cfg)
         if reuse_previous:

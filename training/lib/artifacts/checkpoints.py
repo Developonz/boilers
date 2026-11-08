@@ -13,14 +13,21 @@ from pathlib import Path
 import pandas as pd
 
 from ..config import DEFAULTS
+from ..models.registry import ModelFactory
 from ..paths import PACKAGE_ROOT
 
 STATE_CONTRACT = 4
 LIBRARIES = ("numpy", "pandas", "scipy", "scikit-learn", "catboost", "joblib")
 
 
-def semantic_config(cfg, model_only=False):
+def semantic_config(cfg, model_only=False, method=None):
     result = {**DEFAULTS, **cfg}
+    if "aakr_policy" not in cfg:
+        result["aakr_policy"] = {**DEFAULTS["aakr_policy"], "enabled": False}
+    if not result["aakr_policy"].get("enabled", False):
+        result.pop("aakr_policy")
+    if method is not None and ModelFactory.kernel_family(method) != "AAKR":
+        result.pop("aakr_policy", None)
     result = {
         k: v
         for k, v in result.items()
@@ -65,11 +72,16 @@ def signatures(contexts, cutoff, cfg, spec):
     )
     for source in sorted(PACKAGE_ROOT.rglob("*.py")):
         implementation.update(source.read_bytes())
-    state_description = dict(
-        contract=STATE_CONTRACT, cfg=semantic_config(cfg, model_only=True), spec=spec
-    )
-    if spec["variant"] == "related" and spec["method"] in ("AAKR", "MSET"):
+    semantic = semantic_config(cfg, model_only=True)
+    if ModelFactory.kernel_family(spec["method"]) != "AAKR":
+        semantic.pop("aakr_policy", None)
+    state_description = dict(contract=STATE_CONTRACT, cfg=semantic, spec=spec)
+    if ModelFactory.classical_kernel(spec["method"], spec["variant"]):
         state_description["kernel_related_contract"] = "classical_all_pinv_complete_v2"
+    if ModelFactory.kernel_family(spec["method"]) == "AAKR" and cfg.get("aakr_policy", {}).get(
+        "enabled"
+    ):
+        state_description["aakr_contract"] = "seasonal_memory_temporal_bandwidth_categorical_v3"
     if spec["variant"] == "related" and spec["method"] in (
         "CatBoostCorrection",
         "AAKR+CatBoostCorrection",
@@ -115,9 +127,16 @@ def _legacy_code():
 
 def legacy_compatible(saved, contexts, cutoff, cfg, spec):
     old_cfg = getattr(saved["state"]["model"], "cfg", None)
-    if old_cfg is None or semantic_config(old_cfg, model_only=True) != semantic_config(
-        cfg, model_only=True
-    ):
+    if old_cfg is None:
+        return False
+    old_semantic, new_semantic = (
+        semantic_config(old_cfg, model_only=True),
+        semantic_config(cfg, model_only=True),
+    )
+    if ModelFactory.kernel_family(spec["method"]) != "AAKR":
+        old_semantic.pop("aakr_policy", None)
+        new_semantic.pop("aakr_policy", None)
+    if old_semantic != new_semantic:
         return False
     description = json.dumps(
         dict(cfg=old_cfg, spec=spec), sort_keys=True, ensure_ascii=False

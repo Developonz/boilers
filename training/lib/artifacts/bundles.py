@@ -80,6 +80,8 @@ def detector_files(config, manifest):
         "sensors.csv",
         "scaler.json",
     }
+    if config.get("aakr_contract") == 1:
+        required.update({"aakr.json", "aakr_memory.csv", "aakr_bandwidth.csv"})
     if "lib/inference/runtime.py" in manifest:
         required.update(
             {

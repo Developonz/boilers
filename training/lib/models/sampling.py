@@ -27,14 +27,18 @@ def balanced_rows(features, limit):
         )
         strata = strata + "|" + bins
     cells = [np.flatnonzero(strata.to_numpy() == s) for s in sorted(strata.unique())]
-    chosen = []
-    sequences = [
-        cell[np.linspace(0, len(cell) - 1, min(len(cell), limit)).astype(int)] for cell in cells
-    ]
-    for rank in range(limit):
-        for seq in sequences:
-            if rank < len(seq):
-                chosen.append(seq[rank])
-                if len(chosen) == limit:
-                    return np.sort(chosen)
-    return np.sort(chosen)
+    # Allocate final quotas BEFORE spacing observations within each group.
+    # Taking prefixes of independently spaced long sequences kept only old hours.
+    quotas = np.zeros(len(cells), dtype=int)
+    while quotas.sum() < limit:
+        active = np.flatnonzero(quotas < np.array([len(c) for c in cells]))
+        quotas[active[: limit - int(quotas.sum())]] += 1
+    return np.sort(
+        np.concatenate(
+            [
+                cell[np.linspace(0, len(cell) - 1, count).astype(int)]
+                for cell, count in zip(cells, quotas)
+                if count
+            ]
+        )
+    )

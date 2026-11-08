@@ -17,6 +17,7 @@ from ..alarms.thresholds import write_tables as write_threshold_tables
 from ..artifacts.bundles import file_digest
 from ..artifacts.checkpoints import STATE_CONTRACT
 from ..artifacts.serialization import load_artifact
+from ..decorators import numerical_job
 from ..models import CORRECTION_BASES
 from ..paths import PACKAGE_ROOT
 from ..preprocessing.regimes import regimes
@@ -49,6 +50,55 @@ def export(state, context, spec, cfg, folder, fingerprint=None, importance_dir=N
     joblib.dump(package, folder / "state.joblib", compress=3)
     write_threshold_tables(state, context["unit"], folder)
     model = state["model"]
+    if hasattr(model, "aakr_settings"):
+        from ..models.aakr_memory import memory_table
+
+        coverage = getattr(model, "aakr_memory_coverage", None)
+        if coverage is None:
+            coverage = memory_table(model.memory_f, model.aakr_settings)
+        coverage.to_csv(folder / "aakr_memory.csv", index=False, encoding="utf-8-sig")
+        pd.DataFrame(
+            model.aakr_tuning,
+            columns=[
+                "h",
+                "normal_error",
+                "tail_error",
+                "fault_follow",
+                "spillover",
+                "coverage",
+                "objective",
+                "rows",
+                "moments",
+                "first",
+                "last",
+            ],
+        ).to_csv(folder / "aakr_bandwidth.csv", index=False, encoding="utf-8-sig")
+        (folder / "aakr.json").write_text(
+            json.dumps(
+                dict(
+                    policy=model.aakr_settings,
+                    h=model.kernel.h,
+                    status=model.aakr_tuning_status,
+                    memory_rows=len(model.memory_f),
+                    support_limit=model.aakr_support_limit,
+                    normalization="frozen_initial_training",
+                    robust=model.method == "AAKRRobust",
+                    categorical_distance=(
+                        dict(
+                            columns=model.aakr_category_columns,
+                            weight=model.aakr_settings["categorical_weight"],
+                            metric="mean_original_feature_mismatch",
+                            numeric_coordinates=model.kernel.distance_columns.tolist(),
+                        )
+                        if hasattr(model, "aakr_category_columns")
+                        else None
+                    ),
+                ),
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     if getattr(model, "sensor_input_mode", None) in ("all_other", "all"):
         mode = model.sensor_input_mode
         (folder / "sensor_inputs.json").write_text(
@@ -198,6 +248,10 @@ def load(folder=None):
         calibration_strategy="current_version_heldout",
         label_status="causes require reviewed episodes",
     )
+    if hasattr(model, "aakr_settings"):
+        metadata["aakr_contract"] = 1
+        metadata["aakr_bandwidth"] = model.kernel.h
+        metadata["aakr_memory_rows"] = len(model.memory_f)
     if spec["method"] in CORRECTION_BASES:
         metadata["correction_base"] = CORRECTION_BASES[spec["method"]]
         metadata["correction_inputs"] = (
@@ -285,6 +339,7 @@ class Model:
         evidence = evidence_features(cleaned, self.regime_spec) if self.regime_spec else None
         return regimes(cleaned[self.cfg["run_col"]], self.threshold, self.config, evidence)["mode"]
 
+    @numerical_job
     def score(self, frame, prepared=False, period_start=None):
         raw = frame.rename(columns=self.cfg.get("input_aliases", {})).copy()
         if not isinstance(raw.index, pd.DatetimeIndex):
@@ -348,6 +403,9 @@ class Model:
             hourly[name, "тревога"] = stream.active
             hourly[name, "уведомление"] = stream.notification
             hourly[name, "покрытие"] = data.coverage
+            for column in data:
+                if column.startswith("aakr_"):
+                    hourly[name, column] = data[column]
             _, base_view = split_view(name)
             if base_view not in share_cache:
                 a = matrices[name]

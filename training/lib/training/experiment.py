@@ -318,7 +318,8 @@ class ExperimentRunner:
                         month = saved["month"]
                         if "model_token" not in saved:
                             saved.update(
-                                model_token=state_token, report_config=semantic_config(cfg)
+                                model_token=state_token,
+                                report_config=semantic_config(cfg, method=spec["method"]),
                             )
                             atomic_dump(saved, cached)
                         progress.say("Восстановлены сохранённые оценки месяца: " + str(cached))
@@ -331,7 +332,7 @@ class ExperimentRunner:
                                 fingerprint=score_token,
                                 model_token=state_token,
                                 threshold_token=threshold_signature(cfg),
-                                report_config=semantic_config(cfg),
+                                report_config=semantic_config(cfg, method=spec["method"]),
                                 month=month,
                             ),
                             cached,

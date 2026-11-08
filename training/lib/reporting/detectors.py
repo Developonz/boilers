@@ -10,6 +10,7 @@ import pandas as pd
 from ..events.evaluation import evaluation_events
 from ..events.intervals import label_intervals as _intervals
 from ..events.journal import ANOMALY, STATE, background_mask, options
+from ..models.registry import ModelFactory
 from ..training.datasets import align_contexts, transfer_preparation
 from . import detector_reports as BASE
 from .html import details, figure_html, read_csv, show_html, table
@@ -51,7 +52,9 @@ def preparation_report(contexts, issues, cfg):
                 annotation="журнал" if journal else "заявки",
             )
         )
-        if "related" in cfg["feature_sets"] and set(cfg["models"]) & {"AAKR", "MSET"}:
+        if any(
+            ModelFactory.classical_kernel(m, v) for m in cfg["models"] for v in cfg["feature_sets"]
+        ):
             physical = [
                 s for s, r in c["roles"].items() if r in ("load", "condition", "state", "target")
             ]
@@ -377,6 +380,13 @@ class DetectorNotebookReport:
                     if journal:
                         body += "<p>Журнальные аномалии и ±5 часов исключены из ложных тревог; предаварийный класс не меняется.</p>"
                     body += classification
+                    if "aakr_context_distance" in d and view == views[0] and budget == budgets[0]:
+                        from .plots import aakr_support_figure
+
+                        body += details(
+                            "AAKR · поддержка нормой и ширина ядра",
+                            figure_html(aakr_support_figure(d), dest / "aakr_support.png"),
+                        )
                     if partial:
                         body = (
                             "<p>Промежуточный результат из сохранённых месячных оценок.</p>" + body
@@ -397,6 +407,22 @@ class DetectorNotebookReport:
                 parts.append(
                     "<p>Модель для дашборда: <code>" + escape(str(model.resolve())) + "</code></p>"
                 )
+                if (model / "aakr.json").exists():
+                    settings = json.loads((model / "aakr.json").read_text(encoding="utf-8"))
+                    parts.append(
+                        "<p>AAKR: память "
+                        + str(settings["memory_rows"])
+                        + " строк; h="
+                        + str(settings["h"])
+                        + "; подбор: "
+                        + escape(settings["status"])
+                        + ".</p>"
+                    )
+                    for filename, title in [
+                        ("aakr_memory.csv", "AAKR · память по котлам, сезонам и режимам"),
+                        ("aakr_bandwidth.csv", "AAKR · подбор ширины ядра на независимом прошлом"),
+                    ]:
+                        parts.append(table(title, read_csv(model / filename)))
             block = details(label, "".join(parts))
             (report_dir / "report.html").write_text(
                 '<meta charset="utf-8">' + block, encoding="utf-8"

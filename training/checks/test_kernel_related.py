@@ -84,6 +84,9 @@ class KernelRelatedTests(unittest.TestCase):
 
     def test_classical_kernels_match_direct_matrix_formulas(self):
         x, y, cfg = sample()
+        # The baseline is the unmodified classical kernel; context/seasonal
+        # preferences are checked separately by the AAKR policy contracts.
+        cfg["aakr_policy"]["enabled"] = False
         f = pd.concat([x, y.add_prefix("sensor::")], axis=1)
         cfg["memory_rows"] = 30
         for method in ("AAKR", "MSET"):
