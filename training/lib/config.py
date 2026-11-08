@@ -13,6 +13,194 @@ import pandas as pd
 from .alarms.thresholds import DEFAULTS as THRESHOLD_DEFAULTS
 from .alarms.thresholds import METHODS as THRESHOLD_METHODS
 
+
+def comparison_options(overrides=None):
+    """Sources and calendar for the optional journal comparison in notebook 02."""
+    defaults = dict(
+        old_root="opc_wide",
+        new_root="opc_wide_new",
+        old_paths={},
+        new_paths={},
+        output="runs/journal_comparison",
+        start="2025-07-01",
+        first_test="2025-10-01",
+        stop=None,
+    )
+    extra = set(overrides or {}) - set(defaults)
+    if extra:
+        raise ValueError("Неизвестные параметры COMPARISON: " + str(sorted(extra)))
+    result = {**deepcopy(defaults), **deepcopy(overrides or {})}
+    for key in ("old_root", "new_root", "output"):
+        if not isinstance(result[key], (str, Path)) or not str(result[key]).strip():
+            raise ValueError("COMPARISON." + key + ": укажите папку")
+        result[key] = str(result[key])
+    for key in ("old_paths", "new_paths"):
+        if not isinstance(result[key], dict):
+            raise ValueError("COMPARISON." + key + ": нужен словарь котёл → файл")
+    first = pd.Timestamp(result["first_test"])
+    if pd.isna(first) or first.tz is not None or first != first.to_period("M").to_timestamp():
+        raise ValueError("COMPARISON.first_test: первое число месяца без часового пояса")
+    for key in ("start", "stop"):
+        if result[key] is None:
+            continue
+        stamp = pd.Timestamp(result[key])
+        if pd.isna(stamp) or stamp.tz is not None:
+            raise ValueError("COMPARISON." + key + ": нужна локальная дата")
+        if (key == "start" and stamp >= first) or (key == "stop" and stamp <= first):
+            raise ValueError("COMPARISON: start < first_test < stop")
+    return result
+
+
+def lifetime_options(overrides=None, *, validate_regressor=True):
+    """One configuration contract for notebook 04 and portable inference."""
+    from .models.registry import ModelFactory
+
+    overrides = dict(overrides or {})
+    # Configuration compatibility only; implementations and module names stay canonical.
+    for old in list(overrides):
+        if old.startswith("aakr_"):
+            new = "regressor_" + old[5:]
+            if new in overrides and overrides[new] != overrides[old]:
+                raise ValueError(f"Противоречивые параметры {old} и {new}")
+            overrides[new] = overrides.pop(old)
+    if overrides.get("trigger") == "aakr":
+        overrides["trigger"] = "regressor"
+    if "feature_sets" in overrides:
+        overrides["feature_sets"] = [
+            "sensors_regressor" if v == "sensors_aakr" else v for v in overrides["feature_sets"]
+        ]
+    defaults = dict(
+        methods=["unit", "group"],
+        models=["Empirical", "SurvivalAFT", "CompetingRisk"],
+        feature_sets=["sensors", "sensors_regressor"],
+        trigger="regressor",
+        landmark_hours=6,
+        train_step_hours=24,
+        horizon_hours=720,
+        bin_hours=6,
+        horizons=[24, 72, 168, 720],
+        train_end=None,
+        validation_end=None,
+        test_end=None,
+        validation_days=90,
+        test_days=90,
+        embargo_hours=24,
+        iterations=300,
+        depth=4,
+        learning_rate=0.05,
+        threads=2,
+        seed=42,
+        early_stopping_rounds=40,
+        aft_scales=[0.5, 1.0, 2.0],
+        max_features=128,
+        max_matrix_mb=768,
+        max_expanded_rows=500000,
+        restore=True,
+        include_since_start=True,
+        minimum_numeric_coverage=0.7,
+        regressor_root="runs/incremental",
+        regressor_method="AAKR",
+        regressor_scenario="local",
+        regressor_variant="related",
+        regressor_horizon=0,
+        regressor_view="mean::instant",
+        regressor_experiments={},
+    )
+    extra = set(overrides or {}) - set(defaults)
+    if extra:
+        raise ValueError("Неизвестные параметры 04: " + str(sorted(extra)))
+    o = {**defaults, **(overrides or {})}
+    for key in ("methods", "models", "feature_sets"):
+        allowed = (
+            {"unit", "group"}
+            if key == "methods"
+            else (
+                set(ModelFactory.lifetime_classes())
+                if key == "models"
+                else {"sensors", "sensors_regressor"}
+            )
+        )
+        if not o[key] or not set(o[key]).issubset(allowed):
+            raise ValueError(f"{key}: допустимы {sorted(allowed)}")
+    if o["trigger"] not in {"regressor", "continuous"}:
+        raise ValueError("trigger: regressor или continuous")
+    if o["trigger"] == "regressor" or "sensors_regressor" in o["feature_sets"]:
+        if validate_regressor and (
+            o["regressor_method"] not in ModelFactory.known_methods()
+            or not ModelFactory.supports(o["regressor_method"], o["regressor_variant"])
+        ):
+            raise ValueError(
+                "Неподдерживаемый источник отклонений: "
+                + str((o["regressor_method"], o["regressor_variant"]))
+            )
+        if o["regressor_scenario"] not in {"local", "pooled", "transfer"}:
+            raise ValueError("regressor_scenario: local, pooled или transfer")
+        h = o["regressor_horizon"]
+        if isinstance(h, bool) or not isinstance(h, Real) or not math.isfinite(h) or h < 0:
+            raise ValueError("regressor_horizon: конечное неотрицательное число часов")
+        if (o["regressor_variant"] == "forecast") != (h > 0):
+            raise ValueError(
+                "Для forecast задайте regressor_horizon > 0, для остальных вариантов — 0"
+            )
+        if not isinstance(o["regressor_experiments"], dict):
+            raise ValueError("regressor_experiments: словарь котёл → папка эксперимента")
+    for key in (
+        "landmark_hours",
+        "train_step_hours",
+        "horizon_hours",
+        "bin_hours",
+        "validation_days",
+        "test_days",
+        "iterations",
+        "depth",
+        "threads",
+        "max_features",
+        "max_matrix_mb",
+        "max_expanded_rows",
+        "early_stopping_rounds",
+    ):
+        if (
+            isinstance(o[key], bool)
+            or not isinstance(o[key], Real)
+            or not math.isfinite(o[key])
+            or o[key] <= 0
+        ):
+            raise ValueError(key + " должен быть положительным")
+    if o["horizon_hours"] % o["bin_hours"] or o["train_step_hours"] % o["landmark_hours"]:
+        raise ValueError("horizon_hours кратен bin_hours; train_step_hours кратен landmark_hours")
+    if o["embargo_hours"] < 24 or not 0 < o["minimum_numeric_coverage"] <= 1:
+        raise ValueError("embargo_hours >= 24; minimum_numeric_coverage в (0, 1]")
+    if any(not 0 < h <= o["horizon_hours"] for h in o["horizons"]):
+        raise ValueError("Горизонты оценки должны быть внутри horizon_hours")
+    if not o["horizons"] or any(h % o["bin_hours"] for h in o["horizons"]):
+        raise ValueError("Горизонты оценки должны быть кратны bin_hours")
+    for key in (
+        "iterations",
+        "depth",
+        "threads",
+        "seed",
+        "max_features",
+        "max_expanded_rows",
+        "early_stopping_rounds",
+    ):
+        if not isinstance(o[key], Real) or not math.isfinite(o[key]) or int(o[key]) != o[key]:
+            raise ValueError(key + " должен быть целым")
+    if not o["aft_scales"] or any(not math.isfinite(s) or s <= 0 for s in o["aft_scales"]):
+        raise ValueError("aft_scales: положительные конечные значения")
+    if bool(o["train_end"]) != bool(o["validation_end"]):
+        raise ValueError("Укажите обе даты train_end / validation_end либо оставьте обе None")
+    for key in ("train_end", "validation_end", "test_end"):
+        if o[key] is not None:
+            value = pd.Timestamp(o[key])
+            if pd.isna(value) or value.tz is not None:
+                raise ValueError(key + ": нужна локальная дата без timezone")
+    if o["train_end"] and pd.Timestamp(o["train_end"]) >= pd.Timestamp(o["validation_end"]):
+        raise ValueError("train_end должен быть раньше validation_end")
+    if not 0 < o["learning_rate"] <= 1:
+        raise ValueError("learning_rate в (0, 1]")
+    return deepcopy(o)
+
+
 DEFAULTS = dict(
     groups={"БКЗ-500": ["К-5", "К-6", "К-7"]},
     data_root="opc_wide",

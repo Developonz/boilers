@@ -249,7 +249,7 @@ class PipelineAuditTests(unittest.TestCase):
     def test_notebook_reuses_preparation_and_passes_live_options(self):
         import ast
 
-        book = json.loads((ROOT / "02_Обучение.ipynb").read_text(encoding="utf-8"))
+        book = json.loads((ROOT / "02_Регрессоры.ipynb").read_text(encoding="utf-8"))
         calls = []
         for cell in book["cells"]:
             if cell["cell_type"] != "code":
@@ -263,6 +263,8 @@ class PipelineAuditTests(unittest.TestCase):
                     if isinstance(n, ast.Call)
                     and isinstance(n.func, ast.Attribute)
                     and n.func.attr == "run"
+                    and isinstance(n.func.value, ast.Name)
+                    and n.func.value.id == "LF"
                 )
         self.assertTrue(calls)
         for call in calls:

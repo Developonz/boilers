@@ -1,4 +1,4 @@
-"""Compact notebook-02 reports, reusing the single-model presentation from 06."""
+"""Compact detector reports for single datasets and journal comparisons."""
 
 import json
 from html import escape
@@ -127,6 +127,97 @@ def preparation_report(contexts, issues, cfg):
 
 def render_detector_results(cfg, contexts, report=None):
     return DetectorNotebookReport(cfg, contexts).render(report)
+
+
+def comparison_preparation(comparison):
+    from ..research.journal_comparison import TITLES
+
+    summaries = []
+    for branch, cfg in comparison.configs.items():
+        show_html("<h3>" + escape(TITLES[branch]) + "</h3>")
+        summary = preparation_report(comparison.contexts[branch], [], cfg)
+        summaries.append(summary.assign(branch=branch))
+    return pd.concat(summaries, ignore_index=True)
+
+
+def comparison_results(comparison, report=None):
+    """Own saved periods per branch; do not refit or silently intersect model hours."""
+    from ..research.journal_comparison import TITLES
+
+    summaries = []
+    for branch, cfg in comparison.configs.items():
+        show_html("<h3>" + escape(TITLES[branch]) + "</h3>")
+        result = render_detector_results(cfg, comparison.contexts[branch], report)
+        if not result.empty:
+            summaries.append(result.assign(branch=branch))
+    result = pd.concat(summaries, ignore_index=True) if summaries else pd.DataFrame()
+    if not result.empty:
+        comparison.output.mkdir(parents=True, exist_ok=True)
+        result.to_csv(
+            comparison.output / "comparison_metrics.csv", index=False, encoding="utf-8-sig"
+        )
+    return result
+
+
+def comparison_models(comparison):
+    from ..research.journal_comparison import TITLES
+
+    summaries = []
+    for branch, cfg in comparison.configs.items():
+        print(TITLES[branch])
+        result = models_report(cfg)
+        if not result.empty:
+            summaries.append(result.assign(branch=branch))
+    return pd.concat(summaries, ignore_index=True) if summaries else pd.DataFrame()
+
+
+def saved_model_check(
+    model_dir,
+    data_path,
+    unit,
+    *,
+    sensor_file,
+    period_start=None,
+    period_end=None,
+    warmup_hours=None,
+    require_unseen_unit=False,
+    view=None,
+    output="saved_model_checks",
+):
+    """Apply an existing detector and display the same report formerly provided by 03."""
+    from ..inference import runner
+
+    metadata = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    flavor = (
+        "incremental"
+        if metadata.get("core") == "incremental"
+        else "legacy"
+        if "core" in metadata
+        else "actual"
+    )
+    result = runner.run(
+        model_dir,
+        data_path,
+        unit,
+        flavor=flavor,
+        sensor_file=sensor_file,
+        period_start=period_start,
+        period_end=period_end,
+        warmup_hours=warmup_hours,
+        require_unseen_unit=require_unseen_unit,
+        output_dir=output,
+    )
+    show_html(table("Работа выбранного экспорта", result["summary"], True))
+    show_html(table("Все тревоги", result["alarms"]))
+    show_html(table("Сопоставление и доступность каналов", result["audit"]))
+    selected = view or (
+        "mean::instant" if "mean::instant" in result["scores"] else next(iter(result["scores"]))
+    )
+    show_html(
+        figure_html(runner.plot(result, view=selected), result["root"] / "notebook_overview.png")
+    )
+    print("Результаты:", result["root"])
+    return result
 
 
 def models_report(cfg):

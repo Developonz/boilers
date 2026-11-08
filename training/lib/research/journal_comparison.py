@@ -124,8 +124,25 @@ def prepare_pair(
                     excluded_empty_sensors="; ".join(c.get("comparison_exclusions", [])),
                 )
             )
-    for unit, old in pair["contexts"]["old"].items():
-        new = pair["contexts"]["journal"][unit]
+    assert_comparable(pair["contexts"])
+    pair["audit"] = pd.DataFrame(audits)
+    folder = Path(output)
+    folder.mkdir(parents=True, exist_ok=True)
+    pair["audit"].to_csv(folder / "preparation.csv", index=False, encoding="utf-8-sig")
+    for branch, cfg in pair["configs"].items():
+        path = folder / (branch + "_config.json")
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
+    return pair
+
+
+def assert_comparable(contexts):
+    """Only journal annotations may differ; inputs and operating history must agree."""
+    if set(contexts["old"]) != set(contexts["journal"]):
+        raise ValueError("Состав котлов различается между старым датасетом и журналом")
+    for unit, old in contexts["old"].items():
+        new = contexts["journal"][unit]
         if old["roles"] != new["roles"]:
             raise ValueError(
                 unit + ": sensor schemas differ between datasets. Check initial missing channels."
@@ -151,16 +168,6 @@ def prepare_pair(
             )
         if not old["features"].equals(new["features"]):
             raise ValueError(unit + ": predictor features differ between datasets")
-    pair["audit"] = pd.DataFrame(audits)
-    folder = Path(output)
-    folder.mkdir(parents=True, exist_ok=True)
-    pair["audit"].to_csv(folder / "preparation.csv", index=False, encoding="utf-8-sig")
-    for branch, cfg in pair["configs"].items():
-        path = folder / (branch + "_config.json")
-        temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(path)
-    return pair
 
 
 def run_pair(pair):

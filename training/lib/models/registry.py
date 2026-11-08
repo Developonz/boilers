@@ -50,6 +50,24 @@ class ModelFactory:
 
     _extensions: dict[tuple[str, str | None], Callable[[dict, dict], NormalPredictor]] = {}
 
+    @staticmethod
+    def lifetime_classes():
+        """Time-to-failure task has its own outputs, outside detector variants."""
+        from ..risk.lifetime.models import CompetingRiskModel, EmpiricalModel, SurvivalAFTModel
+
+        return {
+            "SurvivalAFT": SurvivalAFTModel,
+            "CompetingRisk": CompetingRiskModel,
+            "Empirical": EmpiricalModel,
+        }
+
+    @classmethod
+    def create_lifetime(cls, method, options):
+        classes = cls.lifetime_classes()
+        if method not in classes:
+            raise ValueError("Unknown time-to-failure model: " + str(method))
+        return classes[method](options)
+
     @classmethod
     def known_methods(cls) -> set[str]:
         return set(_BUILTIN_VARIANTS) | {method for method, _ in cls._extensions}

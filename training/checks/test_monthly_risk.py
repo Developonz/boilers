@@ -102,7 +102,7 @@ class MonthlyRiskTests(unittest.TestCase):
         from lib.reporting.live import LiveReport, LiveTrainingReport
 
         self.assertIs(LiveReport, LiveTrainingReport)
-        book = json.loads((ROOT / "02_Обучение.ipynb").read_text(encoding="utf-8"))
+        book = json.loads((ROOT / "02_Регрессоры.ipynb").read_text(encoding="utf-8"))
         training = next(
             "".join(c["source"])
             for c in book["cells"]

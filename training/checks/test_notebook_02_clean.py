@@ -152,7 +152,7 @@ class Clean02Tests(unittest.TestCase):
                 self.assertIn((base, "related"), seen)
 
     def test_notebook_is_executable_and_has_a_single_settings_source(self):
-        book = json.loads((ROOT / "02_Обучение.ipynb").read_text(encoding="utf-8"))
+        book = json.loads((ROOT / "02_Регрессоры.ipynb").read_text(encoding="utf-8"))
         settings = []
         for cell in book["cells"]:
             if cell["cell_type"] != "code":

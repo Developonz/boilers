@@ -1,4 +1,4 @@
-"""Ночной запуск 02_Обучение.ipynb обычным Python, без регистрации ядра.
+"""Ночной запуск 02_Регрессоры.ipynb обычным Python, без регистрации ядра.
 
 python run_overnight.py
 python run_overnight.py --config my_settings.json
@@ -13,7 +13,7 @@ from lib.training.notebook import execute
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--notebook", default=str(Path(__file__).parent / "02_Обучение.ipynb"))
+    parser.add_argument("--notebook", default=str(Path(__file__).parent / "02_Регрессоры.ipynb"))
     parser.add_argument("--output", default=None)
     parser.add_argument("--config")
     parser.add_argument("--check-only", action="store_true")

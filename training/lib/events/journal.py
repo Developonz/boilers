@@ -1,4 +1,4 @@
-"""Opt-in journal rules for the paired AAKR experiment; ordinary runs are unchanged."""
+"""Opt-in journal rules shared by detector training and paired comparisons."""
 
 import numpy as np
 import pandas as pd

@@ -6,7 +6,30 @@ from threading import RLock
 
 from ..artifacts.bundles import detector_files, load_runtime, read_bundle, verify_manifest
 
-__all__ = ["load_detector", "load_classifier", "verify_manifest"]
+__all__ = ["load_detector", "load_classifier", "load_lifetime", "verify_manifest"]
+
+
+def load_lifetime(folder):
+    bundle = read_bundle(
+        folder,
+        {
+            "config.json",
+            "state.joblib",
+            "model.py",
+            "feature_schema.csv",
+            "requirements.txt",
+            "lib/risk/lifetime/portable.py",
+        },
+        capture=True,
+    )
+    config = json.loads(bundle.resources["config.json"])
+    if not isinstance(config, dict) or config.get("version") != "time-to-failure-1":
+        raise ValueError("Unsupported time-to-failure format")
+    runtime_files = config.get("runtime_files")
+    if not isinstance(runtime_files, list) or not set(runtime_files).issubset(bundle.manifest):
+        raise ValueError("Incomplete time-to-failure runtime")
+    return load_runtime(bundle, "lib", ".risk.lifetime.portable")
+
 
 _LOAD_LOCK = RLock()
 _CLASSIFIERS = OrderedDict()

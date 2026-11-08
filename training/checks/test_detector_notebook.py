@@ -121,7 +121,7 @@ class DetectorNotebookTests(unittest.TestCase):
             data.to_parquet(source, index=False)
             contexts, issues = load_sources(cfg)
             self.assertFalse(issues)
-            notebook = json.loads((ROOT / "02_Обучение.ipynb").read_text(encoding="utf-8"))
+            notebook = json.loads((ROOT / "02_Регрессоры.ipynb").read_text(encoding="utf-8"))
             ns = {}
             for i, c in enumerate(notebook["cells"]):
                 if c["cell_type"] == "code":
