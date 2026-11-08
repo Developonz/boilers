@@ -1,0 +1,122 @@
+"""Public model names and concrete predictor construction."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from .protocols import NormalPredictor
+
+CORRECTION_BASES = {
+    "CatBoostCorrection": "analogs",
+    "AAKR+CatBoostCorrection": "AAKR",
+    "MSET+CatBoostCorrection": "MSET",
+}
+
+_CONDITIONS = frozenset({"conditions"})
+_RELATED = frozenset({"conditions", "related"})
+_BUILTIN_VARIANTS = {
+    "analogs": _CONDITIONS,
+    "AAKR": _RELATED,
+    "MSET": _RELATED,
+    "CatBoost": frozenset({"conditions", "related", "forecast"}),
+    "HistGradientBoosting": _CONDITIONS,
+    "CatBoostMulti": _CONDITIONS,
+    **{name: _RELATED for name in CORRECTION_BASES},
+}
+
+
+def predictor_class(method):
+    from .aakr import AAKRModel
+    from .analogs import AnalogsModel
+    from .catboost import CatBoostModel
+    from .histogram import HistogramModel
+    from .mset import MSETModel
+
+    classes = {
+        "AAKR": AAKRModel,
+        "MSET": MSETModel,
+        "analogs": AnalogsModel,
+        "CatBoost": CatBoostModel,
+        "HistGradientBoosting": HistogramModel,
+    }
+    if method not in classes:
+        raise ValueError("Unknown predictor: " + str(method))
+    return classes[method]
+
+
+class ModelFactory:
+    """Construct one model from an experiment specification."""
+
+    _extensions: dict[tuple[str, str | None], Callable[[dict, dict], NormalPredictor]] = {}
+
+    @classmethod
+    def known_methods(cls) -> set[str]:
+        return set(_BUILTIN_VARIANTS) | {method for method, _ in cls._extensions}
+
+    @classmethod
+    def supports(cls, method: str, variant: str) -> bool:
+        if (method, variant) in cls._extensions or (method, None) in cls._extensions:
+            return variant in {"conditions", "related", "forecast"}
+        return variant in _BUILTIN_VARIANTS.get(method, ())
+
+    @classmethod
+    def register(
+        cls,
+        method: str,
+        builder: Callable[[dict, dict], NormalPredictor],
+        *,
+        variant: str | None = None,
+        replace: bool = False,
+    ) -> None:
+        """Register builder(spec, cfg) before starting a training run.
+
+        An exact variant wins over a method-wide registration. Built-in models
+        keep their established construction unless explicitly overridden here.
+        Register an exact variant when the builder supports only that input type;
+        a method-wide builder handles every selected standard input type.
+        """
+        if (
+            not isinstance(method, str)
+            or not method
+            or ".." in method
+            or any(c in method for c in '<>:"/\\|?*')
+        ):
+            raise ValueError("A model name must be a safe, nonempty path component")
+        if variant not in (None, "conditions", "related", "forecast"):
+            raise ValueError("Unknown model input variant")
+        if not callable(builder):
+            raise TypeError("A model builder must be callable")
+        key = (method, variant)
+        if key in cls._extensions and not replace:
+            raise ValueError("A model builder is already registered: " + str(key))
+        cls._extensions[key] = builder
+
+    @classmethod
+    def create(cls, spec, cfg):
+        if not cls.supports(spec["method"], spec["variant"]):
+            raise ValueError(
+                f"Unsupported model/input combination: {spec['method']}/{spec['variant']}"
+            )
+        builder = cls._extensions.get((spec["method"], spec["variant"]))
+        if builder is None:
+            builder = cls._extensions.get((spec["method"], None))
+        if builder is not None:
+            return builder(spec, cfg)
+        from .correction import AnalogCorrection, RelatedCorrectionModel
+        from .multi import MultiTargetModel
+        from .related import RelatedModel
+        from .related_kernel import RelatedKernelModel
+
+        method, variant = (spec["method"], spec["variant"])
+        if variant == "related" and method in ("AAKR", "MSET"):
+            return RelatedKernelModel(method, cfg)
+        if variant == "related" and method in CORRECTION_BASES:
+            return RelatedCorrectionModel(cfg, cfg["related_inputs"], CORRECTION_BASES[method])
+        if variant == "related":
+            return RelatedModel(cfg, cfg["related_inputs"])
+        if method in CORRECTION_BASES:
+            return AnalogCorrection(cfg, CORRECTION_BASES[method])
+        if method == "CatBoostMulti":
+            return MultiTargetModel(method, cfg)
+        return predictor_class(method)(cfg)

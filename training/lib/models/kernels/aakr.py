@@ -1,0 +1,172 @@
+"""Aakr numerical implementation, independent of experiment orchestration."""
+
+import numpy as np
+
+from .statistics import Linear, find_neighbors, robust_scale, strata, stratified_rows
+
+
+class AAKR:
+    name = "AAKR"
+
+    def __init__(
+        self,
+        memory=1500,
+        neighbors=10,
+        h=0.7,
+        h_grid=(0.4, 0.7, 1.0, 1.5),
+        cond_weight=1.0,
+        state_weight=2.0,
+        mode="per_sensor",
+        robust=True,
+        robust_thr=3.0,
+        linear=True,
+        seed=0,
+    ):
+        self.memory, self.k, self.h, self.h_grid = (memory, neighbors, h, tuple(h_grid))
+        self.linear = linear
+        self.cond_weight, self.state_weight, self.mode = (cond_weight, state_weight, mode)
+        self.robust, self.robust_thr, self.seed = (robust, robust_thr, seed)
+
+    def _cond(self, C, B):
+        Cn = (np.asarray(C, float) - self.cm) / self.cs * self.cond_weight
+        return np.hstack([Cn, np.asarray(B, float) * self.state_weight]) if B.shape[1] else Cn
+
+    def fit(self, X, C, B, nb=None):
+        X, C, B = (np.asarray(X, float), np.asarray(C, float), np.asarray(B, float))
+        self.lin = Linear().fit(X, C, B) if self.linear else None
+        if self.lin is not None:
+            X = X - self.lin.predict(C, B)
+        self.xm, self.xs = robust_scale(X)
+        self.cm, self.cs = robust_scale(C)
+        Xn = (X - self.xm) / self.xs
+        self.nb = (
+            nb
+            if nb is not None
+            else np.empty((X.shape[1], 0), dtype=np.int32)
+            if self.mode == "all"
+            else find_neighbors(Xn, self.k, seed=self.seed)
+        )
+        rng = np.random.default_rng(self.seed)
+        rows = self._memory_rows(Xn, C, B, rng)
+        self.Mc = self._cond(C[rows], B[rows]).astype(np.float32)
+        self.Mx = Xn[rows].astype(np.float32)
+        self.p = X.shape[1]
+        return self
+
+    def _memory_rows(self, Xn, C, B, rng):
+        """Векторы памяти: равномерно по режимам (квантиль нагрузки × сочетание состояний). Нагрузка — первое условие;
+        у классического варианта (без отдельных условий) — столбец датчиков strat_col (датчик работы котла)."""
+        sc = getattr(self, "strat_col", None)
+        load = Xn[:, sc] if sc is not None else C[:, 0] if C.shape[1] else np.zeros(len(Xn))
+        return stratified_rows(strata(load, B), self.memory, rng)
+
+    def predict(self, X, C, B, cols=None, h=None, chunk=32):
+        """Ожидание (исходные единицы) и разброс (масштаб датчика) для строк; cols — только эти датчики."""
+        h = self.h if h is None else h
+        X, C, B = (np.asarray(X, float), np.asarray(C, float), np.asarray(B, float))
+        n, p = X.shape
+        cols = np.arange(p) if cols is None else np.asarray(cols)
+        E = np.full((n, p), np.nan)
+        lin = self.lin.predict(C, B) if getattr(self, "lin", None) is not None else 0.0
+        Xn = ((X - lin - self.xm) / self.xs).astype(np.float32)
+        A = self._cond(C, B).astype(np.float32)
+        q = A.shape[1]
+        for a in range(0, n, chunk):
+            sl = slice(a, min(a + chunk, n))
+            xq, aq = (Xn[sl], A[sl])
+            dc = ((aq[:, None, :] - self.Mc[None]) ** 2).sum(-1)
+            if getattr(self, "full_memory", False):
+                dc = ((aq.astype(float)[:, None, :] - self.Mc.astype(float)[None]) ** 2).sum(-1)
+            T = (xq[:, None, :] - self.Mx[None]) ** 2
+            V = ~np.isnan(T)
+            T = np.nan_to_num(T, copy=False)
+            Eb = self._estimate(xq, dc, T, V, q, cols, h, flagged=None)
+            if self.robust:
+                F = np.abs(xq - Eb) > self.robust_thr
+                F &= ~np.isnan(xq)
+                if F.any():
+                    Eb2 = self._estimate(xq, dc, T, V, q, cols, h, flagged=F)
+                    Eb = np.where(np.isnan(Eb2), Eb, Eb2)
+            E[sl] = Eb * self.xs + self.xm
+        E = E + lin
+        S = np.broadcast_to(self.xs, E.shape).copy()
+        return (E, S)
+
+    def _combine(self, d2, Mt0, ok, h, xq, cols, flagged):
+        """Ожидания по расстояниям до памяти (строки × память × датчики): ядерное среднее."""
+        d2 = d2 - d2.min(axis=1, keepdims=True)
+        W = np.exp(-d2 / (h * h))
+        num = (W * Mt0[None]).sum(1)
+        den = (W * ok[None]).sum(1)
+        return np.where(den > 0, num / np.where(den > 0, den, 1), np.nan)
+
+    def _weights(self, dc, ds, cnt, q, h):
+        d2 = (dc + ds) / np.maximum(q + cnt, 1)
+        d2 = d2 - d2.min(axis=1, keepdims=True)
+        return np.exp(-d2 / (h * h))
+
+    def _wmean(self, w, m):
+        ok = ~np.isnan(m)
+        sw = w[:, ok].sum(1)
+        return np.where(sw > 0, w[:, ok] @ m[ok] / np.where(sw > 0, sw, 1), np.nan)
+
+    def _adj(self):
+        """A[n, j] = 1, если датчик n — вход датчика j (матрица входов для расчёта всех датчиков одним умножением)."""
+        if getattr(self, "_A", None) is None:
+            A = np.zeros((self.p, self.p), np.float32)
+            for j in range(self.p):
+                idx = self.nb[j][self.nb[j] >= 0]
+                A[idx, j] = 1.0
+            self._A = A
+        return self._A
+
+    def __getstate__(self):
+        d = self.__dict__.copy()
+        d.pop("_A", None)
+        d.pop("_full_factor_cache", None)
+        return d
+
+    def _estimate(self, xq, dc, T, V, q, cols, h, flagged):
+        nrow, M, p = T.shape
+        Eb = np.full((nrow, self.p), np.nan, dtype=np.float32)
+        Mt = self.Mx[:, cols]
+        ok = ~np.isnan(Mt)
+        Mt0 = np.where(ok, Mt, 0.0).astype(np.float32)
+        if self.mode == "all":
+            Vf = V if flagged is None else V & ~flagged[:, None, :]
+            w = self._weights(dc, (T * Vf).sum(-1), Vf.sum(-1), q, h)
+            num, den = (w @ Mt0, w @ ok.astype(np.float32))
+            Eb[:, cols] = np.where(den > 0, num / np.where(den > 0, den, 1), np.nan)
+            return Eb
+        if self.mode == "all_other":
+            Vf = V if flagged is None else V & ~flagged[:, None, :]
+            weighted = T * Vf
+            ds = weighted.sum(-1, keepdims=True, dtype=np.float64) - weighted[:, :, cols]
+            cnt = Vf.sum(-1, keepdims=True) - Vf[:, :, cols].astype(np.int32)
+            d2 = (dc[:, :, None] + ds) / np.maximum(q + cnt, 1)
+            Eb[:, cols] = self._combine(d2, Mt0, ok, h, xq, cols, flagged)
+            return Eb
+        A = self._adj()[:, cols]
+        if flagged is None:
+            DS = (T.reshape(-1, p) @ A).reshape(nrow, M, -1)
+            CNT = (V.reshape(-1, p).astype(np.float32) @ A).reshape(nrow, M, -1)
+            rows = np.arange(nrow)
+        else:
+            need = flagged.astype(np.float32) @ A > 0
+            rows = np.flatnonzero(need.any(axis=1))
+            if not len(rows):
+                return Eb
+            DS = np.empty((len(rows), M, len(cols)), np.float32)
+            CNT = np.empty_like(DS)
+            for r_, b in enumerate(rows):
+                Ab = A * (~flagged[b])[:, None]
+                DS[r_], CNT[r_] = (T[b] @ Ab, V[b].astype(np.float32) @ Ab)
+        d2 = (dc[rows][:, :, None] + DS) / np.maximum(q + CNT, 1)
+        Eb[np.ix_(rows, cols)] = self._combine(
+            d2, Mt0, ok, h, xq[rows], cols, None if flagged is None else flagged[rows]
+        )
+        if flagged is not None:
+            keep = np.zeros((nrow, self.p), bool)
+            keep[np.ix_(rows, cols)] = need[rows]
+            Eb[~keep] = np.nan
+        return Eb
