@@ -66,8 +66,9 @@ def ensure_export(package, directory):
     token = digest.hexdigest()
     if not export_ready(target, token):
         with TemporaryDirectory(prefix=".lifetime-", dir=directory) as temp:
-            folder = Path(temp) / "model"
-            folder.mkdir()
+            # A sibling staging folder can be renamed atomically. Copying it to
+            # another UUID folder lengthened the user's Windows path to 261 chars.
+            folder = Path(temp)
             atomic_dump(package, folder / "state.joblib")
             for suffix in ("*.py", "*.json"):
                 for source in PACKAGE_ROOT.rglob(suffix):
@@ -143,7 +144,7 @@ def load(folder=None):
             (folder / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             if not export_ready(folder, token):
                 raise ValueError("Не удалось проверить полный пакет времени до аварии")
-            publish_export(folder, target)
+            publish_export(folder, target, consume_source=True)
     status = dict(
         status="ready",
         model_dir=str(target.resolve()),
@@ -212,3 +213,13 @@ def save_registry(root, rows):
         tmp = root / (filename + ".tmp")
         part.to_csv(tmp, index=False, encoding="utf-8-sig")
         _file_operation(lambda: tmp.replace(root / filename))
+
+
+def register_export(root, metadata):
+    """Register every recipient before recovered test predictions can begin."""
+    path = Path(root) / "lifetime_models.csv"
+    records = pd.read_csv(path).to_dict("records") if path.exists() else []
+    records = [r for r in records if r.get("model_dir") != metadata["model_dir"]]
+    row = {**metadata, "units": json.dumps(metadata["units"], ensure_ascii=False)}
+    records.extend(dict(**row, unit=unit) for unit in metadata["units"])
+    save_registry(root, records)

@@ -85,6 +85,13 @@ def lifetime_options(overrides=None, *, validate_regressor=True):
         test_end=None,
         validation_days=90,
         test_days=90,
+        evaluation="calendar",
+        test_months=3,
+        initial_train_events=3,
+        initial_validation_events=1,
+        minimum_test_events=2,
+        max_validation_days=730,
+        evaluation_leads_hours=[6, 12, 24, 48, 72, 168],
         embargo_hours=24,
         iterations=300,
         depth=4,
@@ -125,6 +132,23 @@ def lifetime_options(overrides=None, *, validate_regressor=True):
             raise ValueError(f"{key}: допустимы {sorted(allowed)}")
     if o["trigger"] not in {"regressor", "continuous"}:
         raise ValueError("trigger: regressor или continuous")
+    if o["evaluation"] not in {"calendar", "rolling_events"}:
+        raise ValueError("evaluation: calendar или rolling_events")
+    for key in (
+        "test_months",
+        "initial_train_events",
+        "initial_validation_events",
+        "minimum_test_events",
+        "max_validation_days",
+    ):
+        if (
+            isinstance(o[key], bool)
+            or not isinstance(o[key], Real)
+            or not math.isfinite(o[key])
+            or o[key] < 1
+            or int(o[key]) != o[key]
+        ):
+            raise ValueError(key + " должен быть целым >= 1")
     if o["trigger"] == "regressor" or "sensors_regressor" in o["feature_sets"]:
         if validate_regressor and (
             o["regressor_method"] not in ModelFactory.known_methods()
@@ -167,6 +191,26 @@ def lifetime_options(overrides=None, *, validate_regressor=True):
             or o[key] <= 0
         ):
             raise ValueError(key + " должен быть положительным")
+    if "evaluation_leads_hours" not in overrides:
+        o["evaluation_leads_hours"] = [
+            h for h in defaults["evaluation_leads_hours"] if h <= o["horizon_hours"]
+        ] or [o["horizon_hours"]]
+    if "max_validation_days" not in overrides:
+        o["max_validation_days"] = max(o["max_validation_days"], o["validation_days"])
+    if o["max_validation_days"] < o["validation_days"]:
+        raise ValueError("max_validation_days меньше validation_days")
+    if (
+        not isinstance(o["evaluation_leads_hours"], (list, tuple))
+        or not o["evaluation_leads_hours"]
+        or any(
+            isinstance(h, bool)
+            or not isinstance(h, Real)
+            or not math.isfinite(h)
+            or not 0 < h <= o["horizon_hours"]
+            for h in o["evaluation_leads_hours"]
+        )
+    ):
+        raise ValueError("evaluation_leads_hours: сроки внутри horizon_hours")
     if o["horizon_hours"] % o["bin_hours"] or o["train_step_hours"] % o["landmark_hours"]:
         raise ValueError("horizon_hours кратен bin_hours; train_step_hours кратен landmark_hours")
     if o["embargo_hours"] < 24 or not 0 < o["minimum_numeric_coverage"] <= 1:
@@ -188,7 +232,9 @@ def lifetime_options(overrides=None, *, validate_regressor=True):
             raise ValueError(key + " должен быть целым")
     if not o["aft_scales"] or any(not math.isfinite(s) or s <= 0 for s in o["aft_scales"]):
         raise ValueError("aft_scales: положительные конечные значения")
-    if bool(o["train_end"]) != bool(o["validation_end"]):
+    if (o["train_end"] and not o["validation_end"]) or (
+        o["evaluation"] == "calendar" and bool(o["train_end"]) != bool(o["validation_end"])
+    ):
         raise ValueError("Укажите обе даты train_end / validation_end либо оставьте обе None")
     for key in ("train_end", "validation_end", "test_end"):
         if o[key] is not None:

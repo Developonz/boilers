@@ -83,6 +83,102 @@ def fixture():
 
 
 class LifetimeTests(unittest.TestCase):
+    def test_recover_failed_reports_and_samples_without_any_fitting(self):
+        import shutil
+
+        from lib.artifacts.bundles import file_digest
+
+        original = Path(self.index.loc[self.index.model.eq("SurvivalAFT")].iloc[0].folder)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / "experiments" / "recovered" / "versions" / "one"
+            folder.mkdir(parents=True)
+            checkpoint = folder / "trained.joblib"
+            shutil.copyfile(original / "trained.joblib", checkpoint)
+            before = file_digest(checkpoint)
+            evaluate = TimeToFailureTrainer.evaluate
+
+            def checked_evaluate(trainer, *args, **kwargs):
+                registry = pd.read_csv(root / "lifetime_models.csv")
+                self.assertEqual(set(registry.unit), set(self.contexts))
+                self.assertTrue(registry.status.eq("ready").all())
+                return evaluate(trainer, *args, **kwargs)
+
+            with (
+                patch(
+                    "lib.models.registry.ModelFactory.create_lifetime",
+                    side_effect=AssertionError("no fit"),
+                ),
+                patch("catboost.CatBoostRegressor.fit", side_effect=AssertionError("no fit")),
+                patch("catboost.CatBoostClassifier.fit", side_effect=AssertionError("no fit")),
+                patch.object(TimeToFailureTrainer, "evaluate", new=checked_evaluate),
+            ):
+                restored = TimeToFailureSuite(self.cfg, self.o, root).restore_reports(
+                    self.data, self.contexts, progress=lambda s: None
+                )
+            self.assertTrue(restored.status.eq("complete").all(), restored.to_string())
+            self.assertEqual(before, file_digest(checkpoint))
+            self.assertTrue((folder / "predictions.parquet").exists())
+            samples = pd.read_csv(folder / "samples.csv")
+            self.assertEqual(set(samples.partition), {"train", "validation", "test"})
+            self.assertIn("candidate_rows", samples)
+            registry = pd.read_csv(root / "lifetime_models.csv")
+            self.assertEqual(set(registry.unit), set(self.contexts))
+            self.assertTrue(registry.status.eq("ready").all())
+
+    def test_lifetime_publication_renames_without_an_extra_long_path_copy(self):
+        from lib.artifacts.serialization import load_artifact
+        from lib.risk.lifetime.artifacts import ensure_export
+
+        package = load_artifact(Path(self.index.iloc[0].folder) / "trained.joblib")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / ("x" * max(1, 180 - len(str(root))))
+            with patch("shutil.copytree", side_effect=AssertionError("no second copy")):
+                metadata = ensure_export(package, folder)
+            self.assertEqual(metadata["status"], "ready")
+            self.assertTrue(export_ready(folder / "model", metadata["export_fingerprint"]))
+
+    def test_plots_explain_missing_median_and_break_gaps_with_fixed_colors(self):
+        import matplotlib.pyplot as plt
+        from lib.reporting.lifetime import _plot
+
+        times = pd.to_datetime(["2026-01-01", "2026-01-01 06:00", "2026-01-03"], format="mixed")
+        ix = pd.MultiIndex.from_product([times, ["К-1"]], names=["time", "unit"])
+        part = pd.DataFrame(
+            dict(
+                cohort="one",
+                predicted_hours=np.nan,
+                conditional_hours=36.0,
+                lower_hours=np.nan,
+                upper_hours=np.nan,
+                outcome=0,
+                outcome_at=times,
+                duration_hours=48.0,
+                risk_24h=0.1,
+                risk_720h=0.3,
+            ),
+            index=ix,
+        )
+        figures = []
+        with patch(
+            "lib.reporting.lifetime.figure_html",
+            side_effect=lambda fig, path: figures.append(fig) or "image",
+        ):
+            _plot(part, "К-1", "unused.png")
+        try:
+            fig = figures[0]
+            self.assertTrue(any("Медиана не достигнута" in t.get_text() for t in fig.axes[1].texts))
+            lines = [line for line in fig.axes[2].lines if line.get_marker() == "o"]
+            self.assertEqual(len(lines), 4)
+            self.assertEqual(lines[0].get_color(), lines[2].get_color())
+            self.assertEqual(lines[1].get_color(), lines[3].get_color())
+            for line in lines:
+                dates = pd.DatetimeIndex(line.get_xdata())
+                self.assertTrue((dates.to_series().diff().dropna() <= pd.Timedelta("6h")).all())
+        finally:
+            plt.close(figures[0])
+
     @classmethod
     def setUpClass(cls):
         cls.contexts, cls.cfg, cls.aa, cls.o = fixture()

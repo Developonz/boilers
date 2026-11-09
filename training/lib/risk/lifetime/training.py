@@ -16,40 +16,75 @@ from ...models.registry import ModelFactory
 from ...paths import PACKAGE_ROOT
 from ...threads import numerical_threads
 from ..export import freeze_preparation
-from .artifacts import ensure_export, save_registry
+from .artifacts import ensure_export, register_export
 from .dataset import calendar_bounds, cohort_weights, targets, temporal_split
 from .metrics import report_metrics
 from .models import predictions
-from .regressor import source_id, source_spec, uses_regressor
+from .regressor import source_id, source_spec, uses_regressor, validate_scores
 
 
 def preparation_table(dataset, options, bounds=None):
     bounds = bounds or calendar_bounds(dataset, options)
-    masks = temporal_split(dataset.meta, bounds, options)
+    return sample_table(dataset.meta, options, bounds, list(dataset.audit.unit)), bounds
+
+
+def sample_table(meta, options, bounds, units):
+    """Actual model rows, independent cycles and outcomes, not raw hourly counts."""
+    masks = temporal_split(meta, bounds, options)
+    time = meta.index.get_level_values("time")
     rows = []
     for phase, mask in masks.items():
         as_of = (
             bounds[phase + "_end"]
             if phase == "train"
-            else bounds["validation_end" if phase == "validation" else "test_end"]
+            else bounds["validation_end"]
+            if phase == "validation"
+            else bounds.get("evaluation_end", bounds["test_end"])
         )
-        m = targets(dataset.meta.loc[mask], as_of, options)
-        for unit in [*dataset.audit.unit, "ALL"]:
+        m = targets(meta.loc[mask], as_of, options)
+        m = m.loc[m.duration_hours.gt(0)]
+        candidate = (
+            time < bounds["train_end"]
+            if phase == "train"
+            else (time >= bounds["train_end"]) & (time < bounds["validation_end"])
+            if phase == "validation"
+            else (time >= bounds["validation_end"]) & (time < bounds["test_end"])
+        )
+        for unit in [*units, "ALL"]:
             part = m.loc[m.index.get_level_values("unit") == unit] if unit != "ALL" else m
+            available = (
+                candidate & (meta.index.get_level_values("unit") == unit)
+                if unit != "ALL"
+                else candidate
+            )
             rows.append(
                 dict(
                     partition=phase,
                     unit=unit,
+                    candidate_rows=int(available.sum()),
                     rows=len(part),
+                    excluded_split_or_sampling=int(available.sum()) - len(part),
                     cycles=part.cohort.nunique(),
-                    failures=part.loc[part.outcome.eq(1), "event_id"].nunique(),
-                    competing_stops=part.loc[part.outcome.eq(2), "event_id"].nunique(),
+                    failures=int(
+                        part.loc[part.outcome.eq(1), "event_id"]
+                        .groupby(level="unit")
+                        .nunique()
+                        .sum()
+                    ),
+                    failure_rows=int(part.outcome.eq(1).sum()),
+                    competing_stops=int(
+                        part.loc[part.outcome.eq(2), "event_id"]
+                        .groupby(level="unit")
+                        .nunique()
+                        .sum()
+                    ),
+                    competing_rows=int(part.outcome.eq(2).sum()),
                     censored=int(part.outcome.eq(0).sum()),
                     start=str(part.index.get_level_values("time").min()),
                     end=str(part.index.get_level_values("time").max()),
                 )
             )
-    return pd.DataFrame(rows), bounds
+    return pd.DataFrame(rows)
 
 
 def select_features(features, train, schema, limit):
@@ -108,7 +143,7 @@ def fingerprint(x, meta, schema, options, frozen, method, variant, bounds):
         feature_set=variant,
         columns=list(x),
         dtypes=list(map(str, x.dtypes)),
-        bounds={k: str(v) for k, v in bounds.items() if k != "test_end"},
+        bounds={k: str(v) for k, v in bounds.items() if k not in {"test_end", "evaluation_end"}},
         schema=schema.to_json(),
         versions={
             n: importlib.metadata.version(n)
@@ -243,7 +278,12 @@ class TimeToFailureTrainer:
             atomic_dump(package, cache)
         else:
             progress(f"{method}: восстановлены веса и подготовка без обучения")
-        package["bounds"] = bounds
+        if package["bounds"] != bounds:
+            package["bounds"] = bounds
+            atomic_dump(package, cache)
+        sample_table(meta, o, bounds, list(contexts)).to_csv(
+            folder / "samples.csv", index=False, encoding="utf-8-sig"
+        )
         package["deployment"] = ensure_export(package, folder)
         return package, masks, tr
 
@@ -256,7 +296,8 @@ class TimeToFailureTrainer:
                 ("validation", bounds["validation_end"]),
                 ("test", bounds["test_end"]),
             ):
-                m = targets(meta.loc[masks[phase]], end, o)
+                observation_end = bounds.get("evaluation_end", end) if phase == "test" else end
+                m = targets(meta.loc[masks[phase]], observation_end, o)
                 p = predictions(package["model"], x.loc[m.index, package["columns"]], o)
                 reports.append(
                     report_metrics(p, m, training, package["units"], o["horizons"], phase)
@@ -276,9 +317,21 @@ class TimeToFailureTrainer:
                 counts = {}
                 for unit, c in contexts.items():
                     events = c["events"]
-                    candidates = events.loc[events.stop.ge(start) & events.stop.lt(end)]
+                    last_outcome = (
+                        min(
+                            bounds.get("evaluation_end", end),
+                            end + pd.Timedelta(hours=o["horizon_hours"]),
+                        )
+                        if phase == "test"
+                        else end
+                    )
+                    candidates = events.loc[events.stop.ge(start) & events.stop.le(last_outcome)]
                     counts[unit] = sum(
-                        event_type_at(e, end)[0] == "Авария" for _, e in candidates.iterrows()
+                        event_type_at(
+                            e, bounds.get("evaluation_end", end) if phase == "test" else end
+                        )[0]
+                        == "Авария"
+                        for _, e in candidates.iterrows()
                     )
                 counts["ALL"] = sum(counts.values())
                 for unit, count in counts.items():
@@ -295,6 +348,8 @@ class TimeToFailureTrainer:
                 dict(
                     fingerprint=package["fingerprint"],
                     bounds={k: str(v) for k, v in bounds.items()},
+                    landmark_hours=o["landmark_hours"],
+                    horizon_hours=o["horizon_hours"],
                 ),
                 indent=2,
             ),
@@ -318,26 +373,225 @@ class TimeToFailureSuite:
     def __init__(self, cfg, options, output):
         self.cfg, self.options, self.output = cfg, lifetime_options(options), Path(output)
 
+    def restore_reports(self, dataset, contexts, progress=print):
+        """Recover exports/counts and missing evaluations from frozen weights; never fit."""
+        from .artifacts import register_export, saved_lifetime_exports
+
+        root = self.output
+        if root.resolve().is_relative_to(PACKAGE_ROOT.resolve()):
+            raise ValueError("Каталог результатов должен находиться вне lib")
+        path = root / "experiment_index.csv"
+        index = pd.read_csv(path).to_dict("records") if path.exists() else []
+        restored = []
+
+        def identity(row):
+            return tuple(
+                str(row.get(k, ""))
+                for k in (
+                    "training_method",
+                    "family",
+                    "model",
+                    "feature_set",
+                    "source_id",
+                    "validation_end",
+                )
+            )
+
+        for cache in sorted(root.rglob("trained.joblib")):
+            folder = cache.parent
+            try:
+                package = load_artifact(cache)
+                if package.get("source_id", "raw") != source_id(self.options):
+                    continue
+                if (
+                    package["method"] not in self.options["models"]
+                    or package["feature_set"] not in self.options["feature_sets"]
+                ):
+                    continue
+                units = package["units"]
+                if not set(units).issubset(contexts):
+                    raise ValueError("Для восстановления нужны все получатели: " + str(units))
+                from .evaluation import variant_meta
+
+                o, bounds = package["options"], package["bounds"]
+                meta = variant_meta(dataset, units, package["feature_set"], o)
+                x = dataset.features.loc[meta.index]
+                missing = set(package["columns"]) - set(x)
+                if missing:
+                    raise ValueError("Нет сохранённых входных признаков: " + str(sorted(missing)))
+                if o["trigger"] == "regressor" or package["feature_set"] == "sensors_regressor":
+                    for unit in units:
+                        stream = dataset.regressor.get(unit)
+                        if stream is None:
+                            raise ValueError("Нет исходных оценок регрессора для " + unit)
+                        scores = validate_scores(
+                            stream["scores"], {**source_spec(o), "unit": unit}, require_source=True
+                        )
+                        if (
+                            scores.attrs["regressor_source"].get("selection_id")
+                            != package["source_id"]
+                        ):
+                            raise ValueError("Источник отклонений отличается от сохранённой модели")
+                sample_table(meta, o, bounds, units).to_csv(
+                    folder / "samples.csv", index=False, encoding="utf-8-sig"
+                )
+                metadata = ensure_export(package, folder)
+                register_export(root, metadata)
+                report_path = folder / "report.json"
+                try:
+                    report = json.loads(report_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    report = {}
+                complete = (
+                    report.get("fingerprint") == package["fingerprint"]
+                    and report.get("bounds") == {k: str(v) for k, v in bounds.items()}
+                    and (folder / "metrics.csv").exists()
+                    and (folder / "predictions.parquet").exists()
+                )
+                if not complete:
+                    progress("Досчёт без обучения: " + str(folder))
+                    masks = temporal_split(meta, bounds, o)
+                    train = targets(meta.loc[masks["train"]], bounds["train_end"], o)
+                    train = train.loc[train.duration_hours.gt(0)]
+                    TimeToFailureTrainer(o).evaluate(
+                        package,
+                        x,
+                        meta,
+                        masks,
+                        train,
+                        folder,
+                        contexts={u: contexts[u] for u in units},
+                    )
+                row = {
+                    **metadata,
+                    **package.get("experiment", {}),
+                    "model": package["method"],
+                    "feature_set": package["feature_set"],
+                    "units": json.dumps(units, ensure_ascii=False),
+                    "folder": str(folder.resolve()),
+                    "status": "complete",
+                    "reason": "",
+                    **{k: str(v) for k, v in bounds.items()},
+                    "regressor_root": o["regressor_root"],
+                    "regressor_experiments": json.dumps(
+                        o["regressor_experiments"], ensure_ascii=False
+                    ),
+                }
+                index = [r for r in index if identity(r) != identity(row)]
+                index.append(row)
+                restored.append(row)
+            except Exception as exc:
+                progress("Не удалось восстановить " + str(folder) + ": " + str(exc))
+                restored.append(
+                    dict(
+                        folder=str(folder),
+                        status="restore_failed",
+                        reason=type(exc).__name__ + ": " + str(exc),
+                    )
+                )
+        if index:
+            temporary = path.with_suffix(".csv.tmp")
+            pd.DataFrame(index).to_csv(temporary, index=False, encoding="utf-8-sig")
+            temporary.replace(path)
+        saved_lifetime_exports(root)
+        if self.options["evaluation"] == "rolling_events":
+            from .evaluation import save_event_reports
+
+            save_event_reports(root, dataset, contexts, self.options)
+        return pd.DataFrame(restored)
+
     def run(self, dataset, contexts, progress=print):
         from .artifacts import saved_lifetime_exports
 
         if self.output.resolve().is_relative_to(PACKAGE_ROOT.resolve()):
             raise ValueError("Каталог результатов должен находиться вне lib")
         try:
+            if self.options["evaluation"] == "rolling_events":
+                return self._rolling(dataset, contexts, progress)
             return self._run(dataset, contexts, progress)
         finally:
             if self.output.exists():
                 saved_lifetime_exports(self.output)
 
-    def _run(self, dataset, contexts, progress=print):
+    def plan(self, dataset, contexts):
+        """One shared calendar for every recipient of each group model."""
+        from .evaluation import plan_folds, variant_meta
+
+        o = self.options
+        plans = []
+        for method in o["methods"]:
+            families = self.cfg["groups"] if method == "group" else {u: [u] for u in contexts}
+            for family, units in families.items():
+                if not set(units).issubset(contexts):
+                    raise ValueError(
+                        "В группе не загружены все котлы: " + str(set(units) - set(contexts))
+                    )
+                for variant in o["feature_sets"]:
+                    meta = variant_meta(dataset, units, variant, o)
+                    reference_end = max(
+                        pd.Timestamp(contexts[u]["preparation_reference_end"]) for u in units
+                    )
+                    plan = plan_folds(meta, o, units, train_not_before=reference_end)
+                    plan["training_method"], plan["family"], plan["feature_set"] = (
+                        method,
+                        family,
+                        variant,
+                    )
+                    plans.append(plan)
+        return pd.concat(plans, ignore_index=True) if plans else pd.DataFrame()
+
+    def _rolling(self, dataset, contexts, progress):
+        from .evaluation import save_event_reports
+
+        root, o = self.output, self.options
+        root.mkdir(parents=True, exist_ok=True)
+        plan = self.plan(dataset, contexts)
+        plan.to_csv(root / "folds.csv", index=False, encoding="utf-8-sig")
+        for (method, family, variant), part in plan.groupby(
+            ["training_method", "family", "feature_set"], sort=False
+        ):
+            ready = part.loc[part.status.eq("ready")]
+            progress(
+                f"{method} · {family} · {variant}: {len(ready)} последовательных тестовых периодов"
+            )
+            for number, row in enumerate(ready.to_dict("records"), 1):
+                bounds = {
+                    k: pd.Timestamp(row[k])
+                    for k in ("train_end", "validation_end", "test_end", "evaluation_end")
+                }
+                progress(
+                    f"Проверка {number}/{len(ready)}: {bounds['validation_end']:%Y-%m-%d} — {bounds['test_end']:%Y-%m-%d}"
+                )
+                self._run(
+                    dataset,
+                    contexts,
+                    progress,
+                    bounds_override=bounds,
+                    only_family=(method, family),
+                    only_variant=variant,
+                )
+                save_event_reports(root, dataset, contexts, o)
+        save_event_reports(root, dataset, contexts, o)
+        path = root / "experiment_index.csv"
+        return pd.read_csv(path) if path.exists() else pd.DataFrame()
+
+    def _run(
+        self,
+        dataset,
+        contexts,
+        progress=print,
+        *,
+        bounds_override=None,
+        only_family=None,
+        only_variant=None,
+    ):
         root, o = self.output, self.options
         if root.resolve().is_relative_to(PACKAGE_ROOT.resolve()):
             raise ValueError("Каталог результатов должен находиться вне lib")
         root.mkdir(parents=True, exist_ok=True)
-        preparation, bounds = preparation_table(dataset, o)
+        preparation, bounds = preparation_table(dataset, o, bounds_override)
         preparation.to_csv(root / "partitions.csv", index=False, encoding="utf-8-sig")
         dataset.audit.to_csv(root / "data_summary.csv", index=False, encoding="utf-8-sig")
-        records = []
         existing = root / "experiment_index.csv"
         index = pd.read_csv(existing).to_dict("records") if existing.exists() else []
         trainer = TimeToFailureTrainer(o)
@@ -347,13 +601,19 @@ class TimeToFailureSuite:
                 (method, group, list(units)) for group, units in self.cfg["groups"].items()
             ) if method == "group" else families.extend((method, unit, [unit]) for unit in contexts)
         for training_method, family, units in families:
+            if only_family is not None and (training_method, family) != only_family:
+                continue
             if not set(units).issubset(contexts):
                 raise ValueError(
                     "В группе не загружены все котлы: " + str(set(units) - set(contexts))
                 )
-            take = dataset.meta.index.get_level_values("unit").isin(units)
-            meta, features = dataset.meta.loc[take], dataset.features.loc[take]
             for variant in o["feature_sets"]:
+                if only_variant is not None and variant != only_variant:
+                    continue
+                from .evaluation import variant_meta
+
+                meta = variant_meta(dataset, units, variant, o)
+                features = dataset.features.loc[meta.index]
                 selected = [
                     c
                     for c in features
@@ -433,15 +693,7 @@ class TimeToFailureSuite:
                         row["fingerprint"] = package["fingerprint"]
                         row["status"] = "trained"
                         # Every member is registered before even the first test prediction.
-                        records.extend(
-                            dict(
-                                **{k: v for k, v in row.items() if k != "status"},
-                                unit=u,
-                                status="ready",
-                            )
-                            for u in units
-                        )
-                        save_registry(root, records)
+                        register_export(root, package["deployment"])
                         pd.DataFrame(index).to_csv(
                             root / "experiment_index.csv", index=False, encoding="utf-8-sig"
                         )

@@ -137,7 +137,12 @@ class LifetimeDataset:
             regressor = {}
         for unit, context in contexts.items():
             progress(f"{unit}: признаки 24 часа и моменты прогноза")
-            start = regressor[unit]["scores"].index.min() if unit in regressor else None
+            # Sensor-only evaluation must retain history before the detector exists.
+            start = (
+                regressor[unit]["scores"].index.min()
+                if options["trigger"] == "regressor" and unit in regressor
+                else None
+            )
             x, info, schema = direct_features(context, cfg, feature_options(options), start=start)
             index = x.index
             selected = info.eligible.fillna(False)
@@ -181,7 +186,7 @@ class LifetimeDataset:
                         ]
                     )
                 )
-            elif needs_regressor:
+            elif options["trigger"] == "regressor":
                 selected[:] = False
             else:
                 selected &= (
@@ -189,7 +194,11 @@ class LifetimeDataset:
                 ) == 0
             meta = outcomes(context, index[selected])
             meta["first_alarm"] = first_alarm.reindex(meta.index).fillna(False)
-            meta["regressor_available"] = unit in regressor
+            meta["regressor_available"] = (
+                regressor[unit]["scores"].ratio.reindex(meta.index).notna()
+                if unit in regressor
+                else False
+            )
             xs[unit], ms[unit] = x.reindex(meta.index), meta.drop(columns="unit")
             schemas.append(schema)
             events = context["events"]
@@ -201,6 +210,10 @@ class LifetimeDataset:
                     working_rows=int(info.eligible.sum()),
                     landmarks=len(meta),
                     failure_events=failures.event_id.nunique(),
+                    failure_events_in_source_period=failures.loc[
+                        failures.stop.ge(index.min())
+                        & failures.stop.lt(index.max() + pd.Timedelta(cfg["step"]))
+                    ].event_id.nunique(),
                     failures_with_landmarks=meta.loc[meta.outcome.eq(1), "event_id"].nunique(),
                     stop_events=meta.loc[meta.outcome.eq(2), "event_id"].nunique(),
                     censored_rows=int(meta.outcome.eq(0).sum()),
