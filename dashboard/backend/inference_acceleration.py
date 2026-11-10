@@ -119,8 +119,10 @@ _MAX_CLEAN_CELLS = 100_000
 
 def fast_causal_clean_numeric(frame, running, columns, *, per_h=1, window_h=168,
                               min_history_h=24, spike_factor=8., frozen_h=24,
-                              min_change_rate=.9):
-    """Vectorized equivalent of the recognized legacy causal cleaner."""
+                              min_change_rate=.9,mask_spikes=None):
+    """Causal cleaner; spikes remain observable under the dashboard policy."""
+    if mask_spikes is None:
+        mask_spikes=os.getenv('MODEL_MASK_SPIKES','false').strip().lower() in {'1','true','on','yes'}
     per_h = max(1, int(per_h))
     window = max(2, int(round(window_h * per_h)))
     minimum = max(2, int(round(min_history_h * per_h)))
@@ -140,7 +142,7 @@ def fast_causal_clean_numeric(frame, running, columns, *, per_h=1, window_h=168,
             block = columns[start:start + width]
             clean, masks = fast_causal_clean_numeric(frame[block], running, block,
                 per_h=per_h, window_h=window_h, min_history_h=min_history_h,
-                spike_factor=spike_factor, frozen_h=frozen_h, min_change_rate=min_change_rate)
+                spike_factor=spike_factor, frozen_h=frozen_h, min_change_rate=min_change_rate,mask_spikes=mask_spikes)
             result[block] = clean[block]
             for name in parts:
                 parts[name].append(masks[name])
@@ -164,7 +166,7 @@ def fast_causal_clean_numeric(frame, running, columns, *, per_h=1, window_h=168,
     age = pd.DataFrame(positions - starts + 1, index=value.index, columns=value.columns)
     latched = eligible.where(segment_start).ffill().fillna(False).astype(bool)
     freeze = value.notna() & latched & age.ge(max(1, int(round(frozen_h * per_h))))
-    result[columns] = result[columns].mask(spike | freeze)
+    result[columns] = result[columns].mask((spike if mask_spikes else False) | freeze)
     return result, dict(spikes=spike, frozen=freeze)
 
 

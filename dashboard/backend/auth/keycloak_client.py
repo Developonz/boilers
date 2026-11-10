@@ -80,7 +80,8 @@ class KeycloakClient:
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )
                 if response.status_code != 200:
-                    raise TokenRefreshError(f"Token refresh failed: {response.status_code}")
+                    status = 401 if response.status_code in (400, 401, 403) else 503
+                    raise TokenRefreshError(f"Token refresh failed: {response.status_code}", status_code=status)
                 return response.json()
         except httpx.HTTPError as e:
             raise TokenRefreshError(f"HTTP error during token refresh: {e}")

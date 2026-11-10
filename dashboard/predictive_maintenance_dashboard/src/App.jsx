@@ -1,10 +1,10 @@
 /**
  * Предиктивный дашборд — главный компонент React.
  *
- * Все блоки работают на данных Python/FastAPI бэкенда; норма, отклонения, уровни и индекс здоровья
+ * Все блоки работают на данных Python/FastAPI бэкенда; норма, отклонения, уровни и коэффициент технического состояния
  * считает модель аномалий на выбранный момент — фильтр «Момент» в шапке, по умолчанию конец файла.
  * Тексты интерфейса — для эксплуатации, без терминов модели:
- *   Детализация — индекс здоровья, коэффициенты отклонения параметров, предупреждения,
+ *   Детализация — коэффициент технического состояния, коэффициенты отклонения параметров, предупреждения,
  *                состояния механизмов, диагностика каналов;
  *   Параметры  — поиск, фильтры, сортировка, переход к деталям;
  *   Алерты     — тревоги по котлу и параметры вне нормы режима;
@@ -12,30 +12,11 @@
  */
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import './styles.css';
-import { getAccessToken } from './lib/auth';
-
-const INTERPRETATION_LABELS = {
-  mode_change: 'Смена режима',
-  transition: 'Переходный процесс',
-  measurement_fault: 'Возможная проблема измерения',
-  process_change: 'Изменение состояния узла',
-  pre_failure: 'Признаки предаварийного состояния',
-};
+import { authFetch } from './lib/auth';
 
 // ============================================================================
 // Конфигурация
 // ============================================================================
-
-/** Fetch wrapper — автоматически подставляет Bearer-токен из cookie.
- *  Все API-вызовы дашборда проходят через эту функцию. */
-async function authFetch(url, options = {}) {
-  const token = getAccessToken();
-  const headers = {
-    ...(options.headers || {}),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  };
-  return fetch(url, { ...options, headers });
-}
 
 // ============================================================================
 // Конфигурация
@@ -50,6 +31,63 @@ const OTHER_DASHBOARD = {
 // Границы коэффициента отклонения (если бэкенд не передал свои)
 const DEFAULT_LEVEL_THRESHOLDS = { V: 1, B: 2, A: 3 };
 const DASHBOARD_PREFETCH_WORKERS = 3;
+
+function OperatingState({ data, iconOnly = false }) {
+  const label = data?.operatingStateLabel || data?.operatingModeLabel || 'Нет данных';
+  // Цвета этих классов настраиваются в styles.css.
+  const stateClasses = {
+    working: 'mode-working',
+    planned_no_penalty: 'mode-working',
+    restricted: 'mode-restricted',
+    repair: 'mode-repair',
+    cold_reserve: 'mode-reserve',
+    testing: 'mode-testing',
+    startup: 'mode-restricted',
+    prestop: 'mode-restricted',
+    stopped: 'mode-unknown',
+    unknown: 'mode-unknown',
+  };
+  const stateClass = stateClasses[data?.operatingState] || 'mode-unknown';
+  const source = data?.operatingStateSource === 'repairs' ? 'По файлу заявок' : 'По телеметрии';
+  return <span className="operating-state" aria-label={iconOnly ? label : undefined} title={`${label}. ${source}${data?.operatingStateAsOf ? `, снимок ${data.operatingStateAsOf}` : ''}`}>
+    <span className={`operating-mode-dot ${stateClass}`} aria-hidden="true" />
+    {!iconOnly && <span className="operating-state-label">{label}</span>}
+  </span>;
+}
+
+function OperatingStateLegend() {
+  const items = [
+    ['in-work-icon', 'Работа / Плановый ремонт (без штрафов)'],
+    ['declarated-work-icon', 'Работа с ограничениями'],
+    ['repair-icon', 'Аварийный ремонт / Плановый ремонт (со штрафами)'],
+    ['cold-reserve-icon', 'Холодный резерв'],
+    ['search-icon', 'Испытания'],
+  ];
+  return <div className="operating-state-legend" aria-label="Обозначения состояния работы">
+    {items.map(([icon, label]) => <span key={icon}><i className={`operating-state-icon ${icon}`} aria-hidden="true" />{label}</span>)}
+  </div>;
+}
+
+function ClassifierRisk({ data }) {
+  if (data?.kind === 'lifetime') {
+    const valid = data.status === 'ok' && isNum(data.hours);
+    const hours = Number(data.hours);
+    const value = valid ? (hours >= 48 ? `${formatValue(hours / 24, 1)} дн.` : `${formatValue(hours, 0)} ч`) : 'Нет оценки';
+    const interval = isNum(data.lowerHours) && isNum(data.upperHours)
+      ? ` Интервал 10–90%: ${formatValue(data.lowerHours, 0)}–${formatValue(data.upperHours, 0)} ч.` : '';
+    return <div className="is-big" title={valid ? `Медианный срок от выбранного момента.${interval}` : data.reason || 'Нет оценки срока'}>
+      <span>Время до аварии</span><AutoFitText>{value}</AutoFitText>
+    </div>;
+  }
+  const assessed = data?.status === 'ok' && typeof data.risk === 'boolean';
+  const label = assessed ? (data.risk ? 'Есть' : 'Нет') : 'Нет оценки';
+  const horizon = data?.horizonHours;
+  const span = horizon ? (horizon % 24 === 0 ? `${horizon / 24} дн.` : `${horizon} ч`) : 'не задан';
+  return <div className="is-big" title={assessed ? `Предаварийный риск, горизонт ${span}.` : data?.reason || 'Классификатор не подключён'}>
+    <span>Оценка риска · {span}</span>
+    <AutoFitText className={assessed ? (data.risk ? 'tone-red' : 'tone-green') : ''}>{label}</AutoFitText>
+  </div>;
+}
 
 function dashboardCacheKey(tppId, kaId, asOf) {
   return `${tppId}:${kaId}:${asOf || 'end'}`;
@@ -237,7 +275,7 @@ function EmptyState({ text, icon = '🛰️' }) {
   );
 }
 
-/** ScoreRing — круговой индикатор индекса здоровья 0…100 (цвет: ≥ 75 зелёный, ≥ 50 жёлтый, ниже — красный). */
+/** ScoreRing — круговой индикатор коэффициента технического состояния 0…100 (цвет: ≥ 75 зелёный, ≥ 50 жёлтый, ниже — красный). */
 function ScoreRing({ score, size = 96 }) {
   const circumference = 251.2;
   const safeScore = isNum(score) ? Math.max(0, Math.min(100, Math.round(Number(score)))) : 0;
@@ -245,7 +283,7 @@ function ScoreRing({ score, size = 96 }) {
   const color = !isNum(score) ? '#7f91aa' : safeScore >= 75 ? '#30ae7f' : safeScore >= 50 ? '#f5b85b' : '#ef5555';
   return (
     <div className="health-ring" style={{ width: size, height: size, flexBasis: size, '--ring-size': `${size}px` }} role="img"
-      aria-label={isNum(score) ? `Индекс здоровья ${safeScore} из 100` : 'Индекс здоровья: нет оценки'}>
+      aria-label={isNum(score) ? `Коэффициент технического состояния ${safeScore} из 100` : 'Коэффициент технического состояния: нет оценки'}>
       <svg viewBox="0 0 96 96" aria-hidden="true">
         <circle className="ring-track" cx="48" cy="48" r="40" />
         <circle
@@ -266,7 +304,7 @@ function ScoreRing({ score, size = 96 }) {
   );
 }
 
-/** HealthRing — индекс здоровья агрегата (ниже 50 — тревога). */
+/** HealthRing — коэффициент технического состояния агрегата (ниже 50 — тревога). */
 function HealthRing({ score, trend, equipment }) {
   return (
     <div className="health-content">
@@ -274,7 +312,7 @@ function HealthRing({ score, trend, equipment }) {
       <div>
         <p className="metric-delta warning">{trend || 'Нет данных'}</p>
         <p className="metric-note">
-          Соответствие ожидаемому режиму {equipment || ''}: 100 — близко к ожиданию, ниже 50 — превышение порога. Это не вероятность аварии и не остаточный ресурс.
+          Коэффициент технического состояния {equipment || ''}: 100 — как в нормальной работе, ниже 50 — тревога
         </p>
       </div>
     </div>
@@ -386,7 +424,7 @@ function CategoryBlocks({ categories, activeCategory, onSelect }) {
 }
 
 /** TrendSummary — распределение направлений тренда. */
-function TrendSummary({ trendCounts }) {
+function TrendSummary({ trendCounts, onSelect, activeTrend = 'all' }) {
   const items = [
     { key: 'increasing', label: 'Растут', className: 'trend-up' },
     { key: 'decreasing', label: 'Падают', className: 'trend-down' },
@@ -395,10 +433,10 @@ function TrendSummary({ trendCounts }) {
   return (
     <div className="trend-summary">
       {items.map((item) => (
-        <div key={item.key} className="trend-summary-item">
+        <button type="button" key={item.key} className={`trend-summary-item ${activeTrend === item.key ? 'is-active' : ''}`} data-trend={item.key} aria-pressed={activeTrend === item.key} title={`Показать параметры: ${item.label.toLowerCase()}`} onClick={() => onSelect(item.key)}>
           <strong className={item.className}>{trendCounts?.[item.key] ?? 0}</strong>
           <span>{item.label}</span>
-        </div>
+        </button>
       ))}
     </div>
   );
@@ -552,7 +590,7 @@ function Sparkline({ values = [], tone = 'blue', label = 'Динамика по�
   );
 }
 
-/** Цвет индекса здоровья: < 50 — тревога, < 75 — внимание. */
+/** Цвет коэффициента технического состояния: < 50 — тревога, < 75 — внимание. */
 function healthTone(score) {
   if (!isNum(score)) return 'blue';
   if (Number(score) < 50) return 'red';
@@ -580,7 +618,7 @@ function FleetOverview({ data, loading, error, onRetry, onOpenUnit }) {
     || monitoredStation?.units?.[0];
   const metrics = [
     {
-      label: 'Средний индекс здоровья',
+      label: 'Коэффициент технического состояния',
       value: isNum(summary.averageHealth) ? formatValue(summary.averageHealth, 0) : '--',
       note: isNum(summary.averageHealth) ? '100 — как в нормальной работе, ниже 50 — тревога' : 'нет оценки',
       tone: healthTone(summary.averageHealth),
@@ -661,6 +699,7 @@ function FleetOverview({ data, loading, error, onRetry, onOpenUnit }) {
           </div>
           <span className="live-pill"><i /> данные обновлены {formatTime(data.generatedAt)}</span>
         </div>
+        <OperatingStateLegend />
         <div className="station-grid">
           {(data.stations || []).map((station) => (
             <article className="station-card" key={station.id}>
@@ -670,7 +709,7 @@ function FleetOverview({ data, loading, error, onRetry, onOpenUnit }) {
                   <h3>{station.name}</h3>
                 </div>
                 <div className="station-ring">
-                  <small>Индекс здоровья</small>
+                  <small title="Коэффициент технического состояния">КТС</small>
                   <ScoreRing score={station.healthScore} size={78} />
                 </div>
               </div>
@@ -684,9 +723,9 @@ function FleetOverview({ data, loading, error, onRetry, onOpenUnit }) {
                 {(station.units || []).map((unit) => (
                   <button type="button" className="unit-row" key={unit.id} onClick={() => onOpenUnit(station.id, unit.id)}>
                     <span className={`unit-dot tone-${statusTone(unit.status, unit.healthScore)}`} />
-                    <span className="unit-name"><strong>{unit.name}</strong><small>Режим: {unit.operatingModeLabel || (unit.online ? 'В работе' : 'В резерве')}</small></span>
+                    <span className="unit-name"><strong>{unit.name}</strong><small>Состояние: <OperatingState data={unit} /></small></span>
                     <span className="unit-technical"><small>Техсостояние</small><strong>{unit.technicalStatusLabel || unit.statusLabel || unit.status}</strong></span>
-                    <span className={`unit-health tone-${statusTone(unit.status, unit.healthScore)}`}><small>Индекс</small>{isNum(unit.healthScore) ? unit.healthScore : '--'}</span>
+                    <span className={`unit-health tone-${statusTone(unit.status, unit.healthScore)}`}><small title="Коэффициент технического состояния">КТС</small>{isNum(unit.healthScore) ? unit.healthScore : '--'}</span>
                     <span className="unit-arrow">→</span>
                   </button>
                 ))}
@@ -815,9 +854,9 @@ function AlertList({ alerts, onSelect, filter, onFilterChange, compact = false }
     const result = list.filter((alert) => {
       if (activeFilter !== 'all' && alert.riskLevel !== activeFilter) return false;
       if (category !== 'all' && alert.category !== category) return false;
-      if (signalType === 'model' && alert.kind !== 'model') return false;
+      if (signalType === 'model' && !['model', 'classifier'].includes(alert.kind)) return false;
       if (signalType === 'kpi' && !alert.isKpi) return false;
-      if (signalType === 'sensor' && (alert.isKpi || alert.kind === 'model')) return false;
+      if (signalType === 'sensor' && (alert.isKpi || ['model', 'classifier'].includes(alert.kind))) return false;
       if (normalizedQuery) {
         const searchable = [
           alert.parameter,
@@ -983,10 +1022,15 @@ function AlertList({ alerts, onSelect, filter, onFilterChange, compact = false }
                   </p>
                 )}
 
-                {alert.kind === 'model' ? (
+                {alert.kind === 'classifier' ? (
+                  <div className="alert-footer">
+                    <div className="alert-reading"><span>Горизонт оценки</span><strong>{alert.horizonHours} ч</strong></div>
+                    <div className="alert-reading"><span>Устойчивое превышение</span><strong>не менее {alert.persistHours} ч</strong></div>
+                  </div>
+                ) : alert.kind === 'model' ? (
                   <div className="alert-footer">
                     <div className="alert-reading">
-                      <span>{alert.valueLabel || 'Индекс здоровья'}</span>
+                      <span>{alert.valueLabel || 'Коэффициент технического состояния'}</span>
                       <strong>{isNum(alert.value) ? formatValue(alert.value, 0) : '--'} <small>из 100</small></strong>
                     </div>
                     <div className="alert-reading">
@@ -1457,6 +1501,7 @@ export default function App() {
 
   const [search, setSearch] = useState(() => urlParams.get('search') || '');
   const [categoryFilter, setCategoryFilter] = useState(() => urlParams.get('category') || 'all');
+  const [trendFilter, setTrendFilter] = useState(() => ['increasing', 'decreasing', 'stable'].includes(urlParams.get('trend')) ? urlParams.get('trend') : 'all');
   const [riskFilter, setRiskFilter] = useState(() => urlParams.get('risk') || 'all');
   const [sortKey, setSortKey] = useState('risk');
   const [sortDirection, setSortDirection] = useState('desc');
@@ -1786,11 +1831,6 @@ export default function App() {
   // --------------------------------------------------------------------------
   const overview = dashboard?.overview;
   const summary = dashboard?.summary;
-  const riskHours = [...new Set(Object.keys(summary?.interpretation || {}).flatMap(key => {
-    const match = /^risk_(\d+(?:\.\d+)?)h(?:_score)?$/.exec(key);
-    return match ? [Number(match[1])] : [];
-  }))].sort((a, b) => a - b);
-  const riskHorizonLabel = hours => hours === 24 ? 'суток' : hours === 168 ? 'недели' : `${hours} ч`;
   const dataRange = overview?.dataRange || fleet?.dataRange;
   const effectiveAsOf = (activeTab === 'fleet' ? fleet?.asOf : overview?.asOf) || dataRange?.end;
   const kpis = dashboard?.kpis || [];
@@ -1805,6 +1845,7 @@ export default function App() {
 
     const list = allParameters.filter((param) => {
       if (categoryFilter !== 'all' && param.category !== categoryFilter) return false;
+      if (trendFilter !== 'all' && param.trendDirection !== trendFilter) return false;
       if (riskFilter !== 'all' && param.riskLevel !== riskFilter) return false;
       if (query) {
         const haystack = `${param.name} ${param.categoryLabel} ${param.column}`.toLowerCase();
@@ -1834,7 +1875,7 @@ export default function App() {
 
     if (sortDirection === 'desc') sorted.reverse();
     return sorted;
-  }, [allParameters, search, categoryFilter, riskFilter, sortKey, sortDirection]);
+  }, [allParameters, search, categoryFilter, riskFilter, trendFilter, sortKey, sortDirection]);
 
   const handleSort = useCallback(
     (key) => {
@@ -1860,11 +1901,20 @@ export default function App() {
 
   const resetFilters = useCallback(() => {
     setSearch('');
+    setTrendFilter('all');
     setCategoryFilter('all');
     setRiskFilter('all');
   }, []);
 
-  const filtersActive = search !== '' || categoryFilter !== 'all' || riskFilter !== 'all';
+  const showTrend = useCallback((direction) => {
+    setSearch('');
+    setCategoryFilter('all');
+    setRiskFilter('all');
+    setTrendFilter(previous => previous === direction ? 'all' : direction);
+    setActiveTab('parameters');
+  }, []);
+
+  const filtersActive = search !== '' || categoryFilter !== 'all' || riskFilter !== 'all' || trendFilter !== 'all';
 
   // --------------------------------------------------------------------------
   // Состояния загрузки и ошибок
@@ -1971,8 +2021,7 @@ export default function App() {
             {theme === 'dark' ? 'Светлая' : 'Тёмная'}
           </button>
           {unitScopeActive && <span className="status-chip status-chip-mode">
-            <i />
-            Режим: {overview?.operatingModeLabel || overview?.status || 'нет данных'}
+            Режим: <OperatingState data={overview} iconOnly />
           </span>}
           <button
             type="button"
@@ -2040,12 +2089,13 @@ export default function App() {
             {selectionLoading && <span className="selector-hint">Загрузка списка КА…</span>}
           </div>
           <div className="equipment-status-strip" aria-label="Режим и техническое состояние агрегата">
-            <div className="is-big"><span>Режим работы</span><AutoFitText>{overview?.operatingModeLabel || overview?.status || '--'}</AutoFitText></div>
+            <div className="is-big"><span>Состояние работы</span><AutoFitText><OperatingState data={overview} /></AutoFitText></div>
+            <div className="is-big"><span>Коэффициент технического состояния</span><AutoFitText className={`tone-${healthTone(summary?.healthScore)}`}>{isNum(summary?.healthScore) ? `${summary.healthScore} из 100` : 'нет оценки'}</AutoFitText></div>
             <div className="is-big"><span>Техническое состояние</span><AutoFitText className={`tone-${statusTone(overview?.technicalStatus, summary?.healthScore)}`}>{overview?.technicalStatusLabel || summary?.technicalStatusLabel || '--'}</AutoFitText></div>
-            <div className="is-big"><span>Индекс здоровья</span><AutoFitText className={`tone-${healthTone(summary?.healthScore)}`}>{isNum(summary?.healthScore) ? `${summary.healthScore} из 100` : 'нет оценки'}</AutoFitText></div>
-            <div className="is-big"><span>Предупреждений</span><AutoFitText>{summary?.alertsTotal ?? alerts.length}</AutoFitText></div>
-            <div><span>Наибольшее отклонение</span><strong>{summary?.worst ? `${summary.worst.name} · ${formatRatio(summary.worst.riskScore, 1)}` : '—'}</strong></div>
+            <ClassifierRisk data={overview?.assessment || overview?.classifier || summary?.classifier} />
+            <div className="is-big risk-big"><span>Наибольшее отклонение</span><AutoFitText className={summary?.worst ? '' : 'value-dash'}>{summary?.worst ? `${summary.worst.name} · ${formatRatio(summary.worst.riskScore, 1)}` : '—'}</AutoFitText></div>
           </div>
+          {overview?.operatingStateWarning && <p className="operating-state-note">{overview.operatingStateWarning}{overview.operatingStateSource === 'telemetry' ? '. Состояние показано по телеметрии.' : ''}</p>}
           <nav className="unit-tabs" aria-label="Разделы выбранного котлоагрегата">
             {unitTabs.map((tab) => (
               <button
@@ -2074,31 +2124,6 @@ export default function App() {
             </p>
           </div>
         </div>
-      )}
-
-      {activeTab !== 'fleet' && summary?.interpretation && (summary?.modelRatio > 1 || riskHours.some(h => Number.isFinite(summary.interpretation[`risk_${h}h_score`]) || Number.isFinite(summary.interpretation[`risk_${h}h`]))) && (
-        <section className="alert-banner" aria-label="Интерпретация отклонения">
-          <div>
-            <strong>
-              {summary.interpretation.label && summary.interpretation.label !== 'unknown'
-                ? (INTERPRETATION_LABELS[summary.interpretation.label] || summary.interpretation.label)
-                : (summary.modelRatio > 1 ? 'Смысл отклонения пока не определён' : 'Оценка риска аварийного останова')}
-            </strong>
-            {summary.interpretation.label !== 'unknown' && Number.isFinite(summary.interpretation.confidence) && (
-              <p>Уверенность оценки: {Math.round(summary.interpretation.confidence * 100)}%.</p>
-            )}
-            {riskHours.map((hours) => Number.isFinite(summary.interpretation[`risk_${hours}h`]) && (
-              <p key={hours}>
-                Оценка риска аварийного останова в течение {riskHorizonLabel(hours)}:{' '}
-                {Math.round(summary.interpretation[`risk_${hours}h`] * 100)}%.
-                {summary.interpretation[`risk_${hours}h_status`] !== 'calibrated_heldout_test' && ' Предварительная оценка на ограниченной истории.'}
-              </p>
-            ))}
-            {riskHours.map(hours => !Number.isFinite(summary.interpretation[`risk_${hours}h`]) && Number.isFinite(summary.interpretation[`risk_${hours}h_score`]) && (
-              <p key={`score-${hours}`}>Модель риска: горизонт {hours} ч. Для оценки вероятности недостаточно независимой проверки.</p>
-            ))}
-          </div>
-        </section>
       )}
 
       {error && (
@@ -2132,11 +2157,11 @@ export default function App() {
             <div className="section-heading">
               <span>01</span>
               <h2 id="summary-title">Сводка состояния</h2>
-              <p>Индекс здоровья и коэффициенты отклонения параметров от нормы текущего режима</p>
+              <p>Коэффициент технического состояния и коэффициенты отклонения параметров от нормы текущего режима</p>
             </div>
             <div className="kpi-grid">
               <article className="metric-card">
-                <p className="metric-label">Индекс здоровья</p>
+                <p className="metric-label">Коэффициент технического состояния</p>
                 <HealthRing
                   score={summary?.healthScore}
                   trend={summary?.healthTrend}
@@ -2145,7 +2170,7 @@ export default function App() {
                 <Sparkline
                   values={(summary?.healthSeries || []).map((point) => point.value)}
                   tone={healthTone(summary?.healthScore)}
-                  label="Индекс здоровья за окно"
+                  label="Коэффициент технического состояния за окно"
                 />
               </article>
 
@@ -2179,7 +2204,7 @@ export default function App() {
               />
               <div className="side-panel">
                 <h3>Тренд параметров за последние {overview?.observationHours ?? '--'} ч</h3>
-                <TrendSummary trendCounts={summary?.trendCounts} />
+                <TrendSummary trendCounts={summary?.trendCounts} activeTrend={trendFilter} onSelect={showTrend} />
                 <h3>Данные</h3>
                 <ul className="meta-list">
                   <li>
@@ -2274,6 +2299,8 @@ export default function App() {
             <p>Поиск, фильтры и сортировка • нажатие на строку открывает детали</p>
           </div>
 
+          <TrendSummary trendCounts={summary?.trendCounts} activeTrend={trendFilter} onSelect={showTrend} />
+
           <div className="toolbar">
             <label className="search-field">
               <span className="sr-only">Поиск параметра</span>
@@ -2347,6 +2374,7 @@ export default function App() {
 
           <p className="result-count">
             Найдено {filteredParameters.length} из {allParameters.length} параметров
+            {trendFilter !== 'all' ? ` • тренд: ${{ increasing: 'растут', decreasing: 'падают', stable: 'стабильны' }[trendFilter]}` : ''}
             {riskFilter !== 'all' ? ` • коэффициент отклонения ${riskOf(riskFilter).label} (${levelRange(riskFilter, levelThresholds)})` : ''}
             {categoryFilter !== 'all'
               ? ` • категория: ${(summary?.byCategory || []).find((c) => c.category === categoryFilter)?.label || categoryFilter}`

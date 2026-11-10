@@ -6,7 +6,7 @@ import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import LoginPage from './routes/login-page';
 import AuthCallback from './routes/auth-callback';
 import Dashboard from './App';
-import { validateAuthWithRefresh, isAuthenticated } from './lib/auth';
+import { validateAuthWithRefresh, isAuthenticated, startTokenRefresh, stopTokenRefresh } from './lib/auth';
 
 /**
  * ProtectedRoute - shows children ONLY when authed=true.
@@ -27,9 +27,19 @@ function ProtectedRoute({ children }) {
         return;
       }
       const ok = await validateAuthWithRefresh();
-      if (!cancelled) { setChecked(true); setAuthed(ok); }
+      if (!cancelled) { 
+        setChecked(true); 
+        setAuthed(ok);
+        // Запускаем автообновление токена при успешной авторизации
+        if (ok) {
+          startTokenRefresh();
+        }
+      }
     })();
-    return () => { cancelled = true; };
+    return () => { 
+      cancelled = true; 
+      stopTokenRefresh(); // Останавливаем при размонтировании
+    };
   }, []);
 
   if (!checked) {

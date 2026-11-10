@@ -3,15 +3,15 @@
 Предиктивный дашборд котлоагрегата — Backend API (FastAPI).
 
 Данные — часовая таблица hourly.parquet (от opc_to_wide.py), оценка — модель из папки models/ (экспорт k2_deploy,
-по умолчанию «Аналоги+», вид «несколько датчиков»). Норма, отклонения, уровни параметров, тревоги и индекс
-здоровья берутся только из модели; расчёт — на выбранный момент (параметр at, по умолчанию конец файла),
+по умолчанию «Аналоги+», вид «несколько датчиков»). Норма, отклонения, уровни параметров, тревоги и коэффициент
+технического состояния берутся только из модели; расчёт — на выбранный момент (параметр at, по умолчанию конец файла),
 на экран выводится окно последних WINDOW_HOURS часов до него.
 
 Как это считается:
   * норма параметра — коридор модели для текущего режима: ожидание ± обычная ошибка датчика × разброс аналогов;
   * отклонение параметра — ошибка / обычная ошибка датчика (1 — граница нормы), среднее за время сглаживания модели;
     уровень: Г < 1, В 1–2, Б 2–3, А ≥ 3 (LEVEL_V / LEVEL_B / LEVEL_A);
-  * индекс здоровья — из отношения «сглаженная ошибка модели / её порог»: ≤ 0.5 -> 100, порог -> 50, ≥ 3 -> 0;
+  * коэффициент технического состояния — из отношения «сглаженная ошибка модели / её порог»: ≤ 0.5 -> 100, порог -> 50, ≥ 3 -> 0;
   * техсостояние — тревога модели (выше порога PERSIST ч подряд) / превышение порога / норма; пока котёл стоит
     или идёт пуск, модель не оценивает.
 Модели: после даты обучения итоговой модели момент считает она; раньше — модель месяца этого момента (обучена только
@@ -43,6 +43,10 @@ from fastapi.staticfiles import StaticFiles
 
 from k2_model import M_PRESTOP, M_RUN, M_START, M_STOP, DataUnavailable, Evaluation, resolve_hourly_path
 from fleet_config import load_fleet
+from repair_states import RepairSnapshots
+from classifier_service import unavailable as classifier_unavailable
+from concurrent.futures import ThreadPoolExecutor
+import time
 
 # ============================================================================
 # Конфигурация
@@ -98,23 +102,25 @@ TREND_LABEL = {"increasing": "рост", "decreasing": "снижение", "stab
 
 RISK_ORDER = ("A", "B", "V", "G", "N")
 RISK_TITLES = {"A": "критический", "B": "высокий", "V": "значимый", "G": "норма", "N": "не оценивается"}
-MODE_LABELS = {M_RUN: "Работа", M_PRESTOP: "Перед остановом", M_START: "Пуск", M_STOP: "Стоит"}
+MODE_LABELS = {M_RUN: "Работа", M_PRESTOP: "Перед остановом", M_START: "Пуск", M_STOP: "Остановлен"}
 
 CATEGORY_LABELS = {
     "Pressure": "Давление",
     "Temperature": "Температура",
     "Flow": "Расход",
+    "Current": "Токи",
     "Gases": "Газы",
     "State": "Состояние",
     "Other": "Прочее",
 }
-CATEGORY_UNITS = {"Pressure": "кгс/см²", "Temperature": "°C", "Flow": "т/ч", "Gases": "%"}
+CATEGORY_UNITS = {"Pressure": "кгс/см²", "Temperature": "°C", "Flow": "т/ч", "Current": "А", "Gases": "%"}
 
 # «Что проверить» при отклонении — подсказка по виду параметра (сам факт отклонения даёт модель)
 RECOMMENDATIONS = {
     "Pressure": "регулятор давления, предохранительные клапаны и импульсные линии датчика.",
     "Temperature": "горелочные устройства, тепловосприятие поверхностей нагрева и датчик температуры.",
     "Flow": "расходомер, баланс пара/воды и работу регулирующей арматуры.",
+    "Current": "нагрузку и состояние электродвигателя, цепи управления и датчик тока.",
     "Gases": "топочный режим, присосы и газоанализатор.",
     "State": "состояние механизма и цепи сигнализации.",
     "Other": "датчик и технологический режим.",
@@ -323,7 +329,6 @@ async def refresh_token(request: Request):
         refresh_token = body.get("refresh_token")
         
         if not refresh_token:
-            from fastapi import HTTPException
             raise HTTPException(status_code=400, detail="Missing refresh_token")
         
         keycloak = get_keycloak_client()
@@ -335,11 +340,12 @@ async def refresh_token(request: Request):
             "expires_in": tokens.get("expires_in"),
             "token_type": tokens.get("token_type", "Bearer"),
         }
+    except HTTPException:
+        raise
     except Exception as e:
         import logging
         logging.error(f"Token refresh error: {e}")
-        from fastapi import HTTPException
-        raise HTTPException(status_code=401, detail="Failed to refresh token")
+        raise HTTPException(status_code=getattr(e, 'status_code', 503), detail="Failed to refresh token")
 
 
 @app.post("/auth/logout")
@@ -494,26 +500,37 @@ def is_state_name(col: str) -> bool:
 
 
 def categorize_column(col: str) -> str:
-    low = col.lower()
+    low = str(col).lower()
     if is_state_name(col):
         return "State"
+    if re.search(r"\bток(?:а|и|ов|ом|у|е)?\b|\bcurrent\b|\bamperage\b", low):
+        return "Current"
     if "давлен" in low or "press" in low:
         return "Pressure"
     if "расход" in low or "flow" in low:
         return "Flow"
     if "содержан" in low or re.search(r"о2|o2", low):
         return "Gases"
-    if "темпера" in low or re.search(r"(^|\s)т\.?\s", low) or low.startswith("т "):
+    if "темпера" in low or re.search(r"(^|\s)т\.?\s", low):
         return "Temperature"
+    # Instrument tag: F / FT / FIC, T / TE / TT / TIC, P / PT / PIC, I / IT / IIC.
+    # Require a separate tag or a following digit; words like Fan are not F tags.
+    tag = re.search(r"(?<![a-zа-яё0-9])([ftpi])(?:[a-z]{0,4})(?=\d)|(?<![a-zа-яё0-9])([ftpi])(?:[a-z]{0,4})(?=[\s._:/#(\-]|$)", low)
+    if tag:
+        token = tag.group(0).upper()
+        if token in {'F','FE','FT','FI','FIC','FC','FQ','FQI','T','TE','TT','TI','TIC','TC','TS','P','PE','PT','PI','PIC','PC','PS','PDT','PDI','I','II','IT','IC','IIC'}:
+            return {'f': 'Flow', 't': 'Temperature', 'p': 'Pressure', 'i': 'Current'}[token[0].lower()]
     return "Other"
 
 
 def guess_unit(col: str) -> str:
+    if categorize_column(col) == "Current" and re.search(r"(?i)(?<![a-zа-яё])(?:ma|ма)(?![a-zа-яё])", col):
+        return "мА"
     return CATEGORY_UNITS.get(categorize_column(col), "")
 
 
 def icon_for(category: str) -> str:
-    return {"Pressure": "pressure", "Temperature": "temperature", "Flow": "flow", "Gases": "gas",
+    return {"Pressure": "pressure", "Temperature": "temperature", "Flow": "flow", "Current": "current", "Gases": "gas",
             "State": "state"}.get(category, "other")
 
 
@@ -598,7 +615,14 @@ FLEET = load_fleet(BASE_DIR, os.getenv("FLEET_CONFIG", "").strip(),
     dict(tpp_id=_single['tpp']['id'], tpp_name=_single['tpp']['name'],
          ka_id=_single['unit']['id'], name=_single['unit']['name'], description=_single['unit']['description'],
          data_path=str(resolve_hourly_path(BASE_DIR, HOURLY_PATH)), model_dir=MODEL_DIR,
+         classifier=(dict(model_dir=os.getenv('CLASSIFIER_MODEL_DIR'),unit=os.getenv('CLASSIFIER_UNIT') or None,
+            threshold_rule=os.getenv('CLASSIFIER_THRESHOLD_RULE','alarm_budget_recall'),
+            threshold=os.getenv('CLASSIFIER_THRESHOLD') or None) if os.getenv('CLASSIFIER_MODEL_DIR') else None),
          history_dir=MODEL_MONTHS_DIR, model_unit=os.getenv('MODEL_UNIT', '').strip()), SERVICE_DEFAULTS)
+REPAIRS = RepairSnapshots(BASE_DIR,os.getenv('REPAIRS_FILE','').strip(),
+    shift_hours=float(os.getenv('REPAIRS_SHIFT_H','5')),
+    max_age_hours=float(os.getenv('REPAIRS_MAX_AGE_HOURS','24')),
+    timezone=os.getenv('DASHBOARD_TIMEZONE','Asia/Irkutsk'),allow_single_station=len(FLEET.stations())==1)
 
 
 def get_tpp_list() -> List[Dict[str, Any]]:
@@ -817,7 +841,7 @@ def build_kpis(ev: Evaluation, prefix: str, parameters: Dict[str, Any]) -> List[
 def technical_state(ev: Evaluation) -> Dict[str, Any]:
     """Режим и техсостояние агрегата на момент at — только из модели."""
     mode_label = MODE_LABELS.get(ev.mode_now, ev.mode_now)
-    operating_mode = "stopped" if ev.mode_now == M_STOP else "unknown" if ev.mode_now == 'неизвестно' else "running"
+    operating_mode = "stopped" if ev.mode_now == M_STOP else "running"
     ratio = ev.ratio_now
     persist = ev.lm.cfg.get("persist_steps", 3)
     if ev.not_scored_reason:
@@ -825,7 +849,7 @@ def technical_state(ev: Evaluation) -> Dict[str, Any]:
         label = {M_STOP: "Котёл стоит", M_START: "Пуск котла"}.get(ev.mode_now, "Нет данных")
         trend = ev.not_scored_reason[:1].upper() + ev.not_scored_reason[1:]
     elif ev.alarm_now:
-        status, label, level = "critical", "Устойчивое отклонение", "A"
+        status, label, level = "critical", "Тревога", "A"
         trend = "Устойчивое отклонение от нормы режима"
     elif ratio is not None and ratio > 1:
         status, label, level = "warning", "Отклонение", "B"
@@ -836,15 +860,16 @@ def technical_state(ev: Evaluation) -> Dict[str, Any]:
     return {
         "operatingMode": operating_mode,
         "operatingModeLabel": mode_label,
+        "operatingState": {M_RUN:'working',M_START:'startup',M_PRESTOP:'prestop',M_STOP:'stopped'}.get(ev.mode_now,'unknown'),
+        "operatingStateLabel": mode_label,
+        "operatingStateSource": "telemetry",
         "technicalStatus": status,
         "technicalStatusLabel": label,
         "riskLevel": level,
         "healthScore": ev.health_now,
-        "healthMeaning": "Соответствие ожидаемому режиму; это не вероятность аварии и не остаточный ресурс",
         "healthTrend": trend,
         "modelRatio": fnum(ratio, 3),
         "modelAlarm": ev.alarm_now,
-        "interpretation": ev.interpretation,
         "statusCritical": status == "critical",
     }
 
@@ -887,7 +912,7 @@ def build_alerts(ev: Evaluation, prefix: str, parameters: Dict[str, Any], kpi_na
             "parameter": "Тревога" if active else "Тревога (завершилась)",
             "column": None,
             "value": ev.health_now if active else health_min,
-            "valueLabel": "Индекс здоровья" if active else "Минимальный индекс",
+            "valueLabel": "Коэффициент технического состояния" if active else "Минимальный коэффициент технического состояния",
             "unit": "",
             "riskLevel": "A" if active else "V",
             "riskScore": ep["peak"],
@@ -914,7 +939,7 @@ def build_alerts(ev: Evaluation, prefix: str, parameters: Dict[str, Any], kpi_na
             "parameter": "Отклонение выше допустимого",
             "column": None,
             "value": ev.health_now,
-            "valueLabel": "Индекс здоровья",
+            "valueLabel": "Коэффициент технического состояния",
             "unit": "",
             "riskLevel": "B",
             "riskScore": ev.ratio_now,
@@ -924,7 +949,7 @@ def build_alerts(ev: Evaluation, prefix: str, parameters: Dict[str, Any], kpi_na
             "isKpi": False,
             "active": True,
             "sensors": episode_sensors(ev, ev.at, ev.at + step, prefix),
-            "message": f"Индекс здоровья ниже 50: тревога, если отклонение продержится {persist} ч подряд.",
+            "message": f"Коэффициент технического состояния ниже 50: тревога, если отклонение продержится {persist} ч подряд.",
             "reasons": [],
             "recommendation": "Наблюдать за главными параметрами отклонения.",
         })
@@ -991,7 +1016,7 @@ def build_summary(ev: Evaluation, prefix: str, parameters: Dict[str, Any], state
     window_cols = [c for c in ev.window.columns]
     return {
         **state,
-        "status": state["operatingModeLabel"],
+        "status": state.get("operatingStateLabel",state["operatingModeLabel"]),
         "equipment": prefix,
         "byRisk": by_risk,
         "byCategory": by_category,
@@ -1023,15 +1048,51 @@ _bundle_cache: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
 _bundle_lock = threading.Lock()
 
 
+def classifier_alert(risk):
+    if not risk.get('confirmed'):return None
+    return dict(kind='classifier',id='classifier-'+str(risk.get('horizonHours')),
+        parameter='Предаварийный риск',column=None,value=None,valueLabel='Предаварийный риск',unit='',
+        riskLevel='B',riskScore=risk.get('score'),category='Boiler',categoryLabel='Котёл',isKpi=False,
+        active=True,sensors=[],horizonHours=risk.get('horizonHours'),persistHours=risk.get('persistHours'),
+        message='Устойчивое превышение порога классификатора; горизонт '+str(risk.get('horizonHours'))+' ч.',
+        reasons=[],recommendation='Проверить состояние оборудования и сопоставить с технологическими параметрами.')
+
+
+def assess_risk(boiler, at):
+    started = time.perf_counter()
+    if getattr(boiler, 'risk_display', 'classifier') == 'lifetime':
+        service = getattr(boiler, 'lifetime', None)
+        result = service.evaluate(at) if service else dict(status='disabled', reason='Модель времени до аварии не подключена')
+        kind = 'lifetime'
+    else:
+        classifier = getattr(boiler, 'classifier', None)
+        result = classifier.evaluate(at) if classifier else classifier_unavailable('Классификатор не подключён', 'disabled')
+        kind = 'classifier'
+    boiler.service.last_performance['risk_seconds'] = round(time.perf_counter() - started, 4)
+    selected = getattr(boiler, 'lifetime' if kind == 'lifetime' else 'classifier', None)
+    boiler.service.last_performance['risk_details'] = getattr(selected, 'last_performance', {})
+    return {**result, 'kind': kind}
+
+
 def get_bundle(at: Optional[pd.Timestamp], boiler=None) -> Dict[str, Any]:
     boiler = boiler or FLEET.select()
     ev = boiler.service.evaluate(at)
-    key = (*boiler.key, ev.at)
+    repair_state=REPAIRS.lookup(boiler.tpp,boiler.unit,ev.at)
+    risk=assess_risk(boiler,ev.at)
+    key = (*boiler.key, ev.at, REPAIRS.version,repr(risk))
     with _bundle_lock:
         if key in _bundle_cache and _bundle_cache[key]["ev"] is ev:
             _bundle_cache.move_to_end(key)
             return _bundle_cache[key]
-        bundle = build_bundle(ev, boiler)
+    bundle = build_bundle(ev, boiler,repair_state)
+    bundle['classifier']=risk
+    bundle['assessment']=risk
+    bundle['summary']['classifier']=risk
+    warning=classifier_alert(risk)
+    if warning:
+        bundle['alerts'].append(warning)
+        bundle['summary']['alertsTotal']=len(bundle['alerts'])
+    with _bundle_lock:
         if boiler.service.history_h is None:
             for previous in list(_bundle_cache):
                 if previous[:2] == boiler.key:
@@ -1042,7 +1103,7 @@ def get_bundle(at: Optional[pd.Timestamp], boiler=None) -> Dict[str, Any]:
         return bundle
 
 
-def build_bundle(ev: Evaluation, boiler) -> Dict[str, Any]:
+def build_bundle(ev: Evaluation, boiler,repair_state=None) -> Dict[str, Any]:
     cat = dict(tpp=boiler.tpp, unit=boiler.unit)
     unit_name = boiler.unit['name']
     prefix = unit_name if any(str(c).startswith(unit_name) for c in ev.numeric) else detect_equipment(ev.numeric)
@@ -1059,6 +1120,7 @@ def build_bundle(ev: Evaluation, boiler) -> Dict[str, Any]:
     kpis = build_kpis(ev, prefix, parameters)
     alerts = build_alerts(ev, prefix, parameters, {k["parameterName"] for k in kpis})
     state = technical_state(ev)
+    state.update(repair_state or {})
     summary = build_summary(ev, prefix, parameters, states, alerts, state)
     return {
         "ev": ev,
@@ -1078,7 +1140,7 @@ def build_bundle(ev: Evaluation, boiler) -> Dict[str, Any]:
 def model_brief(service, lm=None) -> Dict[str, Any]:
     info = service.model_info(lm)
     return {key: info[key] for key in ("folder", "title", "view", "threshold", "trainedUntil", "quality",
-                                       "smoothHours", "persistHours", "historyHours", "windowHours", "levelThresholds")}
+                                       "smoothHours", "persistHours", "historyHours", "windowHours", "levelThresholds", "spikeMasking")}
 
 
 def data_source_label() -> str:
@@ -1091,7 +1153,7 @@ def overview_of(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "equipmentName": bundle["unit"]["name"],
         "equipmentType": "Котлоагрегат",
         **state,
-        "status": state["operatingModeLabel"],
+        "status": state.get("operatingStateLabel",state["operatingModeLabel"]),
         "asOf": ev.at.isoformat(),
         "lastUpdate": ev.at.isoformat(),
         "firstUpdate": ev.window.index[0].isoformat(),
@@ -1102,6 +1164,8 @@ def overview_of(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "dataSource": "hourly",
         "dataSourceLabel": data_source_label(),
         "model": model_brief(bundle["service"], ev.lm),
+        "classifier": bundle.get('classifier'),
+        "assessment": bundle.get('classifier'),
         "tppId": bundle["tpp"]["id"],
         "tppName": bundle["tpp"]["name"],
         "kaId": bundle["unit"]["id"],
@@ -1184,6 +1248,8 @@ def unit_card(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "description": bundle["unit"]["description"],
         "dataAvailable": True,
         "dataError": None,
+        "classifier": bundle.get('classifier'),
+        "assessment": bundle.get('classifier'),
         **state,
         "status": state["technicalStatus"],
         "statusLabel": state["technicalStatusLabel"],
@@ -1262,7 +1328,7 @@ def station_overview(tpp, units):
         "normalCount": sum(u["technicalStatus"] == "normal" for u in available),
         "attentionCount": warning,
         "criticalCount": critical,
-        "reserveCount": sum(u["operatingMode"] == "stopped" for u in available),
+        "reserveCount": sum(u.get("operatingState") == "cold_reserve" for u in units),
         "activeAlerts": sum(u["activeAlerts"] for u in available),
         "capacityMw": None,
         "generationMw": _sum_or_none([u["outputMw"] for u in available]),
@@ -1279,12 +1345,28 @@ def station_overview(tpp, units):
     return station
 
 
+def fleet_bundles(at):
+    def calculate(boiler):
+        try:
+            return boiler, service_call(get_bundle, at, boiler), None
+        except HTTPException as exc:
+            return boiler, None, exc
+    workers = max(1, min(int(os.getenv('DASHBOARD_WORKERS', '2')), len(FLEET.boilers)))
+    if workers == 1:
+        return [calculate(boiler) for boiler in FLEET.boilers]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='dashboard') as pool:
+        return list(pool.map(calculate, FLEET.boilers))
+
+
 def build_fleet_overview(at: Optional[pd.Timestamp]) -> Dict[str, Any]:
     alerts, notices, units_by_station, ranges = [], [], {}, []
-    for boiler in FLEET.boilers:
+    for boiler, bundle, error in fleet_bundles(at):
         try:
-            bundle = service_call(get_bundle, at, boiler)
+            if error is not None:
+                raise error
             unit = unit_card(bundle)
+            if unit.get('operatingStateWarning'):
+                notices.append(f"{boiler.tpp['name']} / {unit['name']}: {unit['operatingStateWarning']}")
             for alert in bundle['alerts']:
                 alerts.append(dict(alert,
                     id=f"{boiler.tpp['id']}-{unit['id']}-{alert['id']}",
@@ -1295,6 +1377,17 @@ def build_fleet_overview(at: Optional[pd.Timestamp]) -> Dict[str, Any]:
         except HTTPException as exc:
             unit = empty_unit(boiler.unit, str(exc.detail))
             notices.append(f"{boiler.tpp['name']} / {boiler.unit['name']}: {exc.detail}")
+            try:
+                state_at=boiler.service.clamp(at)
+                unit.update(REPAIRS.lookup(boiler.tpp,boiler.unit,state_at))
+            except DataUnavailable:
+                if at is not None:unit.update(REPAIRS.lookup(boiler.tpp,boiler.unit,at))
+            if (boiler.classifier or getattr(boiler,'lifetime',None)) and DATA_SOURCE=='hourly':
+                unit['classifier']=assess_risk(boiler,at)
+                warning=classifier_alert(unit['classifier'])
+                if warning:alerts.append(dict(warning,id=f"{boiler.tpp['id']}-{unit['id']}-{warning['id']}",
+                    stationId=boiler.tpp['id'],stationName=boiler.tpp['name'],unitId=unit['id'],unitName=unit['name'],
+                    severity='warning',title=warning['parameter'],time=unit['classifier'].get('asOf')))
         units_by_station.setdefault(boiler.tpp['id'], []).append(unit)
         try:
             ranges.append(boiler.service.data_range())
@@ -1307,7 +1400,7 @@ def build_fleet_overview(at: Optional[pd.Timestamp]) -> Dict[str, Any]:
     critical = sum(u['technicalStatus'] == 'critical' for u in available)
     warning = sum(u['technicalStatus'] == 'warning' for u in available)
     normal = sum(u['technicalStatus'] == 'normal' for u in available)
-    reserve = sum(u['operatingMode'] == 'stopped' for u in available)
+    reserve = sum(u.get('operatingState') == 'cold_reserve' for u in units)
     trend = aggregate_trend(units)
     as_of = max((u['lastUpdate'] for u in available if u['lastUpdate']), default=None)
     data_range = dict(start=min((r['start'] for r in ranges if r.get('start')), default=None),
@@ -1354,6 +1447,7 @@ def health_check(tpp_id: Optional[str] = Query(None), ka_id: Optional[str] = Que
             "file": str(boiler.service.hourly_path),
             "asOf": ev.at.isoformat(),
             "rows": int(len(ev.hist)),
+            "performance": boiler.service.last_performance,
             "columns": int(ev.hist.shape[1]),
             "equipment": bundle["prefix"],
             "model": model_brief(bundle["service"], ev.lm),
@@ -1426,7 +1520,22 @@ def get_dashboard_data(
 ):
     """Полный набор данных для всех блоков дашборда на момент at."""
     boiler = check_selection(tpp_id, ka_id)
-    bundle = service_call(get_bundle, parse_at(at), boiler)
+    try:bundle = service_call(get_bundle, parse_at(at), boiler)
+    except HTTPException as exc:
+        if exc.status_code!=503 or not (boiler.classifier or getattr(boiler,'lifetime',None)) or DATA_SOURCE!='hourly':raise
+        risk=assess_risk(boiler,parse_at(at))
+        try:
+            state_at=boiler.service.clamp(parse_at(at));data_range=boiler.service.data_range()
+            repair=REPAIRS.lookup(boiler.tpp,boiler.unit,state_at)
+        except DataUnavailable:state_at=parse_at(at);data_range=None;repair={}
+        empty=empty_unit(boiler.unit,str(exc.detail));empty.update(repair)
+        warning=classifier_alert(risk);warnings=[warning] if warning else []
+        empty['activeAlerts']=len(warnings)
+        overview={**empty,'equipmentName':boiler.unit['name'],'tppId':boiler.tpp['id'],'tppName':boiler.tpp['name'],
+            'kaId':boiler.unit['id'],'asOf':state_at.isoformat() if state_at is not None else risk.get('asOf'),
+            'dataRange':data_range,'classifier':risk,'observationHours':0,'model':{'title':'Регрессор недоступен'}}
+        return dict(overview=overview,kpis=[],alerts=warnings,parameters={},classifier=risk,
+            summary={'classifier':risk,'healthScore':None,'alertsTotal':len(warnings)},unit={**empty,'classifier':risk})
     return {
         "overview": overview_of(bundle),
         "kpis": bundle["kpis"],
@@ -1434,6 +1543,8 @@ def get_dashboard_data(
         "parameters": bundle["parameters"],
         "summary": bundle["summary"],
         "unit": unit_card(bundle),
+        "classifier": bundle.get('classifier'),
+        "assessment": bundle.get('classifier'),
     }
 
 
@@ -1552,7 +1663,7 @@ async def serve_index():
     """Отдаёт собранный SPA либо справочную информацию об API."""
     index_file = DIST_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache, max-age=0, must-revalidate"})
     return {
         "name": "Предиктивный дашборд API",
         "version": app.version,
@@ -1572,7 +1683,7 @@ async def serve_spa(path: str):
         return PlainTextResponse("Not Found", status_code=404)
     index_file = DIST_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(index_file)
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache, max-age=0, must-revalidate"})
     return PlainTextResponse("Not Found", status_code=404)
 
 

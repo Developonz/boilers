@@ -4,9 +4,9 @@
 
 Цепочка расчёта на выбранный момент «at»:
   1. часовая таблица (hourly.parquet от opc_to_wide.py) — история модели до at включительно;
-  2. единая с ноутбуком очистка: подозрения сохраняются; маскирование только по правилам канала;
+  2. очистка залипших значений; скачки сохраняются и участвуют в оценке;
   3. модель из папки k2_deploy (model.py этой папки) -> r = model.score(история);
-  4. на момент at: режим котла, отношение к порогу выбранного вида, тревога, индекс здоровья, а по каждому
+  4. на момент at: режим котла, отношение к порогу выбранного вида, тревога, коэффициент технического состояния, а по каждому
      датчику — ожидание и коридор нормы для текущего режима, отклонение («ошибка / обычная ошибка») и уровень.
 
 Здесь нет ничего про веб: main.py превращает результат в ответы API.
@@ -32,6 +32,8 @@ import numpy as np
 import pandas as pd
 
 from inference_acceleration import cache_counters, install_acceleration
+from scoring_policy import install_scoring_policy,mask_spikes_enabled
+from performance import numerical_budget
 
 TIME_COL = 'TimeValue'
 FEATURE_RX = re.compile(r'__(min|max|std|n)$')      # признаки внутри часа (opc_to_wide.py) — дашборду не нужны
@@ -58,7 +60,7 @@ def _finite(value: Any) -> Optional[float]:
 
 
 def health_from_ratio(ratio: Optional[float], good: float, zero: float) -> Optional[int]:
-    """Индекс здоровья 0…100 из отношения «сглаженная ошибка / порог модели»:
+    """Коэффициент технического состояния 0…100 из отношения «сглаженная ошибка / порог модели»:
     ≤ good -> 100; порог (1) -> 50; ≥ zero -> 0; между точками — линейно. Ниже 50 — модель видит аномалию."""
     r = _finite(ratio)
     if r is None:
@@ -88,7 +90,7 @@ def resolve_hourly_path(base_dir: Path, configured: str) -> Path:
     return found[0] if found else default
 
 
-def read_hourly(path: Path, numeric_columns=None, normalizer=None) -> Tuple[pd.DataFrame, List[str], List[str]]:
+def read_hourly(path: Path, numeric_columns=None) -> Tuple[pd.DataFrame, List[str], List[str]]:
     """Часовая таблица: время в индексе (сетка 1 ч), только сами датчики (без __min/__max/…, служебных и меток)."""
     import pyarrow.parquet as pq
 
@@ -99,10 +101,6 @@ def read_hourly(path: Path, numeric_columns=None, normalizer=None) -> Tuple[pd.D
             if c == TIME_COL or not (FEATURE_RX.search(c) or c.startswith('_') or c in LABEL_COLS)]
     df = pd.read_parquet(path, columns=cols)
     df.columns = [str(c).strip() for c in df.columns]        # пробелы в конце имён — как при обучении (k2_lib их обрезает)
-    if normalizer is not None:
-        df=normalizer(df)
-        numeric=[c for c in df if pd.api.types.is_numeric_dtype(df[c])]
-        return df,numeric,[c for c in df if c not in numeric]
     df = df.loc[:, ~df.columns.duplicated()]
     stamps = pd.to_datetime(df.pop(TIME_COL), errors='coerce')
     df.index = pd.DatetimeIndex(stamps).round('1h')
@@ -206,10 +204,11 @@ def _load_model(root: Path, view_name: str, model_unit: str = '') -> LoadedModel
     finally:
         sys.dont_write_bytecode = old
     cfg = json.loads((folder / 'config.json').read_text(encoding='utf-8'))
+    install_acceleration(model,module)
+    install_scoring_policy(model,module)
+    cfg['dashboard_mask_spikes']=mask_spikes_enabled()
     if str(cfg.get('version', '')).startswith('02-v4'):
         return load_v4_model(folder, model, cfg, view_name, model_unit)
-    if cfg.get('core') != 'incremental':
-        install_acceleration(model, module)
     views = cfg.get('views') or []
     if not views:
         raise DataUnavailable(f'В {folder / "config.json"} нет видов (views)')
@@ -269,18 +268,17 @@ class LegacyAdapter:
 
             core._inputs = observed_inputs
 
-    def score(self, raw,**kwargs):
+    def score(self, raw):
         captured = {}
         token = self._input_capture.set(captured) if self._input_capture else None
         try:
-            result = self.core.score(raw,**kwargs)
+            result = self.core.score(raw)
         finally:
             if self._input_capture:
                 self._input_capture.reset(token)
         # Report invalid sensor inputs as unscored, not as zero deviation.
         # _inputs is the export's own preparation, including its causal filters.
-        if (self.core.cfg.get('causal_cleaning') and self.core.cfg.get('input') != 'residuals'
-                and self.core.cfg.get('core') != 'incremental'):
+        if self.core.cfg.get('causal_cleaning') and self.core.cfg.get('input') != 'residuals':
             if captured:
                 index, missing = captured['index'], captured['missing']
             else:
@@ -415,7 +413,7 @@ class Evaluation:
     mode: pd.Series                        # режим котла по часам истории
     ratio: pd.Series                       # сглаженная ошибка / порог (1 — порог)
     alarm: pd.Series                       # тревога модели (выше порога persist ч подряд)
-    health: pd.Series                      # индекс здоровья по часам (NaN — не оценивается)
+    health: pd.Series                      # коэффициент технического состояния по часам (NaN — не оценивается)
     errors: Optional[pd.DataFrame]         # ошибка / обычная по часам и датчикам (невалидные значения — NaN)
     errors_smooth: Optional[pd.DataFrame]
     expected: Optional[pd.DataFrame]       # (датчик, ожидание/разброс/факт) по оценённым часам
@@ -429,7 +427,6 @@ class Evaluation:
     health_now: Optional[int]
     not_scored_reason: str = ''            # почему час at не оценён моделью
     alarm_sensors: List[Tuple[str, float]] = field(default_factory=list)
-    interpretation: Dict[str, Any] = field(default_factory=dict)
 
 
 # ============================================================================ сервис
@@ -482,9 +479,7 @@ class K2Service:
                 try:
                     lm = self._model
                     columns = (set(lm.scaler_num) | {lm.run_col} | set(lm.mills)) if lm else None
-                    core=lm.model.core if lm and isinstance(lm.model,LegacyAdapter) else lm.model if lm else None
-                    normalizer=getattr(core,'normalize_input',None) if lm and lm.cfg.get('core')=='incremental' else None
-                    self._data = read_hourly(path, numeric_columns=columns,normalizer=normalizer)
+                    self._data = read_hourly(path, numeric_columns=columns)
                     if self._data[0].empty:
                         raise DataUnavailable(f'В {path} нет часовых данных.')
                 except DataUnavailable:
@@ -538,8 +533,7 @@ class K2Service:
         Итоговая модель «помнит» часы, на которых училась, и в прошлом показывала бы их как норму."""
         lm = self.model()
         until = lm.trained_until
-        available=lm.cfg.get('available_at')
-        if (available and at>=pd.Timestamp(available)) or (not available and until is not None and at>until):
+        if until is not None and at > until:
             return lm
         path = self.months().get(at.to_period('M'))
         if path is None:
@@ -595,9 +589,6 @@ class K2Service:
     def _mode(self, df: pd.DataFrame) -> pd.Series:
         lm = self.model()
         cfg = lm.cfg
-        if cfg.get('core') == 'incremental':
-            core = lm.model.core if isinstance(lm.model, LegacyAdapter) else lm.model
-            return core.operating_mode(df)
         return lm.module.detect_mode(df[cfg['run_col']].astype(float), cfg['run_thr'], cfg['startup_steps'],
                                      cfg['prestop_steps'], cfg['min_stop_steps'], cfg['ffill_steps'])
 
@@ -606,11 +597,13 @@ class K2Service:
         start = time.perf_counter()
         with self._lock:
             lm = self.model()
+            numerical_budget()
             df, numeric, text = self.data()
             at = self.clamp(at)
             if at in self._cache:
                 self._cache.move_to_end(at)
-                self.last_performance = dict(evaluation_cached=True, total_seconds=time.perf_counter() - start)
+                self.last_performance = {**self.last_performance, 'evaluation_cached': True,
+                                         'total_seconds': time.perf_counter() - start}
                 return self._cache[at]
             ev = self._evaluate(df, numeric, text, lm, at)
             self.last_performance['total_seconds'] = time.perf_counter() - start
@@ -620,7 +613,7 @@ class K2Service:
             return ev
 
     def _clean(self, sl: pd.DataFrame, numeric: List[str]) -> Tuple[pd.DataFrame, Dict[str, int]]:
-        """Как в ноутбуке 02: залипания и одиночные скачки датчиков модели -> пропуски.
+        """Залипания -> пропуски; скачки сохраняются, если MODEL_MASK_SPIKES=false.
         Возвращает очищенную копию и залипшие на последний час датчики (все числовые) с длиной залипания."""
         st = self._sensor_stats()
         run = self._mode(sl).ne(M_STOP).to_numpy()
@@ -651,7 +644,7 @@ class K2Service:
             sc = SPIKE_K * st['scale'].reindex(cols).to_numpy(float)
             with np.errstate(invalid='ignore'):
                 spikes = (np.abs(d1) > sc) & (np.abs(d2) > sc) & (np.sign(d1) != np.sign(d2))
-            mask = frozen[:, pos] | spikes
+            mask = frozen[:, pos] | (spikes if mask_spikes_enabled() else False)
             values = sl[cols].to_numpy(float)
             values[mask] = np.nan
             clean[cols] = values
@@ -673,14 +666,11 @@ class K2Service:
         else:
             clean, frozen_now = self._clean(sl, numeric)
         hist = df.loc[h0:at]
-        incremental=cfg.get('core')=='incremental'
-        # Preparation needs the complete causal prefix; the runtime bounds costly
-        # predictions to the requested display period plus rolling warmup.
-        model_in = df.loc[:at] if incremental else clean.loc[h0:at]
+        model_in = clean.loc[h0:at]
         counters = cache_counters(lm.model)
         score_start = time.perf_counter()
         try:
-            r = lm.model.score(model_in,period_start=h0) if incremental else lm.model.score(model_in)
+            r = lm.model.score(model_in)
         except Exception as exc:  # noqa: BLE001 — сообщение модели показываем как есть
             raise DataUnavailable(f'Не удалось посчитать момент {at:%d.%m.%Y %H:%M}: {exc}') from exc
         after = cache_counters(lm.model)
@@ -718,21 +708,10 @@ class K2Service:
             else:
                 valid = model_in.reindex(index=M.index, columns=checked).notna()
             errors = M[checked].astype(float).where(valid)
-            if incremental:
-                contiguous=errors.index.to_series().diff().eq(pd.Timedelta(cfg.get('step','1h')))
-                smoothed={}
-                for column in errors:
-                    valid_column=errors[column].notna()
-                    segments=(~valid_column|~valid_column.shift(fill_value=False)|~contiguous).cumsum()
-                    smoothed[column]=errors[column].groupby(segments).transform(
-                        lambda values:values.rolling(pd.Timedelta(hours=float(cfg.get('smooth_steps',6))),min_periods=1).mean()).where(valid_column)
-                errors_smooth=pd.DataFrame(smoothed,index=errors.index)
-            else:errors_smooth = errors.rolling(f'{int(cfg.get("smooth_steps", 6))}h', min_periods=1).mean()
+            errors_smooth = errors.rolling(f'{int(cfg.get("smooth_steps", 6))}h', min_periods=1).mean()
 
         scored_now = errors is not None and at in errors.index
-        if cfg.get('normal_history_status')=='unsafe_retracted':
-            not_scored='обучающая норма пересмотрена; оценки недоступны до восстановления модели'
-        elif mode_now == M_STOP:
+        if mode_now == M_STOP:
             not_scored = 'котёл стоит'
         elif mode_now == M_START:
             not_scored = f'пуск котла (первые {cfg.get("startup_steps", "")} ч после включения)'
@@ -800,7 +779,7 @@ class K2Service:
                 elif exp is not None and se.expected is None:
                     se.reason = 'нетипичный режим — нормы для него нет'
                 else:
-                    se.reason = 'значение исключено моделью: скачок, залипание или недоступный вход'
+                    se.reason = 'значение недоступно после очистки или не хватает входных данных'
                 continue
             se.evaluated = True
             se.ratio_now = now
@@ -816,9 +795,7 @@ class K2Service:
                           alarm=alarm, health=health, errors=errors, errors_smooth=errors_smooth, expected=exp,
                           episodes=episodes, sensors=sensors, frozen_hours=frozen_now, missing=list(r.missing),
                           mode_now=mode_now, ratio_now=ratio_now, alarm_now=alarm_now, health_now=health_now,
-                          not_scored_reason=not_scored, alarm_sensors=alarm_sensors,
-                          interpretation=(r.interpretation.loc[at].where(pd.notna(r.interpretation.loc[at]), None).to_dict()
-                                          if hasattr(r,'interpretation') and at in r.interpretation.index else {}))
+                          not_scored_reason=not_scored, alarm_sensors=alarm_sensors)
 
     # ---------------------------------------------------------------- описание модели для API
     def model_info(self, lm=None) -> Dict[str, Any]:
@@ -834,12 +811,6 @@ class K2Service:
             'topSensors': int(view.get('top', 1)),
             'threshold': _finite(view.get('thr')),
             'trainedUntil': cfg.get('trained_until'),
-            'availableAt':cfg.get('available_at'),
-            'calibrationStart':cfg.get('calibration_start'),
-            'calibrationEnd':cfg.get('calibration_end'),
-            'normalHistoryStatus':cfg.get('normal_history_status','ready'),
-            'operatingThresholdSource':cfg.get('operating_threshold_source'),
-            'interpretationHeads':cfg.get('interpretation_heads',[]),
             'created': cfg.get('created'),
             'smoothHours': cfg.get('smooth_steps'),
             'persistHours': cfg.get('persist_steps'),
@@ -850,6 +821,7 @@ class K2Service:
             'mechanismStates': [{'column': c, 'usual': m} for c, m in lm.bools],
             'quality': {k: (v if isinstance(v, (str, int)) or v is None else _finite(v)) for k, v in quality.items()},
             'healthAnchors': {'good': self.health_good, 'zero': self.health_zero},
+            'spikeMasking': bool(cfg.get('dashboard_mask_spikes',False)),
             'levelThresholds': {'V': self.levels[0], 'B': self.levels[1], 'A': self.levels[2]},
             'historyHours': self.history_h,
             'windowHours': self.window_h,

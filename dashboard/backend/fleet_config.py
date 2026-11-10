@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 
 from k2_model import K2Service, DataUnavailable
+from classifier_service import ClassifierHeads
+from lifetime_service import LifetimeService
 
 
 @dataclass
@@ -11,6 +13,9 @@ class Boiler:
     tpp: dict
     unit: dict
     service: K2Service
+    classifier: object = None
+    lifetime: object = None
+    risk_display: str = 'classifier'
 
     @property
     def key(self):
@@ -73,13 +78,18 @@ def load_fleet(base_dir, configured, fallback, service_defaults):
         window = cfg['window_hours']
         if not isinstance(window, int) or isinstance(window, bool) or window < 1:
             raise ValueError('window_hours должен быть положительным целым числом.')
-        service = K2Service(base_dir, cfg['data_path'], cfg['model_dir'], cfg['view'], history,
+        display = cfg.get('risk_display', 'classifier')
+        if display not in ('classifier', 'lifetime'):
+            raise ValueError('risk_display: classifier или lifetime')
+        service = K2Service(base_dir, cfg['data_path'], cfg['model_dir'], cfg.get('alarm_view') or cfg.get('view', 'mean::instant'), history,
                             window, cfg['health_good'], cfg['health_zero'], cfg['levels'],
                             months_dir=cfg.get('history_dir', ''), model_unit=cfg.get('model_unit', ''))
         boilers.append(Boiler(
             dict(id=cfg['tpp_id'], name=cfg.get('tpp_name', cfg['tpp_id'])),
-            dict(id=cfg['ka_id'], name=cfg['name'], description=cfg.get('description', '')),
-            service))
+            dict(id=cfg['ka_id'], name=cfg['name'], description=cfg.get('description', ''),
+                 repairStation=cfg.get('repair_station'),repairUnit=cfg.get('repair_unit')),
+            service,ClassifierHeads(base_dir,cfg['data_path'],cfg['classifier']) if cfg.get('classifier') else None,
+            LifetimeService(base_dir,cfg['data_path'],cfg['lifetime']) if cfg.get('lifetime') else None, display))
     names = {}
     for b in boilers:
         if b.tpp['id'] in names and names[b.tpp['id']] != b.tpp['name']:

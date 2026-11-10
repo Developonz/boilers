@@ -27,6 +27,53 @@ function deleteCookie(name: string): void {
 }
 
 // ============================================================================
+// Auto Token Refresh (периодическое обновление токена)
+// ============================================================================
+
+// Интервал обновления токена: 4 минуты (Keycloak access token живёт ~5 минут)
+const TOKEN_REFRESH_INTERVAL_MS = 30 * 1000;
+
+let refreshTimer: ReturnType<typeof setInterval> | null = null;
+
+export function startTokenRefresh(): void {
+  if (refreshTimer) return; // Уже запущен
+
+  refreshTimer = setInterval(async () => {
+    const accessToken = getAccessToken();
+    const refreshToken = getRefreshToken();
+
+    if (!accessToken && !refreshToken) {
+      console.log('[auth] no tokens to refresh');
+      return;
+    }
+
+    if (accessToken) {
+      try {
+        const payload = accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+        const expires = JSON.parse(atob(payload)).exp;
+        if (Number.isFinite(expires) && expires * 1000 > Date.now() + 60000) return;
+      } catch { /* Let the server validate a token with an unknown format. */ }
+    }
+    const refreshed = await refreshAccessToken();
+
+    if (!refreshed) {
+      console.warn('[auth] auto-refresh: failed, token may be expired');
+      // Не останавливаем таймер — refreshAccessToken повторит попытку автоматически
+    }
+  }, TOKEN_REFRESH_INTERVAL_MS);
+
+  console.log(`[auth] token refresh started (interval: ${TOKEN_REFRESH_INTERVAL_MS}ms)`);
+}
+
+export function stopTokenRefresh(): void {
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+    console.log('[auth] token refresh stopped');
+  }
+}
+
+// ============================================================================
 // Token Management
 // ============================================================================
 
@@ -52,7 +99,7 @@ export function clearTokens(): void {
 }
 
 export function isAuthenticated(): boolean {
-  return !!getAccessToken();
+  return !!(getAccessToken() || getRefreshToken());
 }
 
 // ============================================================================
@@ -80,7 +127,16 @@ export async function getCurrentUser() {
 // Token Refresh
 // ============================================================================
 
-export async function refreshAccessToken(): Promise<boolean> {
+let refreshInFlight: Promise<boolean> | null = null;
+
+export function refreshAccessToken(): Promise<boolean> {
+  if (!refreshInFlight) {
+    refreshInFlight = performTokenRefresh().finally(() => { refreshInFlight = null; });
+  }
+  return refreshInFlight;
+}
+
+async function performTokenRefresh(): Promise<boolean> {
   const refreshToken = getRefreshToken();
   if (!refreshToken) return false;
 
@@ -92,6 +148,7 @@ export async function refreshAccessToken(): Promise<boolean> {
     });
 
     if (!response.ok) {
+      if (response.status === 401 || response.status === 403) clearTokens();
       console.warn('[auth] refresh failed:', response.status);
       return false;
     }
@@ -189,11 +246,11 @@ export function gracefulLogout(reason: string = 'Session expired'): void {
 
 export function login(redirectAfterLogin?: string): void {
   let loginUrl = `${getAuthUrl()}/login`;
-  
+
   if (redirectAfterLogin) {
     loginUrl += `?next=${encodeURIComponent(redirectAfterLogin)}`;
   }
-  
+
   console.log('[auth] Redirecting to SSO:', loginUrl);
   if (typeof window !== 'undefined') {
     window.location.href = loginUrl;
@@ -206,4 +263,24 @@ export function requireAuth(): boolean {
     return false;
   }
   return true;
+}
+/** Retry a rejected request once after one shared refresh, including parallel requests. */
+export async function authFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  const send = (token: string | null) => {
+    const headers = new Headers(options.headers);
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    return fetch(url, { ...options, headers });
+  };
+  const original = getAccessToken();
+  const response = await send(original);
+  if (response.status !== 401 || options.signal?.aborted) return response;
+  // A concurrent request may already have rotated both tokens.
+  if ((getAccessToken() && getAccessToken() !== original) || await refreshAccessToken()) {
+    return send(getAccessToken());
+  }
+  if (!getRefreshToken() && typeof window !== 'undefined') {
+    sessionStorage.setItem('auth_redirect_after_login', window.location.pathname + window.location.search);
+    window.location.assign('/login');
+  }
+  return response;
 }

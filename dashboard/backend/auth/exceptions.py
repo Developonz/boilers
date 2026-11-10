@@ -27,7 +27,8 @@ class UserInfoError(AuthenticationError):
 
 class TokenRefreshError(AuthenticationError):
     """Error refreshing access token"""
-    def __init__(self, message: str = "Failed to refresh token"):
+    def __init__(self, message: str = "Failed to refresh token", status_code: int = 503):
+        self.status_code = status_code
         super().__init__(message, code="token_refresh_error")
 
 

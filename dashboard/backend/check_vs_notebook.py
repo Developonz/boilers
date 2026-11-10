@@ -3,7 +3,7 @@
 
 Для последних суток перед каждой аварией (по столбцу «Состояние» в hourly.parquet) сравнивает час за часом:
   ноутбук — отношение «сглаженная ошибка / порог» из результатов ноутбука (anomaly_results/hourly/<метод>.joblib),
-  дашборд — то же отношение, посчитанное дашбордом, и индекс здоровья; какой моделью посчитан час
+  дашборд — то же отношение, посчитанное дашбордом, и коэффициент технического состояния; какой моделью посчитан час
   (итоговая или модель месяца) и каких датчиков модели нет в данных.
 
 Запуск из папки dashboard/backend (настройки — из backend/.env, как у самого дашборда):
@@ -82,7 +82,7 @@ def main_check(cache: Path, hours: int, tpp_id=None, ka_id=None):
         rows = []
         for h in hrs:
             ev = svc.evaluate(h)
-            rows.append({'час': h, 'ноутбук': nb.get(h, np.nan), 'дашборд': ev.ratio_now, 'индекс': ev.health_now,
+            rows.append({'час': h, 'ноутбук': nb.get(h, np.nan), 'дашборд': ev.ratio_now, 'КТС': ev.health_now,
                          'режим': ev.mode_now, 'модель': ev.lm.folder.name, 'нет датчиков': len(ev.missing)})
         t = pd.DataFrame(rows).set_index('час')
         t['дашборд'] = t['дашборд'].astype(float)
@@ -90,7 +90,7 @@ def main_check(cache: Path, hours: int, tpp_id=None, ka_id=None):
         print(f'=== Авария: заявка {start:%Y-%m-%d %H:%M}, котёл остановлен {stop:%Y-%m-%d %H:%M}; последние {hours} ч работы')
         print(f'    ноутбук: макс. отношение {t["ноутбук"].max():.2f}, часов выше порога {int((t["ноутбук"] > 1).sum())} | '
               f'дашборд: макс. {t["дашборд"].max():.2f}, выше порога {int((t["дашборд"] > 1).sum())}, '
-              f'мин. индекс {t["индекс"].min():.0f} | макс. расхождение {diff.max():.3g}')
+              f'мин. КТС {t["КТС"].min():.0f} | макс. расхождение {diff.max():.3g}')
         print(t.iloc[::max(1, len(t) // 24)].to_string(float_format=lambda x: f'{x:.2f}'))
         print()
 

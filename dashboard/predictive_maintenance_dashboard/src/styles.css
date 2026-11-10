@@ -2250,10 +2250,10 @@ tbody tr:hover { background: var(--accent-soft); }
 .sensor-state-visual { display: flex; align-items: center; gap: 8px; height: 65px; margin: 7px 0 5px; padding: 12px; border-radius: 10px; background: var(--surface-muted); color: var(--muted); font-size: 10px; }
 .sensor-state-visual i { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 5px color-mix(in srgb, var(--green) 12%, transparent); }
 
-/* Режим, техническое состояние, индекс здоровья и модель */
+/* Режим, техническое состояние, коэффициент технического состояния и модель */
 .equipment-status-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: 1.5fr 0.95fr 0.95fr 1.3fr;
   gap: 8px;
   margin: 14px 0 4px;
 }
@@ -2271,6 +2271,7 @@ tbody tr:hover { background: var(--accent-soft); }
 .equipment-status-strip strong.tone-red,
 .equipment-status-strip strong.tone-amber,
 .equipment-status-strip strong.tone-green { color: var(--tone); }
+.equipment-status-strip strong.auto-fit.value-dash { display: flex; align-items: center; justify-content: center; text-align: center; }
 
 .health-content { flex-wrap: wrap; }
 .anomaly-scale {
@@ -2289,7 +2290,7 @@ tbody tr:hover { background: var(--accent-soft); }
 .anomaly-scale strong { flex: 1 1 100%; color: var(--text-soft); font-size: 11px; }
 .anomaly-scale span { padding: 3px 7px; border-radius: 6px; background: var(--surface); }
 
-/* Строка котлоагрегата: режим, техсостояние и индекс здоровья — независимые поля */
+/* Строка котлоагрегата: режим, техсостояние и коэффициент технического состояния — независимые поля */
 .unit-row {
   grid-template-columns: 9px minmax(92px, .9fr) minmax(106px, 1fr) 54px 16px;
   padding: 10px 8px;
@@ -2472,9 +2473,105 @@ tbody tr:hover { background: var(--accent-soft); }
 }
 
 
-/* кольцо индекса на вкладке «Все станции» */
-.fleet-metric.has-ring { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+/* кольцо КТС на вкладке «Все станции» */
+.fleet-metric.has-ring { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .fleet-metric.has-ring > div:first-child { min-width: 0; }
 .fleet-metric.has-ring small { display: block; margin-top: 8px; line-height: 1.4; }
 .station-ring { display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .station-ring small { color: var(--muted); font-size: 8px; font-weight: 750; letter-spacing: .06em; text-transform: uppercase; }
+.operating-state { display: inline-flex; align-items: center; gap: 5px; }
+.operating-state-icon { --operating-state-color: #8994a6; display: inline-block; width: 9px; height: 9px; min-width: 9px; border-radius: 50%; background: var(--operating-state-color); }
+.operating-state-icon.in-work-icon { --operating-state-color: #23a56a; }
+.operating-state-icon.declarated-work-icon { --operating-state-color: #f5c542; }
+.operating-state-icon.repair-icon { --operating-state-color: #df5961; }
+.operating-state-icon.cold-reserve-icon { --operating-state-color: #fff; border: 1px solid #8994a6; }
+.operating-state-icon.search-icon { --operating-state-color: #9c78d0; }
+.status-chip-mode .operating-state-icon { width: 9px; height: 9px; background: var(--operating-state-color); box-shadow: 0 0 0 3px color-mix(in srgb, var(--operating-state-color) 16%, transparent); }
+.operating-state-legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0 0 15px; font-size: 12px; color: var(--text-secondary, #7e899b); }
+.operating-state-legend > span { display: inline-flex; align-items: center; gap: 5px; }
+.operating-state-note { margin: 8px 0; font-size: 12px; color: var(--text-secondary, #7e899b); }
+
+/* Режим: перенос названия и поддержка OperatingState с CSS-классами. */
+.operating-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+}
+.operating-state-label {
+  display: block;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+.operating-mode-dot {
+  display: inline-block;
+  flex: 0 0 12px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid rgba(128, 128, 128, 0.65);
+  box-sizing: border-box;
+  background-color: #8994a6;
+}
+.operating-mode-dot.mode-working { background-color: #23a56a; }
+.operating-mode-dot.mode-restricted { background-color: #f5c542; }
+.operating-mode-dot.mode-repair { background-color: #df5961; }
+.operating-mode-dot.mode-reserve { background-color: #ffffff; }
+.operating-mode-dot.mode-testing { background-color: #9c78d0; }
+.operating-mode-dot.mode-unknown { background-color: #8994a6; }
+.status-chip.status-chip-mode { font-size: 16px; font-weight: 600; gap: 10px; }
+.unit-name { min-width: 0; }
+.unit-name small { font-size: 13px; line-height: 1.4; }
+.operating-state-legend { font-size: 14px; }
+
+/* В полосе показателей общий стиль span относится к заголовкам, а не к режиму. */
+.equipment-status-strip .operating-state {
+  display: inline-flex;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: normal;
+  line-height: 1.35;
+}
+.equipment-status-strip .operating-state-label {
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.equipment-status-strip .operating-mode-dot {
+  display: inline-block;
+  margin: 0;
+}
+.equipment-status-strip strong.auto-fit:has(.operating-state) {
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.35;
+}
+
+/* Keep the page background independent of the height of the active tab. */
+body { background: var(--bg); min-height: 100vh; }
+button.trend-summary-item { background: var(--surface-muted); color: var(--text); font: inherit; border: 1px solid var(--border); }
+button.trend-summary-item:hover { border-color: var(--accent); }
+button.trend-summary-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* One canvas color on every tab, including short filtered parameter lists. */
+:root, :root[data-theme="dark"], :root[data-theme="light"] {
+  background: var(--bg);
+  color: var(--text);
+}
+html, body, #root { min-height: 100%; background-color: var(--bg); }
+body { min-height: 100vh; background-image: none; transition: none; }
+#root { min-height: 100vh; }
+button.trend-summary-item { cursor: pointer; appearance: none; }
+button.trend-summary-item.is-active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.dashboard-section > .trend-summary { margin-bottom: 16px; }
+.equipment-status-strip { grid-template-columns: 1.3fr 1fr 1fr 1fr 1.3fr; }
+@media (max-width: 1050px) { .equipment-status-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 680px) { .equipment-status-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
