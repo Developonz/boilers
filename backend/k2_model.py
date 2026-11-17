@@ -33,7 +33,9 @@ import pandas as pd
 
 from inference_acceleration import cache_counters, install_acceleration
 from scoring_policy import install_scoring_policy,mask_spikes_enabled
-from performance import numerical_budget
+from performance import numerical_budget, file_version
+from portable_exports import package_files
+from steam_load import add_model_load
 
 TIME_COL = 'TimeValue'
 FEATURE_RX = re.compile(r'__(min|max|std|n)$')      # признаки внутри часа (opc_to_wide.py) — дашборду не нужны
@@ -92,14 +94,14 @@ def resolve_hourly_path(base_dir: Path, configured: str) -> Path:
 
 def read_hourly(path: Path, numeric_columns=None) -> Tuple[pd.DataFrame, List[str], List[str]]:
     """Часовая таблица: время в индексе (сетка 1 ч), только сами датчики (без __min/__max/…, служебных и меток)."""
-    import pyarrow.parquet as pq
+    from performance import parquet_columns, read_telemetry
 
-    names = pq.read_schema(path).names
+    names = parquet_columns(path)
     if TIME_COL not in names:
         raise DataUnavailable(f'В {path.name} нет столбца времени «{TIME_COL}»')
     cols = [c for c in names
             if c == TIME_COL or not (FEATURE_RX.search(c) or c.startswith('_') or c in LABEL_COLS)]
-    df = pd.read_parquet(path, columns=cols)
+    df = read_telemetry(path, columns=cols).copy()
     df.columns = [str(c).strip() for c in df.columns]        # пробелы в конце имён — как при обучении (k2_lib их обрезает)
     df = df.loc[:, ~df.columns.duplicated()]
     stamps = pd.to_datetime(df.pop(TIME_COL), errors='coerce')
@@ -158,10 +160,17 @@ class LoadedModel:
         return [c for c, role in self.roles.items() if role == 'условие' and not c.startswith(COND_PREFIX)]
 
     @property
+    def state_columns(self) -> set:
+        """State roles are authoritative; old bools are optional reference labels."""
+        return {c for c, role in self.roles.items()
+                if str(role).strip().casefold() in {'состояние механизма', 'состояние', 'state'}} | {
+                    c for c, _ in self.bools}
+
+    @property
     def inputs(self) -> set:
         """Числовые датчики, которые модель получает на вход (без производных условий), и датчик нагрузки."""
         cols = self.scaler_num or list(self.roles)
-        return {c for c in cols if not c.startswith(COND_PREFIX)} | {self.run_col}
+        return {c for c in cols if not c.startswith(COND_PREFIX)} | {self.run_col} | self.state_columns
 
     @property
     def trained_until(self) -> Optional[pd.Timestamp]:
@@ -184,7 +193,13 @@ def find_model_dir(root: Path) -> Path:
 
 def load_model(root: Path, view_name: str, model_unit: str = '') -> LoadedModel:
     try:
-        return _load_model(root, view_name, model_unit)
+        from monitoring import artifact_identity
+        before = artifact_identity(find_model_dir(root))
+        loaded = _load_model(root, view_name, model_unit)
+        loaded.artifact_key = artifact_identity(loaded.folder)
+        if before != loaded.artifact_key:
+            raise DataUnavailable('Пакет модели обновился во время загрузки; повторите запрос.')
+        return loaded
     except DataUnavailable:
         raise
     except Exception as exc:
@@ -278,7 +293,8 @@ class LegacyAdapter:
                 self._input_capture.reset(token)
         # Report invalid sensor inputs as unscored, not as zero deviation.
         # _inputs is the export's own preparation, including its causal filters.
-        if self.core.cfg.get('causal_cleaning') and self.core.cfg.get('input') != 'residuals':
+        if (self.core.cfg.get('causal_cleaning') and self.core.cfg.get('input') != 'residuals'
+                and callable(getattr(self.core, '_inputs', None))):
             if captured:
                 index, missing = captured['index'], captured['missing']
             else:
@@ -461,6 +477,7 @@ class K2Service:
         self._stats: Optional[Dict[str, Any]] = None
         self._cache: 'OrderedDict[pd.Timestamp, Evaluation]' = OrderedDict()
         self.last_performance: Dict[str, Any] = {}
+        self._artifact_stamp = None
 
     # ---------------------------------------------------------------- данные и модель
     @property
@@ -473,13 +490,19 @@ class K2Service:
             raise DataUnavailable(
                 f'Не найден файл часовых данных {path}. Положите hourly.parquet (от opc_to_wide.py) в папку data '
                 'или задайте HOURLY_PATH в backend/.env')
-        key = (str(path), path.stat().st_mtime)
+        key = file_version(path)
         with self._lock:
             if self._data is None or self._data_key != key:
                 try:
                     lm = self._model
-                    columns = (set(lm.scaler_num) | {lm.run_col} | set(lm.mills)) if lm else None
+                    columns = ((set(lm.scaler_num) | {lm.run_col} | set(lm.mills))
+                               - lm.state_columns) if lm else None
                     self._data = read_hourly(path, numeric_columns=columns)
+                    if lm is not None and lm.cfg.get('load_definition'):
+                        frame, numeric, text = self._data
+                        frame = add_model_load(frame, lm)
+                        numeric = list(dict.fromkeys([*numeric, lm.run_col]))
+                        self._data = frame, numeric, [c for c in text if c != lm.run_col]
                     if self._data[0].empty:
                         raise DataUnavailable(f'В {path} нет часовых данных.')
                 except DataUnavailable:
@@ -494,6 +517,9 @@ class K2Service:
     def model(self) -> LoadedModel:
         """Итоговая модель (обучена до trained_until) — для моментов после этой даты, как в эксплуатации."""
         with self._lock:
+            stamp = self._model_stamp()
+            if self._artifact_stamp is not None and self._artifact_stamp != stamp:
+                self._model = None
             if self._model is None:
                 self._model = load_model(self.model_root, self.view_name, self.model_unit)
                 # data_range() can read telemetry before the model is needed.
@@ -503,7 +529,28 @@ class K2Service:
                 self._month_models.clear()
                 self._stats = None
                 self._cache.clear()
+                self._artifact_stamp = self._model_stamp()
             return self._model
+
+    def _model_stamp(self):
+        folder = self._model.folder if self._model is not None else self.model_root
+        root = (Path(self.months_cfg) if self.months_cfg else
+                folder.parent if folder.name == 'final' else folder.parent / (folder.name + '_history'))
+        if not root.is_absolute():
+            root = self.base_dir / root
+        files = [folder / name for name in ('config.json', 'manifest.json', 'model.py')]
+        if (folder / 'runtime_ref.json').exists():
+            files.extend(package_files(folder))
+        if folder.is_dir():
+            files.extend(p for p in folder.iterdir() if p.suffix in ('.joblib', '.cbm', '.pkl', '.npz'))
+        if root.is_dir():
+            for reference in root.glob('*/runtime_ref.json'):
+                files.extend(package_files(reference.parent))
+            files.extend(root.glob('*/config.json'))
+            files.extend(root.glob('*/manifest.json'))
+            for pattern in ('*/*.joblib', '*/*.cbm', '*/*.pkl', '*/*.npz'):
+                files.extend(root.glob(pattern))
+        return tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in sorted(set(files)) if p.is_file())
 
     def months(self) -> Dict[pd.Period, Path]:
         """Модели месяцев (как онлайн-оценка в ноутбуке 02: модель месяца обучена только на данных до его начала):
@@ -653,10 +700,10 @@ class K2Service:
     def _evaluate(self, df: pd.DataFrame, numeric: List[str], text: List[str], final: LoadedModel,
                   at: pd.Timestamp) -> Evaluation:
         # показываются только датчики, которые модель получает на вход; оценивает момент модель его месяца
-        numeric = [c for c in numeric if c in final.inputs]
-        usual = dict(final.bools)
-        text = [c for c in text if c in usual]
         lm = self.model_for(at)
+        states = final.state_columns | lm.state_columns
+        numeric = [c for c in numeric if c in final.inputs and c not in states]
+        text = [c for c in df if c in states]
         cfg, view = lm.cfg, lm.view
         vname = view['name']
         h0 = df.index[0] if self.history_h is None else at - pd.Timedelta(hours=self.history_h - 1)
@@ -818,13 +865,15 @@ class K2Service:
             'runColumn': lm.run_col,
             'checkedSensors': len(lm.checked),
             'conditionSensors': lm.conditions,
-            'mechanismStates': [{'column': c, 'usual': m} for c, m in lm.bools],
+            'mechanismStates': [{'column': c, 'usual': dict(lm.bools).get(c)}
+                                for c in sorted(lm.state_columns)],
             'quality': {k: (v if isinstance(v, (str, int)) or v is None else _finite(v)) for k, v in quality.items()},
             'healthAnchors': {'good': self.health_good, 'zero': self.health_zero},
             'spikeMasking': bool(cfg.get('dashboard_mask_spikes',False)),
             'levelThresholds': {'V': self.levels[0], 'B': self.levels[1], 'A': self.levels[2]},
             'historyHours': self.history_h,
             'windowHours': self.window_h,
-            'monthModels': [str(m) for m in sorted(self.months())],
+            'monthModels': ([] if getattr(lm, 'inference_paused', False)
+                            else [str(m) for m in sorted(self.months())]),
             'monthModelsDir': str(self._months_root) if self._months_root else None,
         }

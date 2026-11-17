@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.models import NormalModel
 from lib.reporting.progress import Progress
 from lib.threads import numerical_threads
+from lib.training.updates import update_candidate
 from test_target_training import sample
 
 
@@ -63,7 +64,7 @@ class PredictionProgressTests(unittest.TestCase):
         with patch.object(
             NormalModel, "expected", side_effect=AssertionError("Validation must not predict")
         ):
-            updated, audit = model.candidate(x.iloc[110:130], y.iloc[110:130], None, None)
+            updated, audit = update_candidate(model, x.iloc[110:130], y.iloc[110:130], None, None)
         self.assertTrue(audit["accepted"])
         self.assertEqual(audit["validation_status"], "disabled")
         self.assertEqual(model.tree_counts(), before)
@@ -162,7 +163,7 @@ class PredictionProgressTests(unittest.TestCase):
             patch("catboost.Pool", wraps=Pool) as constructor,
             patch.object(CatBoostRegressor, "predict", new=observe),
         ):
-            result, audit = old.candidate(x.iloc[110:130], y.iloc[110:130], vf, vy)
+            result, audit = update_candidate(old, x.iloc[110:130], y.iloc[110:130], vf, vy)
         self.assertEqual(constructor.call_count, 1)
         self.assertEqual(len(inputs), 4)
         self.assertTrue(all(data is inputs[0] for data in inputs))
@@ -193,7 +194,9 @@ class PredictionProgressTests(unittest.TestCase):
                 progress.stage("monthly"),
                 patch.object(CatBoostRegressor, "predict", new=slow_first),
             ):
-                model.candidate(x.iloc[110:130], y.iloc[110:130], x.iloc[130:], y.iloc[130:])
+                update_candidate(
+                    model, x.iloc[110:130], y.iloc[110:130], x.iloc[130:], y.iloc[130:]
+                )
             records = [
                 json.loads(line)
                 for line in (Path(tmp) / "progress.jsonl").read_text(encoding="utf-8").splitlines()
@@ -245,7 +248,9 @@ class PredictionProgressTests(unittest.TestCase):
                 with patch.object(
                     CatBoostRegressor, "predict", side_effect=RuntimeError("predict failed")
                 ):
-                    model.candidate(x.iloc[110:130], y.iloc[110:130], x.iloc[130:], y.iloc[130:])
+                    update_candidate(
+                        model, x.iloc[110:130], y.iloc[110:130], x.iloc[130:], y.iloc[130:]
+                    )
             records = [
                 json.loads(line)
                 for line in (Path(tmp) / "progress.jsonl").read_text(encoding="utf-8").splitlines()

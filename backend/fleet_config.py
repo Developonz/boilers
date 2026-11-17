@@ -1,11 +1,12 @@
 """Independent data/model services for the configured boilers."""
 from dataclasses import dataclass
 import json
+import math
+import logging
 from pathlib import Path
 
 from k2_model import K2Service, DataUnavailable
 from classifier_service import ClassifierHeads
-from lifetime_service import LifetimeService
 
 
 @dataclass
@@ -69,6 +70,13 @@ def load_fleet(base_dir, configured, fallback, service_defaults):
         if row.get('enabled', True) is False:
             continue
         cfg = {**service_defaults, **defaults, **row}
+        load_sources = cfg.get('load_sources')
+        if load_sources is not None and (
+            not isinstance(load_sources, list) or not load_sources
+            or not all(isinstance(value, str) and value.strip() for value in load_sources)
+            or len(set(load_sources)) != len(load_sources)
+        ):
+            raise ValueError('load_sources: непустой список уникальных названий датчиков нагрузки')
         for name in ('tpp_id', 'ka_id', 'name', 'data_path', 'model_dir'):
             if not isinstance(cfg.get(name), str) or not cfg[name].strip():
                 raise ValueError(f'Для котла обязательно поле {name}.')
@@ -78,18 +86,26 @@ def load_fleet(base_dir, configured, fallback, service_defaults):
         window = cfg['window_hours']
         if not isinstance(window, int) or isinstance(window, bool) or window < 1:
             raise ValueError('window_hours должен быть положительным целым числом.')
-        display = cfg.get('risk_display', 'classifier')
-        if display not in ('classifier', 'lifetime'):
-            raise ValueError('risk_display: classifier или lifetime')
+        if cfg.get('risk_display') == 'lifetime':
+            logging.getLogger(__name__).warning('%s: время до аварии отключено; используется классификатор', cfg['name'])
+        display = 'classifier'
+        accuracy = cfg.get('model_accuracy')
+        if accuracy is not None and (isinstance(accuracy, bool) or not isinstance(accuracy, (float, int)) or not math.isfinite(accuracy) or not 0 <= accuracy <= 1):
+            raise ValueError('model_accuracy: null или число от 0 до 1')
+        metric = cfg.get('model_accuracy_metric', 'precision')
+        if not isinstance(metric, str) or not metric.strip() or len(metric) > 40:
+            raise ValueError('model_accuracy_metric: непустое название метрики, до 40 символов')
         service = K2Service(base_dir, cfg['data_path'], cfg['model_dir'], cfg.get('alarm_view') or cfg.get('view', 'mean::instant'), history,
                             window, cfg['health_good'], cfg['health_zero'], cfg['levels'],
                             months_dir=cfg.get('history_dir', ''), model_unit=cfg.get('model_unit', ''))
         boilers.append(Boiler(
             dict(id=cfg['tpp_id'], name=cfg.get('tpp_name', cfg['tpp_id'])),
             dict(id=cfg['ka_id'], name=cfg['name'], description=cfg.get('description', ''),
-                 repairStation=cfg.get('repair_station'),repairUnit=cfg.get('repair_unit')),
-            service,ClassifierHeads(base_dir,cfg['data_path'],cfg['classifier']) if cfg.get('classifier') else None,
-            LifetimeService(base_dir,cfg['data_path'],cfg['lifetime']) if cfg.get('lifetime') else None, display))
+                 repairStation=cfg.get('repair_station'),repairUnit=cfg.get('repair_unit'),
+                 loadSources=load_sources,
+                 modelAccuracy=accuracy,modelAccuracyMetric=metric.strip()),
+            service,ClassifierHeads(base_dir,cfg['data_path'],{**cfg['classifier'], 'primary_horizon': 168}) if cfg.get('classifier') else None,
+            None, display))
     names = {}
     for b in boilers:
         if b.tpp['id'] in names and names[b.tpp['id']] != b.tpp['name']:

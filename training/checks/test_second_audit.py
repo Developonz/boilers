@@ -86,7 +86,7 @@ class SecondAuditTests(unittest.TestCase):
             progress = SimpleNamespace(stage=lambda *a: nullcontext(), say=lambda *a, **kw: None)
             publisher = DetectorModelPublisher(root, dest, "test", spec, {}, progress)
             cutoff = datetime(2025, 7, 1)
-            with patch("lib.inference.runtime.export", side_effect=incomplete):
+            with patch("lib.artifacts.detector_bundle.export", side_effect=incomplete):
                 with self.assertRaisesRegex(ValueError, "Неполный пакет"):
                     publisher.publish({"cutoff": cutoff}, {"К-1": {}}, cutoff, "new")
             self.assertEqual((history / "manifest.json").read_bytes(), previous)

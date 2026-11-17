@@ -4,19 +4,24 @@ import gc
 import hashlib
 import json
 from pathlib import Path
+from typing import cast
 
 import pandas as pd
 
+from ..performance import PerformanceRecorder
+from ..preprocessing.contracts import UnitContext, validate_unit_context
 from .features import direct_features
 from .storage import _experiment_json
 
 
-def trim_direct_contexts(contexts):
+def trim_direct_contexts(contexts) -> dict[str, UnitContext]:
     """Free large legacy regression-only matrices after the source audit is saved."""
     for c in contexts.values():
         for field in ("features", "quality", "input_quality", "changes"):
             c.pop(field, None)
+        validate_unit_context(c)
     gc.collect()
+    return cast(dict[str, UnitContext], contexts)
 
 
 def prepare_direct_cache(contexts, cfg, options, root, progress=print):
@@ -35,83 +40,85 @@ def prepare_direct_cache(contexts, cfg, options, root, progress=print):
         "include_startup",
         "minimum_numeric_coverage",
     )
-    for unit, c in contexts.items():
-        signature = hashlib.sha256(
-            json.dumps(
-                dict(
-                    contract=4,
-                    options={k: options[k] for k in feature_keys},
-                    step=cfg["step"],
-                    roles=c["roles"],
-                    units=c.get("declared_units", {}),
-                    reference=str(c.get("preparation_reference_end")),
-                    threshold_source=c.get("threshold_source"),
-                    evidence=c.get("regime_spec", {}),
-                ),
-                sort_keys=True,
-                default=str,
-            ).encode()
-        )
-        for frame in (
-            c["cleaned"][
-                [s for s, r in c["roles"].items() if r in ("load", "condition", "target")]
-            ],
-            c["frame"][[s for s, r in c["roles"].items() if r == "state"]],
-            c["regime"][["mode", "since_start_hours"]],
-        ):
-            signature.update(pd.util.hash_pandas_object(frame, index=True).to_numpy().tobytes())
-        folder = root / unit / signature.hexdigest()[:24]
-        folder.mkdir(parents=True, exist_ok=True)
-        marker = folder / "complete.json"
-        required = [
-            "features.parquet",
-            "metadata.parquet",
-            "schema.csv",
-            "profile.csv",
-            "preview.parquet",
-            "tail.parquet",
-        ]
-        if marker.exists() and all(((folder / name).exists() for name in required)):
-            row = json.loads(marker.read_text(encoding="utf-8"))
-            progress(unit + ": признаки восстановлены из кеша")
-        else:
-            progress(unit + ": подготовка признаков только пригодных часов")
-            x, meta, schema = direct_features(c, cfg, options, eligible_only=True)
-            profile = schema.merge(
-                pd.DataFrame(
+    profiler = PerformanceRecorder(root)
+    with profiler.measure("Подготовка окон датчиков", "preparation"):
+        for unit, c in contexts.items():
+            signature = hashlib.sha256(
+                json.dumps(
                     dict(
-                        feature=x.columns,
-                        dtype=x.dtypes.astype(str).to_numpy(),
-                        missing_fraction=x.isna().mean().to_numpy(),
-                        unique_values=x.nunique(dropna=True).to_numpy(),
-                    )
-                ),
-                on="feature",
+                        contract=4,
+                        options={k: options[k] for k in feature_keys},
+                        step=cfg["step"],
+                        roles=c["roles"],
+                        units=c.get("declared_units", {}),
+                        reference=str(c.get("preparation_reference_end")),
+                        threshold_source=c.get("threshold_source"),
+                        evidence=c.get("regime_spec", {}),
+                    ),
+                    sort_keys=True,
+                    default=str,
+                ).encode()
             )
-            x.to_parquet(folder / "features.parquet")
-            meta.to_parquet(folder / "metadata.parquet")
-            schema.to_csv(folder / "schema.csv", index=False, encoding="utf-8-sig")
-            profile.to_csv(folder / "profile.csv", index=False, encoding="utf-8-sig")
-            x.head(5).to_parquet(folder / "preview.parquet")
-            x.tail(1).to_parquet(folder / "tail.parquet")
-            row = dict(
-                unit=unit,
-                source_rows=len(meta),
-                eligible_rows=len(x),
-                features=len(x.columns),
-                numeric_sensors=sum(
-                    (r in ("target", "condition", "load") for r in c["roles"].values())
-                ),
-                categorical_sensors=sum((r == "state" for r in c["roles"].values())),
-                matrix_mb=float(x.memory_usage(deep=True).sum() / 1024**2),
-                folder=str(folder.resolve()),
-            )
-            _experiment_json(marker, row)
-            del x, meta, schema, profile
-            gc.collect()
-        entries[unit] = {**row, "folder": str(folder.resolve())}
-        summaries.append(entries[unit])
-    return (entries, pd.DataFrame(summaries))
+            for frame in (
+                c["cleaned"][
+                    [s for s, r in c["roles"].items() if r in ("load", "condition", "target")]
+                ],
+                c["frame"][[s for s, r in c["roles"].items() if r == "state"]],
+                c["regime"][["mode", "since_start_hours"]],
+            ):
+                signature.update(pd.util.hash_pandas_object(frame, index=True).to_numpy().tobytes())
+            folder = root / unit / signature.hexdigest()[:24]
+            folder.mkdir(parents=True, exist_ok=True)
+            marker = folder / "complete.json"
+            required = [
+                "features.parquet",
+                "metadata.parquet",
+                "schema.csv",
+                "profile.csv",
+                "preview.parquet",
+                "tail.parquet",
+            ]
+            if marker.exists() and all(((folder / name).exists() for name in required)):
+                row = json.loads(marker.read_text(encoding="utf-8"))
+                progress(unit + ": признаки восстановлены из кеша")
+            else:
+                progress(unit + ": подготовка признаков только пригодных часов")
+                x, meta, schema = direct_features(c, cfg, options, eligible_only=True)
+                profile = schema.merge(
+                    pd.DataFrame(
+                        dict(
+                            feature=x.columns,
+                            dtype=x.dtypes.astype(str).to_numpy(),
+                            missing_fraction=x.isna().mean().to_numpy(),
+                            unique_values=x.nunique(dropna=True).to_numpy(),
+                        )
+                    ),
+                    on="feature",
+                )
+                x.to_parquet(folder / "features.parquet")
+                meta.to_parquet(folder / "metadata.parquet")
+                schema.to_csv(folder / "schema.csv", index=False, encoding="utf-8-sig")
+                profile.to_csv(folder / "profile.csv", index=False, encoding="utf-8-sig")
+                x.head(5).to_parquet(folder / "preview.parquet")
+                x.tail(1).to_parquet(folder / "tail.parquet")
+                row = dict(
+                    unit=unit,
+                    source_rows=len(meta),
+                    eligible_rows=len(x),
+                    features=len(x.columns),
+                    numeric_sensors=sum(
+                        (r in ("target", "condition", "load") for r in c["roles"].values())
+                    ),
+                    categorical_sensors=sum((r == "state" for r in c["roles"].values())),
+                    matrix_mb=float(x.memory_usage(deep=True).sum() / 1024**2),
+                    folder=str(folder.resolve()),
+                )
+                _experiment_json(marker, row)
+                del x, meta, schema, profile
+                gc.collect()
+            entries[unit] = {**row, "folder": str(folder.resolve())}
+            summaries.append(entries[unit])
+        return (entries, pd.DataFrame(summaries))
 
 
 def cached_direct_labels(context, entry, cfg, options):

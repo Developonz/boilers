@@ -1,0 +1,13 @@
+{
+  "group": "test",
+  "scenario": "local",
+  "sources": [
+    "К-1"
+  ],
+  "recipients": [
+    "К-1"
+  ],
+  "method": "AAKR",
+  "variant": "related",
+  "horizon": 0
+}

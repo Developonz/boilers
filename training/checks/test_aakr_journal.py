@@ -14,15 +14,15 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import lib.research.journal_comparison as JC
+from lib.alarms.prediction import score_context
 from lib.alarms.scoring import alarm_stream, evaluate
+from lib.config import experiments
 from lib.events.journal import background_mask, training_masks
 from lib.inference.runtime import Model
 from lib.models import RelatedKernelModel
 from lib.preprocessing.catalog import load_sources, prepared_sources_valid
 from lib.threads import numerical_threads
 from lib.training.pipeline import score_month, update_at
-from lib.training.scoring import score_context
-from lib.training.specifications import experiments
 from test_runtime_performance import fixture
 
 

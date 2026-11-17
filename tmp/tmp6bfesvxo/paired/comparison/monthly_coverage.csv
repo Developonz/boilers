@@ -1,0 +1,5 @@
+﻿month,source_hours,operating_hours,complete_operating_vectors,scored_hours,working_without_score,branch,unit,view,missing_channels,status,retracted_normal_rows,new_rows,model_fitted_at
+2025-10-01,744,744,744,744,0,old,К-1,mean::instant,,initial,0.0,1004,2025-10-01 00:00:00
+2025-11-01,448,448,448,448,0,old,К-1,mean::instant,,candidate_rejected,,264,2025-10-01 00:00:00
+2025-10-01,744,744,744,744,0,journal,К-1,mean::instant,,initial,0.0,993,2025-10-01 00:00:00
+2025-11-01,448,448,448,448,0,journal,К-1,mean::instant,,candidate_rejected,,264,2025-10-01 00:00:00

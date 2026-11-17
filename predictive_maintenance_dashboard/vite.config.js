@@ -1,5 +1,5 @@
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
 
 // @vitejs/plugin-react с automatic JSX runtime:
 // автоматически добавляет `import React from 'react'` в каждый файл с JSX.
@@ -10,10 +10,10 @@ export default defineConfig({
       // Automatic runtime: JSX превращается в jsx(React, ...) автоматически
       // без необходимости `import React` в каждом файле.
       // Также гарантирует что React импортируется в скомпилированном коде.
-      jsx: 'automatic',
+      jsx: "automatic",
     }),
   ],
   optimizeDeps: {
-    include: ['react', 'react-dom', 'react-dom/client', 'react-router-dom'],
+    include: ["react", "react-dom", "react-dom/client", "react-router-dom"],
   },
 });

@@ -10,6 +10,7 @@ from ..preprocessing.cleaning import clean
 from ..preprocessing.evidence import evidence_features
 from ..preprocessing.grid import normalize_grid
 from ..preprocessing.regimes import regimes
+from ..preprocessing.load import load_from_components
 from .features import direct_features, direct_native
 
 
@@ -42,11 +43,15 @@ class Model:
         else:
             raw = raw.loc[:at]
         roles = spec["roles"]
+        definition = spec.get("load_definition")
+        physical_roles = dict(roles)
+        for component in (definition or {}).get("sources", []):
+            physical_roles.setdefault(component, "condition")
         mapping = spec["aliases"]
         used = {}
         numeric = []
         states = []
-        for canonical, role in roles.items():
+        for canonical, role in physical_roles.items():
             hits = [c for c in raw if mapping.get(c, c) == canonical]
             if len(hits) > 1:
                 raise ValueError("Неоднозначный канал классификатора: " + canonical)
@@ -59,7 +64,7 @@ class Model:
             numeric,
             states,
         )
-        frame = frame.rename(columns=used).reindex(columns=list(roles))
+        frame = load_from_components(frame.rename(columns=used), definition).reindex(columns=list(roles))
         if frame.empty or at not in frame.index:
             raise ValueError("Нет данных классификатора за выбранный час")
         if frame.index[0] > pd.Timestamp(spec["history_start"]):
@@ -67,7 +72,8 @@ class Model:
                 "Для восстановления истории режимов нужна телеметрия с " + spec["history_start"]
             )
         frame = frame.loc[pd.Timestamp(spec["history_start"]) : at]
-        missing = [c for c in roles if c not in used.values()]
+        derived = (spec.get("load_definition") or {}).get("column")
+        missing = [c for c in roles if c not in used.values() and c != derived]
         if len(missing) == len(roles):
             raise ValueError("Не сопоставлены датчики классификатора")
         cfg = config["preparation"]

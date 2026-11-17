@@ -96,6 +96,27 @@ def read_roles(path, unit):
 
 def align_load_roles(rows_by_unit, enabled=True):
     """Align explicitly declared steam-load channels, keeping physical headers in the audit."""
+    rows_by_unit = {unit: [dict(row) for row in rows] for unit, rows in rows_by_unit.items()}
+    for unit, rows in rows_by_unit.items():
+        components = [row for row in rows if row["role"] == "load"]
+        if len(components) <= 1:
+            continue
+        declared = {row["units"].strip().casefold() for row in components if row["units"].strip()}
+        if len(declared) > 1 or not all(any("расход" in canonical_name(row[field], unit)
+                                            and "пар" in canonical_name(row[field], unit)
+                                            for field in ("key", "original"))
+                                        for row in components):
+            raise ValueError(f"{unit}: суммировать можно только расходы пара в одинаковых единицах")
+        sources = [row["original"] for row in components]
+        if len(set(sources)) != len(sources):
+            raise ValueError(f"{unit}: компонент нагрузки указан повторно")
+        for row in components:
+            row["role"] = "condition"
+            if row["key"] == "нагрузка котла":
+                row["key"] = canonical_name(row["original"], unit)
+        rows.append(dict(original="Паровая нагрузка котла", key="нагрузка котла",
+                         declared_key="нагрузка котла", role="load",
+                         units=next(iter(declared), ""), sources=sources))
     loads = {unit: [r for r in rows if r["role"] == "load"] for unit, rows in rows_by_unit.items()}
     if any((len(rows) != 1 for rows in loads.values())):
         raise ValueError(
@@ -108,8 +129,10 @@ def align_load_roles(rows_by_unit, enabled=True):
     detail = "; ".join((f"{u}: {rows[0]['original']}" for u, rows in loads.items()))
     steam_flow = all(
         (
-            "расход" in canonical_name(rows[0]["original"], unit)
-            and "пар" in canonical_name(rows[0]["original"], unit)
+            bool(rows[0].get("sources")) or (
+                "расход" in canonical_name(rows[0]["original"], unit)
+                and "пар" in canonical_name(rows[0]["original"], unit)
+            )
             for unit, rows in loads.items()
         )
     )
@@ -134,10 +157,23 @@ def map_frame(raw, rows, unit):
         exact.setdefault(" ".join(str(column).split()), []).append(column)
         normalized.setdefault(canonical_name(column, unit), []).append(column)
     mapping, roles, units, audit = ({}, {}, {}, [])
+    derived = {}
     for row in rows:
         key = canonical_name(row["key"], unit)
         row = dict(row, key=key)
-        if is_imbalance_name(row["original"]) or is_imbalance_name(key):
+        if row.get("sources"):
+            components = []
+            for source in row["sources"]:
+                found = (exact.get(" ".join(source.split()), [])
+                         or normalized.get(canonical_name(source, unit), []))
+                if len(found) != 1:
+                    raise ValueError(f"{unit}: не найден однозначный компонент нагрузки {source}")
+                components.append(found[0])
+            from .load import load_from_components
+
+            derived[key] = load_from_components(raw[components], {"column": key, "sources": components})[key]
+            hits = [row["original"]]
+        elif is_imbalance_name(row["original"]) or is_imbalance_name(key):
             hits = imbalance_columns
         else:
             hits = (
@@ -167,6 +203,9 @@ def map_frame(raw, rows, unit):
     columns = {}
     originals = {key: original for original, key in mapping.items()}
     for key, role in roles.items():
+        if key in derived:
+            columns[key] = derived[key]
+            continue
         values = raw[originals[key]]
         if role == "state":
             columns[key] = values.astype("category")

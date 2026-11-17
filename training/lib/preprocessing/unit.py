@@ -6,6 +6,7 @@ import pandas as pd
 
 from ..events.registry import build_registry as registry
 from .cleaning import SensorCleaner
+from .contracts import PreparedUnit, validate_prepared_unit
 from .evidence import evidence_features, fit_evidence, reference_end
 from .features import ConditionFeatureBuilder
 from .regimes import OperatingRegimeDetector, run_threshold
@@ -19,7 +20,9 @@ class UnitPreprocessor:
         self.regimes = OperatingRegimeDetector(config)
         self.features = ConditionFeatureBuilder(config["step"])
 
-    def prepare(self, frame, roles, unit, threshold=None, regime_spec=None, build_events=True):
+    def prepare(
+        self, frame, roles, unit, threshold=None, regime_spec=None, build_events=True
+    ) -> PreparedUnit:
         cfg, rules = (self.config, self.rules)
         if any(
             (
@@ -59,7 +62,7 @@ class UnitPreprocessor:
         eligible = mode.eligible & ~tests
         input_columns = [c for c, r in roles.items() if r in ("load", "condition", "state")]
         input_coverage = cleaned[input_columns].notna().mean(axis=1)
-        return dict(
+        prepared = dict(
             frame=frame,
             cleaned=cleaned,
             roles=roles,
@@ -85,6 +88,8 @@ class UnitPreprocessor:
             input_coverage=input_coverage,
             preparation_reference_end=pd.Timestamp(regime_spec["reference_end"]),
         )
+
+        return validate_prepared_unit(prepared)
 
 
 def prepare_unit(

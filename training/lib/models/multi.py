@@ -8,6 +8,7 @@ import pandas as pd
 
 from ..preprocessing.encoding import FrozenEncoder
 from .base import NormalModel
+from .catboost import CatBoostModel
 from .sampling import balanced_rows
 
 
@@ -102,7 +103,7 @@ class MultiTargetModel(NormalModel):
                 continue
             if y[c].count() < self.cfg["min_sensor_rows"]:
                 continue
-            model = NormalModel("CatBoost", self.cfg).fit_initial(f, y[[c]])
+            model = CatBoostModel(self.cfg).fit_initial(f, y[[c]])
             self.late_models[c] = model
             j = self.targets.index(c)
             self.centers[j] = model.centers[0]

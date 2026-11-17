@@ -15,10 +15,11 @@ CORRECTION_BASES = {
 
 _CONDITIONS = frozenset({"conditions"})
 _RELATED = frozenset({"conditions", "related"})
+_AAKR_INPUTS = _RELATED | {"conditions_neighbors"}
 _BUILTIN_VARIANTS = {
     "analogs": _CONDITIONS,
-    "AAKR": _RELATED,
-    "AAKRRobust": _RELATED,
+    "AAKR": _AAKR_INPUTS,
+    "AAKRRobust": _AAKR_INPUTS,
     "MSET": _RELATED,
     "CatBoost": frozenset({"conditions", "related", "forecast"}),
     "HistGradientBoosting": _CONDITIONS,
@@ -83,9 +84,15 @@ class ModelFactory:
         return set(_BUILTIN_VARIANTS) | {method for method, _ in cls._extensions}
 
     @classmethod
+    def known_variants(cls) -> set[str]:
+        return set().union(*_BUILTIN_VARIANTS.values()) | {
+            variant for _, variant in cls._extensions if variant is not None
+        }
+
+    @classmethod
     def supports(cls, method: str, variant: str) -> bool:
         if (method, variant) in cls._extensions or (method, None) in cls._extensions:
-            return variant in {"conditions", "related", "forecast"}
+            return variant in cls.known_variants()
         return variant in _BUILTIN_VARIANTS.get(method, ())
 
     @classmethod
@@ -111,7 +118,7 @@ class ModelFactory:
             or any(c in method for c in '<>:"/\\|?*')
         ):
             raise ValueError("A model name must be a safe, nonempty path component")
-        if variant not in (None, "conditions", "related", "forecast"):
+        if variant is not None and variant not in cls.known_variants():
             raise ValueError("Unknown model input variant")
         if not callable(builder):
             raise TypeError("A model builder must be callable")
@@ -122,6 +129,13 @@ class ModelFactory:
 
     @classmethod
     def create(cls, spec, cfg):
+        if spec.get("aakr_policy") or any(
+            isinstance(cfg.get("aakr_policy", {}).get(k), list)
+            for k in ("spread_mode", "memory_selection")
+        ):
+            from ..config.detectors import experiment_config
+
+            cfg = experiment_config(cfg, spec)
         if spec["method"] == "AAKRRobust" and not cfg.get("aakr_policy", {}).get("enabled", True):
             raise ValueError("AAKRRobust requires aakr_policy.enabled=True")
         if not cls.supports(spec["method"], spec["variant"]):
@@ -151,4 +165,11 @@ class ModelFactory:
             return AnalogCorrection(cfg, CORRECTION_BASES[method])
         if method == "CatBoostMulti":
             return MultiTargetModel(method, cfg)
-        return predictor_class(method)(cfg)
+        model = predictor_class(method)(cfg)
+        if cls.kernel_family(method) == "AAKR":
+            # Instance-only: old joblib objects without this flag retain their
+            # historical neighbour-based reconstruction when merely loaded.
+            model.sensor_input_mode = (
+                "conditions_only" if variant == "conditions" else "conditions_neighbors"
+            )
+        return model

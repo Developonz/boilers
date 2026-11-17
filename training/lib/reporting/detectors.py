@@ -7,11 +7,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from ..alarms.evaluation import hourly_examples
+from ..artifacts.detector_results import load_timeline, saved_experiments
 from ..events.evaluation import evaluation_events
 from ..events.intervals import label_intervals as _intervals
 from ..events.journal import ANOMALY, STATE, background_mask, options
 from ..models.registry import ModelFactory
-from ..training.datasets import align_contexts, transfer_preparation
+from ..preprocessing.datasets import align_contexts, transfer_preparation
 from . import detector_reports as BASE
 from .html import details, figure_html, read_csv, show_html, table
 from .timeline import timeline_figure
@@ -52,6 +54,14 @@ def preparation_report(contexts, issues, cfg):
                 annotation="журнал" if journal else "заявки",
             )
         )
+        from ..preprocessing.condition_inputs import monitored_conditions
+
+        monitored = (
+            monitored_conditions({unit: c}, {"sources": [unit]}, cfg["condition_monitor"])
+            if cfg.get("condition_monitor", {}).get("enabled")
+            else []
+        )
+        rows[-1]["monitored_conditions"] = len(monitored)
         if any(
             ModelFactory.classical_kernel(m, v) for m in cfg["models"] for v in cfg["feature_sets"]
         ):
@@ -104,6 +114,7 @@ def preparation_report(contexts, issues, cfg):
             if s in c["cleaned"]
         ]
         part += table("Состав датчиков и доля пропусков", pd.DataFrame(columns))
+        part += table("Условия с отдельной оценкой", pd.DataFrame({"sensor": monitored}))
         part += table("Пример подготовленных измерений", c["cleaned"].head(5).reset_index())
         part += table(
             "Имена входных признаков conditions",
@@ -245,6 +256,18 @@ class DetectorNotebookReport:
         self.contexts = contexts
 
     def render(self, report=None):
+        from ..performance import PerformanceRecorder
+        from .performance import performance_report
+
+        root = Path(self.config["output"])
+        with PerformanceRecorder(root / "notebook_report").measure(
+            "Графики регрессоров", "reporting"
+        ):
+            result = self._render(report)
+        performance_report(root)
+        return result
+
+    def _render(self, report=None):
         """Only stored forecasts: own hourly reports, full-period labels and one summary."""
         cfg, contexts = (self.config, self.contexts)
         from ..alarms.scoring import evaluate, view_policy
@@ -267,7 +290,7 @@ class DetectorNotebookReport:
         rows = []
         alignment = {}
         statuses = read_csv(Path(cfg["output"]) / "status.csv")
-        for item in BASE.saved_experiments(cfg):
+        for item in saved_experiments(cfg):
             unit = item["unit"]
             name = item["experiment"]
             spec = item["spec"]
@@ -324,7 +347,7 @@ class DetectorNotebookReport:
             found = False
             for view in views:
                 for budget in budgets:
-                    d, partial = BASE.load_timeline(item, view, budget, cfg, c)
+                    d, partial = load_timeline(item, view, budget, cfg, c)
                     if d.empty:
                         continue
                     found = True
@@ -336,7 +359,7 @@ class DetectorNotebookReport:
                     d["background_eligible"] = background_mask(c, cfg).reindex(index).fillna(False)
                     alarm_cfg = view_policy(cfg, view)
                     metrics, _ = evaluate(d, truth["events"], alarm_cfg, start=left, end=end)
-                    y, score, pred = BASE.hourly_examples(d, truth["events"], alarm_cfg, left, end)
+                    y, score, pred = hourly_examples(d, truth["events"], alarm_cfg, left, end)
                     dest = report_dir / (view.replace(":", "_") + "__" + str(budget))
                     dest.mkdir(parents=True, exist_ok=True)
                     classification, hourly = BASE.classification_html(y, score, pred, dest)
@@ -412,7 +435,11 @@ class DetectorNotebookReport:
                     parts.append(
                         "<p>AAKR: память "
                         + str(settings["memory_rows"])
-                        + " строк; h="
+                        + " строк; отбор: "
+                        + escape(settings["policy"].get("memory_selection", "diverse"))
+                        + "; разброс: "
+                        + escape(settings.get("spread_mode", "statistical"))
+                        + "; h="
                         + str(settings["h"])
                         + "; подбор: "
                         + escape(settings["status"])

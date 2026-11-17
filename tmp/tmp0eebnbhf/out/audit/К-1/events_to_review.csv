@@ -1,0 +1,2 @@
+﻿event_id,start,stop,end,type,reason,source,label_available_at,verified,open_ended,issue,stop_detected_at,document_types,document_count,observed_stop,documents,review_type,review_available_at,reviews
+К-1::stop::2024-02-28T08:00:00,2024-02-28 08:00:00,2024-02-28 08:00:00,2024-02-29 08:00:00,План,,load+Состояние,2024-02-28 08:00:00,False,False,reason_unverified,2024-02-28 09:00:00,План,1,True,"[{""start"": ""2024-02-28 08:00:00"", ""end"": ""2024-02-29 08:00:00"", ""type"": ""План""}]",,,

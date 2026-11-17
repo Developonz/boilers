@@ -17,6 +17,7 @@ from catboost import CatBoost
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lib.models import AnalogCorrection, MultiTargetModel, NormalModel, RelatedModel, snapshot_model
 from lib.training.pipeline import run
+from lib.training.updates import update_candidate
 from test_runtime_performance import fixture
 from test_target_training import sample
 
@@ -34,8 +35,8 @@ class CatBoostSnapshotTests(unittest.TestCase):
         ):
             frozen = snapshot_model(model)
             self.assertIs(frozen.predictors["temperature"][1], original)
-            updated, audit = model.candidate(
-                x.iloc[110:130], y.iloc[110:130], x.iloc[130:], y.iloc[130:]
+            updated, audit = update_candidate(
+                model, x.iloc[110:130], y.iloc[110:130], x.iloc[130:], y.iloc[130:]
             )
             # Exercise the actual continuation even if the acceptance gate rejects it.
             candidate = snapshot_model(model).update(x.iloc[110:130], y.iloc[110:130])

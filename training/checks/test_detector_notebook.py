@@ -27,7 +27,7 @@ class DetectorNotebookTests(unittest.TestCase):
         import matplotlib
 
         matplotlib.use("Agg")
-        from lib.training.datasets import dataset
+        from lib.preprocessing.datasets import dataset
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load(
@@ -52,7 +52,8 @@ class DetectorNotebookTests(unittest.TestCase):
             self.assertEqual(vector.channel.tolist(), list(x.columns) + list(y.columns))
             self.assertEqual(
                 vector.role.tolist(),
-                [c["roles"][s] for s in x.columns] + ["target"] * len(y.columns),
+                [c["roles"].get(s, "condition/state") for s in x.columns]
+                + ["target"] * len(y.columns),
             )
 
     def test_classifier_inspection_reads_only_saved_test_scores(self):

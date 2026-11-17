@@ -11,6 +11,7 @@ import pandas as pd
 from classifier_service import _inside
 from performance import numerical_budget, read_telemetry
 from window_acceleration import install_window_acceleration
+from portable_exports import bootstrap
 
 
 class LifetimeService:
@@ -69,9 +70,15 @@ class LifetimeService:
             required = {'model.py', 'state.joblib', 'config.json', 'lib/artifacts/bundles.py', 'lib/risk/lifetime/portable.py'}
             if not required.issubset(manifest):
                 raise ValueError('Неполный пакет времени до аварии')
-            for name, checksum in manifest.items():
-                if hashlib.sha256(_inside(folder, name).read_bytes()).hexdigest() != checksum:
-                    raise ValueError('Изменён файл пакета времени до аварии: ' + name)
+            if (folder / 'runtime_ref.json').exists():
+                try:
+                    bootstrap(folder).read_bundle(folder)
+                except ValueError as error:
+                    raise ValueError('Изменён файл или повреждён пакет времени до аварии: ' + str(error)) from error
+            else:
+                for name, checksum in manifest.items():
+                    if hashlib.sha256(_inside(folder, name).read_bytes()).hexdigest() != checksum:
+                        raise ValueError('Изменён файл пакета времени до аварии: ' + name)
             spec = importlib.util.spec_from_file_location('_dashboard_lifetime_' + key[1][:16], folder / 'model.py')
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)

@@ -4,69 +4,12 @@ import json
 import time
 import uuid
 from contextlib import contextmanager
-from contextvars import ContextVar
 from pathlib import Path
 from threading import Event, Lock, Thread
 
+from ..performance import PerformanceRecorder
+from ..progress import _active, _phase
 from .progress_display import notebook_display
-
-_active = ContextVar("training_progress", default=None)
-_phase = ContextVar("training_phase", default="")
-
-
-def current_progress():
-    return _active.get()
-
-
-@contextmanager
-def phase(label):
-    """A timed substage; keep model code usable without a pipeline logger."""
-    progress = current_progress()
-    if progress is None:
-        yield
-    else:
-        parent = _phase.get()
-        with progress.stage(parent + " · " + label if parent else label):
-            yield
-
-
-class PredictionProgress:
-    def __init__(self, count, rows):
-        self.progress = current_progress()
-        self.count = count
-        self.rows = rows
-
-    def start(self, index, target):
-        self.index = index
-        self.target = target
-        self.started = time.perf_counter()
-        self.label = f"прогноз · датчик {index}/{self.count} «{target}»"
-        if self.progress:
-            self.progress.set_detail(self.label)
-            self.progress.say(
-                self.label + f" · начало, {self.rows} строк",
-                status="prediction_started",
-                target=target,
-                target_index=index,
-                target_count=self.count,
-                rows=self.rows,
-                display=index == 1,
-            )
-
-    def done(self, result="predicted"):
-        elapsed = time.perf_counter() - self.started
-        if self.progress:
-            self.progress.say(
-                self.label + f" · {result} · {elapsed:.3f} с",
-                status="prediction_complete",
-                target=self.target,
-                target_index=self.index,
-                target_count=self.count,
-                result=result,
-                prediction_seconds=round(elapsed, 6),
-                display=self.index % 25 == 0 or self.index == self.count or elapsed >= 1.0,
-            )
-            self.progress.set_detail(f"Прогноз обработан для {self.index}/{self.count} датчиков")
 
 
 class Progress:
@@ -76,6 +19,7 @@ class Progress:
         self.interval = interval
         self.started = time.perf_counter()
         self.run_id = uuid.uuid4().hex
+        self.profiler = PerformanceRecorder(root, self.run_id)
         self.lock = Lock()
         self.detail = ""
         self.visible_stage = None
@@ -191,86 +135,86 @@ class Progress:
 
     @contextmanager
     def stage(self, label):
-        started = time.perf_counter()
-        token = _active.set(self)
-        phase_token = _phase.set(label)
-        marker = object()
-        with self.lock:
-            parent = self.visible_stage
-            parent_phase = self.live["phase"]
-            parent_started = self.live["phase_started"]
-            if parent is None:
-                self.live.pop("failure", None)
-            self.visible_stage = marker
-            self.detail = ""
-        self.say("Начало: " + label, phase=label, status="started")
-        stop = Event()
+        with self.profiler.measure(label, background=False) as observation:
+            started = time.perf_counter()
+            token = _active.set(self)
+            phase_token = _phase.set(label)
+            marker = object()
+            with self.lock:
+                parent = self.visible_stage
+                parent_phase = self.live["phase"]
+                parent_started = self.live["phase_started"]
+                if parent is None:
+                    self.live.pop("failure", None)
+                self.visible_stage = marker
+                self.detail = ""
+            self.say("Начало: " + label, phase=label, status="started")
+            stop = Event()
 
-        def heartbeat():
-            last_log = started
-            while not stop.wait(
-                min(self.interval, 0.5) if self.view is not None else self.interval
-            ):
+            def heartbeat():
+                last_log = started
+                while not stop.wait(min(self.interval, 0.5)):
+                    observation.sample()
+                    with self.lock:
+                        if self.visible_stage is not marker:
+                            continue
+                        detail = self.detail
+                        if time.perf_counter() - last_log < self.interval:
+                            self._render_locked()
+                            continue
+                    suffix = " · " + detail if detail else ""
+                    self.say(
+                        f"Выполняется: {label}{suffix} · {time.perf_counter() - started:.0f} с",
+                        phase=label,
+                        status="running",
+                        _stage=marker,
+                    )
+                    last_log = time.perf_counter()
+
+            thread = Thread(target=heartbeat, daemon=True)
+            thread.start()
+
+            def finish():
+                stop.set()
+                thread.join()
+
+            try:
+                yield
+            except BaseException as exc:
+                finish()
                 with self.lock:
-                    if self.visible_stage is not marker:
-                        continue
                     detail = self.detail
-                    if time.perf_counter() - last_log < self.interval:
-                        self._render_locked()
-                        continue
                 suffix = " · " + detail if detail else ""
                 self.say(
-                    f"Выполняется: {label}{suffix} · {time.perf_counter() - started:.0f} с",
+                    f"Прервано: {label}{suffix} · {type(exc).__name__}: {exc}",
                     phase=label,
-                    status="running",
-                    _stage=marker,
+                    status="failed",
                 )
-                last_log = time.perf_counter()
-
-        thread = Thread(target=heartbeat, daemon=True)
-        thread.start()
-
-        def finish():
-            stop.set()
-            thread.join()
-
-        try:
-            yield
-        except BaseException as exc:
-            finish()
-            with self.lock:
-                detail = self.detail
-            suffix = " · " + detail if detail else ""
-            self.say(
-                f"Прервано: {label}{suffix} · {type(exc).__name__}: {exc}",
-                phase=label,
-                status="failed",
-            )
-            raise
-        else:
-            finish()
-            self.say(
-                f"Готово: {label} · {time.perf_counter() - started:.1f} с",
-                phase=label,
-                status="complete",
-            )
-        finally:
-            finish()
-            with self.lock:
-                self.visible_stage = parent
-                self.detail = ""
-                if parent is not None:
-                    self.live.update(
-                        phase=parent_phase,
-                        phase_started=parent_started,
-                        target=None,
-                        target_count=0,
-                        completed=0,
-                        iteration=0,
-                        iterations=0,
-                        eta=None,
-                        detail="",
-                    )
-                    self._render_locked(force=True)
-            _phase.reset(phase_token)
-            _active.reset(token)
+                raise
+            else:
+                finish()
+                self.say(
+                    f"Готово: {label} · {time.perf_counter() - started:.1f} с",
+                    phase=label,
+                    status="complete",
+                )
+            finally:
+                finish()
+                with self.lock:
+                    self.visible_stage = parent
+                    self.detail = ""
+                    if parent is not None:
+                        self.live.update(
+                            phase=parent_phase,
+                            phase_started=parent_started,
+                            target=None,
+                            target_count=0,
+                            completed=0,
+                            iteration=0,
+                            iterations=0,
+                            eta=None,
+                            detail="",
+                        )
+                        self._render_locked(force=True)
+                _phase.reset(phase_token)
+                _active.reset(token)

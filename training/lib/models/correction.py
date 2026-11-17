@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .base import NormalModel
+from .analogs import AnalogsModel
+from .catboost import CatBoostModel
 from .kernel import KernelPredictor
 from .related import RelatedModel
 from .sampling import balanced_rows
@@ -38,7 +39,7 @@ class CorrectionKernelBase(KernelPredictor):
 
 def correction_reference(method, cfg):
     if method == "analogs":
-        return NormalModel("analogs", cfg)
+        return AnalogsModel(cfg)
     if method in ("AAKR", "MSET"):
         return CorrectionKernelBase(method, cfg)
     raise ValueError("Unknown correction base: " + str(method))
@@ -75,9 +76,7 @@ class AnalogCorrection:
         )
         self.centers = self.base.centers.copy()
         cf, med = self._correction_inputs(features.loc[~first])
-        self.correction = NormalModel("CatBoost", self.cfg).fit_initial(
-            cf, targets.loc[~first] - med
-        )
+        self.correction = CatBoostModel(self.cfg).fit_initial(cf, targets.loc[~first] - med)
         self.scale = self.base.scale
         self.floor = self.base.floor.copy()
         self.engineering_floor = self.base.engineering_floor.copy()
@@ -107,8 +106,6 @@ class AnalogCorrection:
 
     def tree_counts(self):
         return self.correction.tree_counts()
-
-    candidate = NormalModel.candidate
 
 
 class RelatedAnalogCorrection(AnalogCorrection):
@@ -168,9 +165,7 @@ class RelatedAnalogCorrection(AnalogCorrection):
                 getattr(self, "base_method", "analogs"), self.cfg
             ).fit_initial(f.iloc[:split], y.iloc[:split])
             cf, med = self._correction_inputs(f.iloc[split:])
-            self.correction = NormalModel("CatBoost", self.cfg).fit_initial(
-                cf, y.iloc[split:] - med
-            )
+            self.correction = CatBoostModel(self.cfg).fit_initial(cf, y.iloc[split:] - med)
             self.centers = self.base.centers.copy()
             self.scale = self.base.scale.copy()
             self.floor = self.base.floor.copy()

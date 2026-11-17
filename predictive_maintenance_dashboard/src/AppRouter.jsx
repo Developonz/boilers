@@ -1,12 +1,18 @@
 ﻿/**
  * App Router - Routing for auth pages and main dashboard
  */
-import { useEffect, useState } from 'react';
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
-import LoginPage from './routes/login-page';
-import AuthCallback from './routes/auth-callback';
-import Dashboard from './App';
-import { validateAuthWithRefresh, isAuthenticated, startTokenRefresh, stopTokenRefresh } from './lib/auth';
+import { useEffect, useState } from "react";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
+import LoginPage from "./routes/login-page";
+import AuthCallback from "./routes/auth-callback";
+import Dashboard from "./App";
+import AuthScreen from "./components/AuthScreen";
+import {
+  validateAuthWithRefresh,
+  isAuthenticated,
+  startTokenRefresh,
+  stopTokenRefresh,
+} from "./lib/auth";
 
 /**
  * ProtectedRoute - shows children ONLY when authed=true.
@@ -14,7 +20,7 @@ import { validateAuthWithRefresh, isAuthenticated, startTokenRefresh, stopTokenR
  * Key fix: Dashboard renders AFTER token validation+refresh completes.
  */
 function ProtectedRoute({ children }) {
-  const isRenderProp = typeof children === 'function';
+  const isRenderProp = typeof children === "function";
   const [checked, setChecked] = useState(false);
   const [authed, setAuthed] = useState(false);
   const location = useLocation();
@@ -23,12 +29,15 @@ function ProtectedRoute({ children }) {
     let cancelled = false;
     (async () => {
       if (!isAuthenticated()) {
-        if (!cancelled) { setChecked(true); setAuthed(false); }
+        if (!cancelled) {
+          setChecked(true);
+          setAuthed(false);
+        }
         return;
       }
       const ok = await validateAuthWithRefresh();
-      if (!cancelled) { 
-        setChecked(true); 
+      if (!cancelled) {
+        setChecked(true);
         setAuthed(ok);
         // Запускаем автообновление токена при успешной авторизации
         if (ok) {
@@ -36,25 +45,26 @@ function ProtectedRoute({ children }) {
         }
       }
     })();
-    return () => { 
-      cancelled = true; 
+    return () => {
+      cancelled = true;
       stopTokenRefresh(); // Останавливаем при размонтировании
     };
   }, []);
 
   if (!checked) {
     return (
-      <div style={{
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        height: '100vh', color: '#666', fontFamily: 'sans-serif',
-      }}>
-        Checking authorization...
-      </div>
+      <AuthScreen
+        title="Проверка доступа"
+        message="Подключение к системе мониторинга…"
+      />
     );
   }
 
   if (!authed) {
-    sessionStorage.setItem('auth_redirect_after_login', location.pathname + location.search);
+    sessionStorage.setItem(
+      "auth_redirect_after_login",
+      location.pathname + location.search,
+    );
     return <Navigate to="/login" replace />;
   }
 
@@ -75,7 +85,7 @@ export default function AppRouter() {
         path="/"
         element={
           <ProtectedRoute>
-            {(authed) => authed ? <Dashboard /> : null}
+            {(authed) => (authed ? <Dashboard /> : null)}
           </ProtectedRoute>
         }
       />

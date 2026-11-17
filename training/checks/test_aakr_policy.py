@@ -22,6 +22,7 @@ from lib.models.snapshots import snapshot_model
 from lib.threads import numerical_threads
 from lib.training.aakr import reserve_tuning
 from lib.training.partitioning import partition_history
+from lib.training.updates import update_candidate
 from test_runtime_performance import fixture
 from test_target_training import sample
 
@@ -196,7 +197,8 @@ class AAKRPolicyTests(unittest.TestCase):
             with patch.object(
                 KernelPredictor, "refresh_memory", autospec=True, side_effect=refresh
             ) as calls:
-                updated, audit = original.candidate(
+                updated, audit = update_candidate(
+                    original,
                     x.iloc[75:100],
                     y.iloc[75:100],
                     None,

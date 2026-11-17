@@ -131,7 +131,7 @@ class DetectorRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = fixture(tmp)
             cfg["feature_sets"] = ["related"]
-            from lib.training.specifications import experiments
+            from lib.config import experiments
 
             spec = next(experiments(cfg))
             name = "__".join(

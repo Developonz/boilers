@@ -1,240 +1,148 @@
-"""Monthly model lifecycle, admission and calibration."""
+"""Explicit monthly model fitting, calibration and state assembly."""
 
 import uuid
 from contextlib import nullcontext
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
 
-from ..alarms.scoring import score_views, sensor_scale
-from ..alarms.thresholds import calibration_parts, fit_thresholds
 from ..alarms.thresholds import signature as threshold_signature
-from ..models import CORRECTION_BASES, RelatedKernelModel, snapshot_model
+from ..models import snapshot_model
+from ..models.protocols import NormalPredictor
 from ..models.registry import ModelFactory
-from ..preprocessing.history import healthy
-from ..preprocessing.rules import read_rules
-from .datasets import _pooled, dataset
-from .partitioning import partition_history
+from .batches import MonthBatch, MonthDataPlanner
+from .calibration import DetectorCalibration, DetectorCalibrator
+from .updates import update_candidate
+
+
+@dataclass(frozen=True)
+class FittedDetector:
+    model: NormalPredictor
+    reference: NormalPredictor
+    ingested: set
+    audit: dict
+    condition_monitor: object = None
+    reference_condition_monitor: object = None
+
+
+def retain_previous(batch, audit, cfg):
+    original_previous, retracted = batch.original_previous, batch.retracted
+    cutoff = batch.cutoff
+    audit.update(
+        retracted_normal_rows=len(retracted),
+        previous_retained=original_previous is not None,
+    )
+    if original_previous is not None and ("journal_comparison" in cfg or "detector_policy" in cfg):
+        reason = audit["status"]
+        audit.update(
+            status="using_previous_model",
+            update_unavailable_reason=reason,
+            using_previous_model=True,
+            accepted=False,
+            new_rows=0,
+        )
+        retained = {
+            **original_previous,
+            "cutoff": pd.Timestamp(cutoff),
+            "unsafe_normal": bool(retracted) or original_previous.get("unsafe_normal", False),
+            "audit": {**original_previous["audit"], **audit},
+        }
+        return (retained, audit)
+    if retracted:
+        audit["unavailable_reason"] = audit["status"]
+        audit["status"] = "unsafe_retracted_normal_history"
+        retained = {
+            **original_previous,
+            "cutoff": pd.Timestamp(cutoff),
+            "unsafe_normal": True,
+            "audit": {**original_previous["audit"], **audit},
+        }
+        return (retained, audit)
+    return (None, audit)
 
 
 class MonthlyTrainer:
-    """Admit past normal hours, update one model and calibrate its alarm policies."""
-
-    def __init__(self, config, select_rows=None, calibration_errors=None):
+    def __init__(self, config, select_rows=None, residual_fitter=None):
+        from ..models.calibration import fit_residual_calibration as errors
         from ..models.sampling import balanced_rows
-        from .scoring import calibration_errors as errors
 
         self.config = config
         self.select_rows = select_rows if select_rows is not None else balanced_rows
-        self.calibration_errors = calibration_errors if calibration_errors is not None else errors
+        self.planner = MonthDataPlanner(config)
+        self.calibrator = DetectorCalibrator(config, residual_fitter or errors)
 
     def update(self, contexts, spec, cutoff, previous=None, progress=None, recalibrate_only=False):
-        cfg = self.config
-        calibration_errors = self.calibration_errors
+        batch = self.planner.prepare(contexts, spec, cutoff, previous, recalibrate_only)
+        if batch.problem is not None:
+            return retain_previous(batch, batch.problem, self.config)
         tag = f"{spec['method']} · {'+'.join(spec['sources'])} · {pd.Timestamp(cutoff):%Y-%m}"
         phase = lambda text: progress.stage(tag + " · " + text) if progress else nullcontext()
-        f, y, admission, vector_missingness, classical = self._normal_history(
-            contexts, spec, cutoff
-        )
-        original_previous = previous
-        retracted = set(previous.get("ingested", ())) - set(f.index) if previous else set()
-        if previous:
-            retracted |= set(getattr(previous["model"], "aakr_tuning_indices", ())) - set(f.index)
-        if retracted and (not recalibrate_only):
-            previous = None
+        split = batch.split
+        fitted = self._fit_or_update(batch, spec, recalibrate_only, phase)
+        model, reference = fitted.model, fitted.reference
+        # Calibration changes residual floors, never a previously published object.
+        if batch.previous is not None:
+            if model is batch.previous["model"]:
+                model = snapshot_model(model)
+            reference = snapshot_model(reference)
+        fitted = replace(fitted, model=model, reference=reference)
+        from .conditions import ConditionMonitorTrainer
 
-        def unavailable(audit):
-            audit.update(
-                retracted_normal_rows=len(retracted),
-                previous_retained=original_previous is not None,
-            )
-            if original_previous is not None and (
-                "journal_comparison" in cfg or "detector_policy" in cfg
-            ):
-                reason = audit["status"]
-                audit.update(
-                    status="using_previous_model",
-                    update_unavailable_reason=reason,
-                    using_previous_model=True,
-                    accepted=False,
-                    new_rows=0,
-                )
-                retained = {
-                    **original_previous,
-                    "cutoff": pd.Timestamp(cutoff),
-                    "unsafe_normal": bool(retracted)
-                    or original_previous.get("unsafe_normal", False),
-                    "audit": {**original_previous["audit"], **audit},
-                }
-                return (retained, audit)
-            if retracted:
-                audit["unavailable_reason"] = audit["status"]
-                audit["status"] = "unsafe_retracted_normal_history"
-                retained = {
-                    **original_previous,
-                    "cutoff": pd.Timestamp(cutoff),
-                    "unsafe_normal": True,
-                    "audit": {**original_previous["audit"], **audit},
-                }
-                return (retained, audit)
-            return (None, audit)
-
-        if recalibrate_only and (previous is None or retracted):
-            raise ValueError(
-                "Нельзя только перекалибровать пороги: отсутствует модель или изменился допуск нормальной истории. Повторите обычный запуск."
-            )
-        mature_end = pd.Timestamp(cutoff) - pd.Timedelta(days=cfg["admission_delay_days"])
-        times = f.index.get_level_values("time")
-        small = cfg.get("journal_comparison", cfg.get("detector_policy", {}))
-        if small.get("allow_small_samples", False) and previous is None:
-            first_normal = times.min() if len(times) else pd.NaT
-            earliest = (
-                first_normal + pd.DateOffset(months=small.get("minimum_history_months", 1))
-                if pd.notna(first_normal)
-                else pd.NaT
-            )
-            if pd.isna(earliest) or pd.Timestamp(cutoff) < earliest:
-                return unavailable(
-                    dict(
-                        status="waiting_for_normal_history_month",
-                        cutoff=str(cutoff),
-                        available_healthy_rows=len(f),
-                        first_normal_at=str(first_normal),
-                        earliest_test_at=str(earliest),
-                        admission_by_unit=admission,
-                    )
-                )
-        required_train = max(
-            cfg["min_train_rows"],
-            2 if small.get("allow_small_samples") and spec["method"] in CORRECTION_BASES else 1,
+        monitor, reference_monitor = ConditionMonitorTrainer(self.config).fit(
+            batch,
+            contexts,
+            spec,
+            phase,
+            recalibrate_only=recalibrate_only,
+            primary_model=model,
+            reference_model=reference,
         )
-        partition_cfg = (
-            {**cfg, "min_train_rows": required_train}
-            if required_train != cfg["min_train_rows"]
-            else cfg
+        fitted = replace(
+            fitted, condition_monitor=monitor, reference_condition_monitor=reference_monitor
         )
-        train, val, cal, reserved_cal, reserved_val, partition_audit = partition_history(
-            f, partition_cfg, original_previous
-        )
-        tuning = np.zeros(len(f), bool)
-        reserved_kernel = (
-            set(original_previous.get("reserved_kernel", ())) if original_previous else set()
-        )
-        modern_aakr = ModelFactory.kernel_family(spec["method"]) == "AAKR" and cfg.get(
-            "aakr_policy", {}
-        ).get("enabled")
-        if modern_aakr and not recalibrate_only:
-            from .aakr import reserve_tuning
-
-            train, tuning, reserved_kernel = reserve_tuning(
-                f, train, partition_cfg, original_previous
-            )
-            partition_audit.update(train=int(train.sum()), kernel_tuning=int(tuning.sum()))
-        if train.sum() < required_train or cal.sum() < cfg["calibration_rows"]:
-            reason = (
-                "insufficient_training_data"
-                if train.sum() < required_train
-                else "insufficient_unseen_calibration"
-            )
-            if classical:
-                reason = (
-                    "insufficient_complete_training_vectors"
-                    if train.sum() < required_train
-                    else "insufficient_complete_calibration_vectors"
-                )
-            return unavailable(
-                dict(
-                    status=reason,
-                    cutoff=str(cutoff),
-                    **partition_audit,
-                    required_train=required_train,
-                    required_calibration=cfg["calibration_rows"],
-                    complete_vector_missingness=vector_missingness,
-                    admission_by_unit=admission,
-                )
-            )
-        cal_start = times[cal].min()
-        model, reference, ingested, audit = self._fit_or_update(
-            f, y, train, val, spec, previous, retracted, recalibrate_only, phase, tuning=tuning
-        )
-        errors, ref_errors = ({}, {})
-        parts = calibration_parts(f.loc[cal].index, cfg)
-        fit_index = parts.index[parts.eq("fit")]
-        with phase("ошибки калибровки · обновляемая модель · вся отложенная история"):
-            all_errors = calibration_errors(model, f.loc[cal], y.loc[cal], fit_index=fit_index)
-        if reference is model:
-            reference = snapshot_model(model)
-            all_reference_errors = all_errors.copy(deep=False)
-        else:
-            with phase("ошибки калибровки · исходная эталонная модель · вся отложенная история"):
-                all_reference_errors = calibration_errors(
-                    reference, f.loc[cal], y.loc[cal], fit_index=fit_index
-                )
-        for u in spec["sources"]:
-            source = all_errors.index.get_level_values("unit") == u
-            e = all_errors.loc[source].droplevel("unit")
-            reference_error = all_reference_errors.loc[source].droplevel("unit")
-            errors[u] = e
-            ref_errors[u] = reference_error
-        scale = sensor_scale(all_errors.loc[fit_index])
-        ref_scale = sensor_scale(all_reference_errors.loc[fit_index])
-        rules = read_rules(cfg["sensor_rules"])
-        groups = {
-            col: rules.get("sensors", {}).get(col, {}).get("group", "") for col in model.targets
-        }
-        event_sensors = [
-            c
-            for c in model.targets
-            if rules.get("sensors", {}).get(c, {}).get("kind") in ("rare", "discrete")
-        ]
-        thresholds = {}
-        adaptive_thresholds = {}
-        for u, e in errors.items():
-            with phase(f"{u} · подбор порогов тревог"):
-                changed = pd.DataFrame(
-                    {c: contexts[u]["changes"][c + "::changed"] for c in event_sensors}
-                )
-                views, _ = score_views(e, scale, cfg, groups, event_sensors, changed)
-                unit_parts = parts.loc[parts.index.get_level_values("unit") == u].droplevel("unit")
-                thresholds[u], adaptive_thresholds[u] = fit_thresholds(
-                    views, contexts[u], cfg, unit_parts
-                )
-        ready = [
-            u
-            for u, t in thresholds.items()
-            if np.isfinite(t["mean::instant"][str(cfg["alarm_budget"])]["threshold"])
-        ]
-        if not ready:
-            return unavailable(
+        calibration = self.calibrator.fit(fitted, batch, contexts, spec, phase)
+        if not calibration.ready_units:
+            return retain_previous(
+                batch,
                 dict(
                     status="insufficient_valid_calibration_scores",
                     cutoff=str(cutoff),
-                    **partition_audit,
-                    previous_retained=previous is not None,
+                    **split.audit,
                     calibration_status={
-                        u: t["mean::instant"][str(cfg["alarm_budget"])]
-                        for u, t in thresholds.items()
+                        u: t["mean::instant"][str(self.config["alarm_budget"])]
+                        for u, t in calibration.thresholds.items()
                     },
-                )
+                ),
+                self.config,
             )
-        for u in thresholds:
-            for view in thresholds[u]:
-                for budget in cfg["alarm_budgets"]:
-                    key = str(budget)
-                    if np.isfinite(thresholds[u][view][key]["threshold"]):
-                        continue
-                    donors = [
-                        thresholds[v][view][key]
-                        for v in ready
-                        if np.isfinite(thresholds[v][view][key]["threshold"])
-                    ]
-                    if donors:
-                        thresholds[u][view][key] = dict(
-                            threshold=max((d["threshold"] for d in donors)),
-                            status="borrowed_donor_calibration",
-                            hours=sum((d["hours"] for d in donors)),
-                            donors=ready,
-                        )
+        if reference is model:
+            reference = snapshot_model(model)
+        return self._assemble_state(batch, replace(fitted, reference=reference), calibration)
+
+    def _assemble_state(
+        self, batch: MonthBatch, fitted: FittedDetector, calibration: DetectorCalibration
+    ):
+        cfg, cutoff = self.config, batch.cutoff
+        f = batch.history.features
+        train, val, cal = batch.split.train, batch.split.validation, batch.split.calibration
+        reserved_cal, reserved_val = (
+            batch.split.reserved_calibration,
+            batch.split.reserved_validation,
+        )
+        reserved_kernel, partition_audit = batch.split.reserved_kernel, batch.split.audit
+        admission, vector_missingness = batch.history.admission, batch.history.vector_missingness
+        classical = batch.history.classical
+        previous, original_previous = batch.previous, batch.original_previous
+        mature_end = batch.mature_end
+        times = f.index.get_level_values("time")
+        cal_start = times[cal].min()
+        model, reference = fitted.model, fitted.reference
+        ingested, audit = fitted.ingested, fitted.audit
+        scale, ref_scale = calibration.scale, calibration.reference_scale
+        thresholds, adaptive_thresholds = calibration.thresholds, calibration.adaptive_thresholds
+        groups, event_sensors = calibration.groups, calibration.event_sensors
+        parts, ready = calibration.parts, calibration.ready_units
         audit.update(
             cutoff=str(cutoff),
             calibration_start=str(cal_start),
@@ -256,10 +164,10 @@ class MonthlyTrainer:
             calibration_by_unit=thresholds,
             admission_by_unit=admission,
         )
-        audit["calibration_sensor_diagnostics"] = all_errors.attrs.get(
-            "calibration_sensor_diagnostics", []
-        )
+        audit["calibration_sensor_diagnostics"] = calibration.sensor_diagnostics
         audit["threshold_partitions"] = parts.value_counts().to_dict()
+        if fitted.condition_monitor is not None:
+            audit["condition_monitor"] = fitted.condition_monitor.description()
         if hasattr(model, "aakr_settings"):
             audit["aakr"] = dict(
                 h=model.kernel.h,
@@ -302,6 +210,9 @@ class MonthlyTrainer:
                 event_sensors=event_sensors,
                 audit=dict(audit),
             )
+            from ..models.conditions import snapshot_monitor
+
+            frozen["condition_monitor"] = snapshot_monitor(fitted.condition_monitor)
         return (
             dict(
                 model=model,
@@ -321,60 +232,16 @@ class MonthlyTrainer:
                 groups=groups,
                 event_sensors=event_sensors,
                 audit=audit,
+                condition_monitor=fitted.condition_monitor,
+                reference_condition_monitor=fitted.reference_condition_monitor,
             ),
             audit,
         )
 
-    def _normal_history(self, contexts, spec, cutoff):
-        cfg = self.config
-        fparts, yparts, admission = ({}, {}, {})
-        classical = ModelFactory.classical_kernel(spec["method"], spec["variant"])
-        vector_missingness = []
-        for u in spec["sources"]:
-            c = contexts[u]
-            f, y = dataset(c, spec["variant"], spec["horizon"], cfg, method=spec["method"])
-            mask = healthy(c, cutoff, cfg) & y.notna().mean(axis=1).ge(cfg["minimum_coverage"])
-            past = c["frame"].index < pd.Timestamp(cutoff)
-            required = [
-                name for name, role in c["roles"].items() if role in ("load", "condition", "state")
-            ]
-            admission[u] = dict(
-                source_past_rows=int(past.sum()),
-                operating_rows=int((past & c["eligible"]).sum()),
-                enough_target_rows=int(
-                    (
-                        past & c["eligible"] & y.notna().mean(axis=1).ge(cfg["minimum_coverage"])
-                    ).sum()
-                ),
-                missing_input_rows=int(
-                    (
-                        past
-                        & c["eligible"]
-                        & c["cleaned"][required].notna().mean(axis=1).lt(cfg["minimum_coverage"])
-                    ).sum()
-                ),
-                admitted_normal_rows=int(mask.sum()),
-            )
-            if classical:
-                complete = RelatedKernelModel.complete_vectors(f, y)
-                admission[u].update(
-                    complete_normal_rows=int((mask & complete).sum()),
-                    excluded_incomplete_normal_rows=int((mask & ~complete).sum()),
-                )
-                for kind, values in [("input", RelatedKernelModel._conditions(f)), ("target", y)]:
-                    for sensor, count in values.loc[mask].isna().sum().items():
-                        if count:
-                            vector_missingness.append(
-                                dict(unit=u, sensor=sensor, role=kind, missing_rows=int(count))
-                            )
-                mask &= complete
-            fparts[u], yparts[u] = (f.loc[mask], y.loc[mask])
-        f, y = (_pooled(fparts), _pooled(yparts))
-        return (f, y, admission, vector_missingness, classical)
-
-    def _fit_or_update(
-        self, f, y, train, val, spec, previous, retracted, recalibrate_only, phase, tuning=None
-    ):
+    def _fit_or_update(self, batch: MonthBatch, spec, recalibrate_only, phase) -> FittedDetector:
+        f, y = batch.history.features, batch.history.targets
+        train, val, tuning = batch.split.train, batch.split.validation, batch.split.tuning
+        previous, retracted = batch.previous, batch.retracted
         cfg = self.config
         balanced_rows = self.select_rows
         if previous is None:
@@ -396,8 +263,8 @@ class MonthlyTrainer:
             )
         else:
             model, reference, ingested = (
-                snapshot_model(previous["model"]),
-                snapshot_model(previous["reference"]),
+                previous["model"],
+                previous["reference"],
                 set(previous["ingested"]),
             )
             if not recalibrate_only:
@@ -462,7 +329,7 @@ class MonthlyTrainer:
                         extra["memory_history"] = (f.loc[train], y.loc[train])
                         if tuning is not None and tuning.any():
                             extra["tuning_data"] = (f.loc[tuning], y.loc[tuning])
-                    model, audit = model.candidate(nf, ny, vf, vy, **extra)
+                    model, audit = update_candidate(model, nf, ny, vf, vy, **extra)
                 audit.update(
                     status="updated" if audit["accepted"] else "candidate_rejected",
                     new_rows=len(nf),
@@ -473,4 +340,12 @@ class MonthlyTrainer:
                         if extra.get("memory_history") is not None
                         else nf.index.tolist()
                     )
-        return (model, reference, ingested, audit)
+        return FittedDetector(model, reference, ingested, audit)
+
+
+def train_month(contexts, spec, cutoff, cfg, previous=None, progress=None, recalibrate_only=False):
+    """Standalone monthly entry point, independent of pipeline orchestration."""
+    from ..config.detectors import experiment_config
+
+    cfg = experiment_config(cfg, spec)
+    return MonthlyTrainer(cfg).update(contexts, spec, cutoff, previous, progress, recalibrate_only)

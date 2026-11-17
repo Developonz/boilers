@@ -71,6 +71,8 @@ class AAKR:
         n, p = X.shape
         cols = np.arange(p) if cols is None else np.asarray(cols)
         E = np.full((n, p), np.nan)
+        local_spread = getattr(self, "spread_mode", "statistical") == "local"
+        S = np.full((n, p), np.nan) if local_spread else np.broadcast_to(self.xs, E.shape).copy()
         lin = self.lin.predict(C, B) if getattr(self, "lin", None) is not None else 0.0
         Xn = ((X - lin - self.xm) / self.xs).astype(np.float32)
         A = self._cond(C, B).astype(np.float32)
@@ -87,16 +89,22 @@ class AAKR:
             if distance_offset is not None and distance_columns is None:
                 # Offset is expressed in mean-square-distance units.
                 dc += distance_offset[sl] * max(1, q + self.p)
-            T = (xq[:, None, :] - self.Mx[None]) ** 2
-            V = ~np.isnan(T)
-            T = np.nan_to_num(T, copy=False)
+            if self.mode == "conditions_only":
+                T = V = None
+            else:
+                T = (xq[:, None, :] - self.Mx[None]) ** 2
+                V = ~np.isnan(T)
+                T = np.nan_to_num(T, copy=False)
             local_h = np.asarray(h)[sl, None] if np.ndim(h) else h
             extra = (
                 {"distance_offset": distance_offset[sl]}
                 if distance_offset is not None and distance_columns is not None
                 else {}
             )
-            Eb = self._estimate(xq, dc, T, V, q, cols, local_h, flagged=None, **extra)
+            if local_spread:
+                extra["with_scale"] = True
+            result = self._estimate(xq, dc, T, V, q, cols, local_h, flagged=None, **extra)
+            Eb, Sb = result if local_spread else (result, None)
             if getattr(self, "soft_penalty", False):
                 residual = np.abs(xq - Eb)
                 ratio = residual / self.penalty_threshold
@@ -108,21 +116,27 @@ class AAKR:
                 np.put_along_axis(selected, order[:, :maximum], True, axis=1)
                 penalty = np.where(selected & np.isfinite(penalty), penalty, 1.0)
                 if np.any(penalty < 1):
-                    Eb = self._estimate(
+                    result = self._estimate(
                         xq, dc, T, V, q, cols, local_h, flagged=None, penalties=penalty, **extra
                     )
+                    Eb, Sb = result if local_spread else (result, None)
             if self.robust:
                 F = np.abs(xq - Eb) > self.robust_thr
                 F &= ~np.isnan(xq)
                 if F.any():
-                    Eb2 = self._estimate(xq, dc, T, V, q, cols, local_h, flagged=F, **extra)
-                    Eb = np.where(np.isnan(Eb2), Eb, Eb2)
+                    result = self._estimate(xq, dc, T, V, q, cols, local_h, flagged=F, **extra)
+                    Eb2, Sb2 = result if local_spread else (result, None)
+                    replace = np.isfinite(Eb2)
+                    Eb = np.where(replace, Eb2, Eb)
+                    if local_spread:
+                        Sb = np.where(replace, Sb2, Sb)
             E[sl] = Eb * self.xs + self.xm
+            if local_spread:
+                S[sl] = Sb * self.xs
         E = E + lin
-        S = np.broadcast_to(self.xs, E.shape).copy()
         return (E, S)
 
-    def _combine(self, d2, Mt0, ok, h, xq, cols, flagged):
+    def _combine(self, d2, Mt0, ok, h, xq, cols, flagged, with_scale=False):
         """Ожидания по расстояниям до памяти (строки × память × датчики): ядерное среднее."""
         minimum = d2.min(axis=1, keepdims=True)
         d2 = d2 - np.where(np.isfinite(minimum), minimum, 0)
@@ -130,7 +144,24 @@ class AAKR:
         W = np.exp(-d2 / (width * width))
         num = (W * Mt0[None]).sum(1)
         den = (W * ok[None]).sum(1)
-        return np.where(den > 0, num / np.where(den > 0, den, 1), np.nan)
+        mean = np.where(den > 0, num / np.where(den > 0, den, 1), np.nan)
+        if not with_scale:
+            return mean
+        # Accumulate moments in float64; use the very same final weights as the mean.
+        weights = W.astype(float)
+        values = Mt0.astype(float)
+        mass = (weights * ok[None]).sum(1)
+        precise_mean = (weights * values[None]).sum(1) / np.where(mass > 0, mass, 1)
+        second = (weights * np.square(values)[None]).sum(1)
+        squared_weights = (np.square(weights) * ok[None]).sum(1)
+        return mean, self._spread(precise_mean, second, mass, squared_weights)
+
+    def _spread(self, mean, second, den, squared_weights):
+        safe = np.where(den > 0, den, 1)
+        variance = np.maximum(second / safe - np.square(mean.astype(float)), 0)
+        effective = np.square(den.astype(float)) / np.maximum(squared_weights, 1e-300)
+        valid = (den > 0) & (effective >= getattr(self, "spread_min_effective", 5.0))
+        return np.where(valid, np.sqrt(variance), np.nan)
 
     def _weights(self, dc, ds, cnt, q, h, distance_offset=None):
         d2 = (dc + ds) / np.maximum(q + cnt, 1)
@@ -161,19 +192,48 @@ class AAKR:
         d.pop("_full_factor_cache", None)
         return d
 
-    def _estimate(self, xq, dc, T, V, q, cols, h, flagged, penalties=None, distance_offset=None):
-        nrow, M, p = T.shape
+    def _estimate(
+        self,
+        xq,
+        dc,
+        T,
+        V,
+        q,
+        cols,
+        h,
+        flagged,
+        penalties=None,
+        distance_offset=None,
+        with_scale=False,
+    ):
+        nrow = len(xq)
+        M, p = self.Mx.shape
         Eb = np.full((nrow, self.p), np.nan, dtype=np.float32)
+        Sb = np.full((nrow, self.p), np.nan) if with_scale else None
         Mt = self.Mx[:, cols]
         ok = ~np.isnan(Mt)
         Mt0 = np.where(ok, Mt, 0.0).astype(np.float32)
-        if self.mode == "all":
-            Vf = V if flagged is None else V & ~flagged[:, None, :]
-            if penalties is not None:
-                Vf = Vf * penalties[:, None, :]
-            w = self._weights(dc, (T * Vf).sum(-1), Vf.sum(-1), q, h, distance_offset)
+        if self.mode in ("all", "conditions_only"):
+            if self.mode == "conditions_only":
+                w = self._weights(dc, 0, 0, q, h, distance_offset)
+            else:
+                Vf = V if flagged is None else V & ~flagged[:, None, :]
+                if penalties is not None:
+                    Vf = Vf * penalties[:, None, :]
+                w = self._weights(dc, (T * Vf).sum(-1), Vf.sum(-1), q, h, distance_offset)
             num, den = (w @ Mt0, w @ ok.astype(np.float32))
             Eb[:, cols] = np.where(den > 0, num / np.where(den > 0, den, 1), np.nan)
+            if with_scale:
+                weights, values = w.astype(float), Mt0.astype(float)
+                mass = weights @ ok.astype(float)
+                precise_mean = (weights @ values) / np.where(mass > 0, mass, 1)
+                Sb[:, cols] = self._spread(
+                    precise_mean,
+                    weights @ np.square(values),
+                    mass,
+                    np.square(weights) @ ok.astype(float),
+                )
+                return Eb, Sb
             return Eb
         if self.mode == "all_other":
             Vf = V if flagged is None else V & ~flagged[:, None, :]
@@ -183,7 +243,13 @@ class AAKR:
             d2 = (dc[:, :, None] + ds) / np.maximum(q + cnt, 1)
             if distance_offset is not None:
                 d2 += distance_offset[:, :, None]
-            Eb[:, cols] = self._combine(d2, Mt0, ok, h, xq, cols, flagged)
+            result = self._combine(
+                d2, Mt0, ok, h, xq, cols, flagged, **({"with_scale": True} if with_scale else {})
+            )
+            if with_scale:
+                Eb[:, cols], Sb[:, cols] = result
+                return Eb, Sb
+            Eb[:, cols] = result
             return Eb
         A = self._adj()[:, cols]
         if penalties is not None:
@@ -201,7 +267,7 @@ class AAKR:
             need = flagged.astype(np.float32) @ A > 0
             rows = np.flatnonzero(need.any(axis=1))
             if not len(rows):
-                return Eb
+                return (Eb, Sb) if with_scale else Eb
             DS = np.empty((len(rows), M, len(cols)), np.float32)
             CNT = np.empty_like(DS)
             for r_, b in enumerate(rows):
@@ -210,7 +276,7 @@ class AAKR:
         d2 = (dc[rows][:, :, None] + DS) / np.maximum(q + CNT, 1)
         if distance_offset is not None:
             d2 += distance_offset[rows, :, None]
-        Eb[np.ix_(rows, cols)] = self._combine(
+        result = self._combine(
             d2,
             Mt0,
             ok,
@@ -218,9 +284,16 @@ class AAKR:
             xq[rows],
             cols,
             None if flagged is None else flagged[rows],
+            **({"with_scale": True} if with_scale else {}),
         )
+        if with_scale:
+            Eb[np.ix_(rows, cols)], Sb[np.ix_(rows, cols)] = result
+        else:
+            Eb[np.ix_(rows, cols)] = result
         if flagged is not None:
             keep = np.zeros((nrow, self.p), bool)
             keep[np.ix_(rows, cols)] = need[rows]
             Eb[~keep] = np.nan
-        return Eb
+            if with_scale:
+                Sb[~keep] = np.nan
+        return (Eb, Sb) if with_scale else Eb

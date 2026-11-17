@@ -1,0 +1,13 @@
+﻿unit,season,regime,load_bin,available_rows,rows
+К-1,Зима,off|unknown|load_confirmed,"(139.999, 152.958]",37,5
+К-1,Зима,off|unknown|load_confirmed,"(152.958, 176.994]",67,5
+К-1,Зима,off|unknown|load_confirmed,"(176.994, 194.375]",35,5
+К-1,Зима,off|unknown|load_confirmed,"(194.375, 208.446]",52,5
+К-1,Зима,off|unknown|load_confirmed,"(208.446, 216.723]",37,5
+К-1,Зима,off|unknown|load_confirmed,"(216.723, 220.0]",52,5
+К-1,Зима,on|unknown|load_confirmed,"(139.999, 152.958]",91,5
+К-1,Зима,on|unknown|load_confirmed,"(152.958, 176.994]",61,5
+К-1,Зима,on|unknown|load_confirmed,"(176.994, 194.375]",92,5
+К-1,Зима,on|unknown|load_confirmed,"(194.375, 208.446]",76,5
+К-1,Зима,on|unknown|load_confirmed,"(208.446, 216.723]",90,5
+К-1,Зима,on|unknown|load_confirmed,"(216.723, 220.0]",76,5

@@ -15,6 +15,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
 import lib.reporting.detector_reports as DR
+from lib.alarms.prediction import score_context
 from lib.alarms.scoring import alarm_stream
 from lib.alarms.thresholds import (
     apply_thresholds,
@@ -22,14 +23,12 @@ from lib.alarms.thresholds import (
     fit_thresholds,
     threshold_series,
 )
-from lib.config import load
+from lib.config import experiments, load
 from lib.inference.runtime import Model
 from lib.models import NormalModel
 from lib.preprocessing.catalog import load_sources
 from lib.reporting.live import LiveTrainingReport
 from lib.training.pipeline import calibration_errors, run, update_at
-from lib.training.scoring import score_context
-from lib.training.specifications import experiments
 from test_direct_risk import context
 from test_runtime_performance import fixture
 
@@ -243,9 +242,8 @@ class ThresholdPolicyTests(unittest.TestCase):
                     "fit_initial",
                     side_effect=AssertionError("Regressor refit forbidden"),
                 ),
-                patch.object(
-                    NormalModel,
-                    "candidate",
+                patch(
+                    "lib.training.trainer.update_candidate",
                     side_effect=AssertionError("Regressor continuation forbidden"),
                 ),
                 patch(

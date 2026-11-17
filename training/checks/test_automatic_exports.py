@@ -126,6 +126,16 @@ class AutomaticExportTests(unittest.TestCase):
                         experiment=self.detail,
                     )
 
+    def test_dashboard_loads_shared_classifier_with_same_probabilities(self):
+        sys.path.insert(0, str(ROOT.parent / "backend"))
+        from classifier_service import _load as dashboard_load
+
+        folder = self.fit_folder / "model"
+        at = self.context["frame"].index[2200]
+        expected = _load(folder).predict(self.context["frame"], "К-1", at)[0].loc[at, "score"]
+        actual = dashboard_load(folder).predict(self.context["frame"], "К-1", at)[0].loc[at, "score"]
+        self.assertAlmostEqual(expected, actual, places=12)
+
     def test_invalid_checkpoint_container_is_a_cache_miss(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

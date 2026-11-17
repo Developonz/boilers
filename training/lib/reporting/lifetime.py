@@ -257,6 +257,18 @@ def _plot(part, unit, target, regressor=None, landmark_hours=6):
 
 
 def render_lifetime(output, regressor=None, **legacy):
+    from ..performance import PerformanceRecorder
+    from .performance import performance_report
+
+    with PerformanceRecorder(Path(output) / "notebook_report").measure(
+        "Графики результатов", "reporting"
+    ):
+        result = _render_lifetime(output, regressor, **legacy)
+    performance_report(output)
+    return result
+
+
+def _render_lifetime(output, regressor=None, **legacy):
     """Can run after kernel restart/interruption: no fitting, no source telemetry."""
     root = Path(output)
     if legacy:

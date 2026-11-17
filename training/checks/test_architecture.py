@@ -36,7 +36,7 @@ class ArchitectureTests(unittest.TestCase):
     def test_export_cannot_recursively_copy_its_own_sources(self):
         from uuid import uuid4
 
-        from lib.inference.runtime import export
+        from lib.artifacts.detector_bundle import export
         from lib.paths import PACKAGE_ROOT
 
         target = PACKAGE_ROOT / ("invalid_export_" + uuid4().hex)
@@ -106,10 +106,9 @@ class ArchitectureTests(unittest.TestCase):
         from contextlib import redirect_stdout
 
         import pandas as pd
-        from lib.config import load
+        from lib.config import experiments, load
         from lib.inference.loader import load_detector
         from lib.training.pipeline import run
-        from lib.training.specifications import experiments
         from test_runtime_performance import fixture
 
         with (
@@ -135,8 +134,7 @@ class ArchitectureTests(unittest.TestCase):
             self.assertEqual(load_detector(models.iloc[0].model_dir).spec["method"], "custom")
 
     def test_correction_links_can_be_selected_directly_and_invalid_combinations_rejected(self):
-        from lib.config import load
-        from lib.training.specifications import experiments
+        from lib.config import experiments, load
 
         cfg = load(
             overrides={
@@ -152,8 +150,7 @@ class ArchitectureTests(unittest.TestCase):
             ModelFactory.register("../bad", lambda spec, cfg: None)
 
     def test_builtin_experiment_matrix_remains_85_cases(self):
-        from lib.config import load
-        from lib.training.specifications import experiments
+        from lib.config import experiments, load
 
         cfg = load(
             overrides={

@@ -1,14 +1,15 @@
 """Experiments for sensor-window risk classification."""
 
 import gc
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
 from .cache import cached_direct_labels, load_experiment_features
+from .evaluation import direct_report_summary
 from .folds import adaptive_direct_fold, rolling_direct_folds, rolling_policy
 from .options import direct_options
-from .reporting import direct_report_summary
 from .storage import _experiment_json
 from .training import direct_fit
 
@@ -25,6 +26,11 @@ def experiment_families(contexts, cfg, methods):
                 members = [u for u in units if u in contexts]
                 if not members:
                     continue
+                missing = set(units) - set(contexts)
+                if missing:
+                    raise ValueError(
+                        "Группа " + group + ": не загружены котлы " + str(sorted(missing))
+                    )
                 if len(members) == 1 and "unit" in methods:
                     continue
                 families.append(dict(method="group", name=group, units=members))
@@ -111,6 +117,42 @@ def select_validation_variants(index, root=None):
     return result
 
 
+@dataclass
+class DirectSuiteResults:
+    root: Path
+    records: list = field(default_factory=list)
+    metrics: list = field(default_factory=list)
+    audits: list = field(default_factory=list)
+    plans: dict = field(default_factory=dict)
+
+    def save(self):
+        root = self.root
+        records, metrics, audits = self.records, self.metrics, self.audits
+        pd.DataFrame(records).to_csv(
+            root / "experiment_index.csv", index=False, encoding="utf-8-sig"
+        )
+        (
+            pd.concat(metrics, ignore_index=True)
+            if metrics
+            else pd.DataFrame(
+                columns=[
+                    "method",
+                    "name",
+                    "variant",
+                    "horizon_hours",
+                    "fold",
+                    "unit",
+                    "decision",
+                    "rows",
+                ]
+            )
+        ).to_csv(root / "fold_metrics.csv", index=False, encoding="utf-8-sig")
+        if audits:
+            pd.DataFrame(audits).drop_duplicates(["unit", "horizon_hours"]).to_csv(
+                root / "label_audit.csv", index=False, encoding="utf-8-sig"
+            )
+
+
 class DirectExperimentSuite:
     """Sequence disk-backed unit/group experiments without retaining all feature matrices."""
 
@@ -151,7 +193,6 @@ class DirectExperimentSuite:
         max_mb=2048,
         progress=print,
     ):
-        """Only one active feature matrix, horizon label frame, and fitted model in RAM."""
         cfg, options = (self.config, self.options)
         from .export import ensure_preparation
 
@@ -195,249 +236,280 @@ class DirectExperimentSuite:
             raise ValueError(
                 "Проверьте HORIZONS: уникальные положительные горизонты больше min_lead_hours."
             )
-        records = []
-        metrics = []
-        audits = []
-        plans = {}
-
-        def save():
-            pd.DataFrame(records).to_csv(
-                root / "experiment_index.csv", index=False, encoding="utf-8-sig"
-            )
-            (
-                pd.concat(metrics, ignore_index=True)
-                if metrics
-                else pd.DataFrame(
-                    columns=[
-                        "method",
-                        "name",
-                        "variant",
-                        "horizon_hours",
-                        "fold",
-                        "unit",
-                        "decision",
-                        "rows",
-                    ]
-                )
-            ).to_csv(root / "fold_metrics.csv", index=False, encoding="utf-8-sig")
-            if audits:
-                pd.DataFrame(audits).drop_duplicates(["unit", "horizon_hours"]).to_csv(
-                    root / "label_audit.csv", index=False, encoding="utf-8-sig"
-                )
-
+        results = DirectSuiteResults(root)
         for family in families:
             for variant in dict.fromkeys(variants):
-                progress(
-                    f"{family['method']} · {family['name']} · {variant}: загрузка одной матрицы"
+                self._run_variant(
+                    contexts,
+                    entries,
+                    family,
+                    variant,
+                    horizons,
+                    folds,
+                    rolling,
+                    max_mb,
+                    progress,
+                    results,
                 )
-                try:
-                    x, schema, mb = load_experiment_features(
-                        entries, family["units"], variant, max_mb
-                    )
-                except ValueError as exc:
-                    records.append(
-                        dict(
-                            **{k: v for k, v in family.items() if k != "units"},
-                            variant=variant,
-                            status="feature_error",
-                            reason=str(exc),
-                        )
-                    )
-                    save()
-                    continue
-                progress(
-                    f"Активная матрица: {x.shape}; {mb:.1f} МБ (без суммирования горизонтов/моделей)"
-                )
-                for horizon in horizons:
-                    base = direct_options(
-                        {**options, "horizon_hours": horizon, "allow_single_class_evaluation": True}
-                    )
-                    parts = {}
-                    for unit in family["units"]:
-                        progress(
-                            f"{unit}: метки горизонта {horizon} ч (кешируются отдельно от признаков)"
-                        )
-                        parts[unit], audit = cached_direct_labels(
-                            contexts[unit], entries[unit], cfg, base
-                        )
-                        audits.append(audit)
-                    meta = (
-                        pd.concat(parts, names=["unit", "time"])
-                        .swaplevel()
-                        .sort_index(kind="stable")
-                        .reindex(x.index)
-                    )
-                    meta.index.names = ["time", "unit"]
-                    del parts
-                    experiment = f"{family['method']}__{family['name']}__{variant}__{horizon}h"
-                    for nominal in folds:
-                        plan_key = (family["method"], family["name"], horizon, nominal["fold"])
-                        if plan_key not in plans:
-                            plans[plan_key] = adaptive_direct_fold(meta, base, nominal, rolling)
-                        fold = plans[plan_key]
-                        folder = root / "experiments_v3" / experiment / fold["fold"]
-                        folder.mkdir(parents=True, exist_ok=True)
-                        detail = dict(
-                            method=family["method"],
-                            name=family["name"],
-                            units=family["units"],
-                            variant=variant,
-                            horizon_hours=horizon,
-                            fold=fold["fold"],
-                            train_end=fold["train_end"],
-                            validation_end=fold["validation_end"],
-                            test_end=fold["test_end"],
-                        )
-                        record = dict(
-                            **{k: v for k, v in detail.items() if k != "units"},
-                            experiment=experiment,
-                            folder=str(folder.resolve()),
-                            matrix_mb=mb,
-                            **{k: v for k, v in fold.items() if k not in detail},
-                        )
-                        progress(experiment + " · " + fold["fold"])
-                        opts = direct_options(
-                            {
-                                **base,
-                                **{k: fold[k] for k in ("train_end", "validation_end", "test_end")},
-                            }
-                        )
-                        t = meta.index.get_level_values("time")
-                        if not (
-                            meta.eligible
-                            & (t >= pd.Timestamp(fold["validation_end"]))
-                            & (t < pd.Timestamp(fold["test_end"]))
-                        ).any():
-                            records.append(
-                                dict(
-                                    **record,
-                                    status="no_test_observations",
-                                    reason="Нет рабочих измерений в этом периоде.",
-                                )
-                            )
-                            save()
-                            continue
-                        if fold["split_status"] == "insufficient_past_events":
-                            records.append(
-                                dict(
-                                    **record,
-                                    status="insufficient_past_events",
-                                    reason=fold["split_reason"],
-                                )
-                            )
-                            save()
-                            continue
-                        try:
-                            package, _, _, _ = direct_fit(
-                                x,
-                                meta,
-                                schema,
-                                opts,
-                                folder,
-                                verbose=100,
-                                contexts={u: contexts[u] for u in family["units"]},
-                                cfg=cfg,
-                                readiness=rolling_policy(rolling),
-                                experiment=detail,
-                            )
-                            record.update(
-                                model_dir=package.get("deployment", {}).get("model_dir"),
-                                export_status=package.get("deployment", {}).get("status"),
-                            )
-                            summary = direct_report_summary(
-                                package, {u: contexts[u] for u in family["units"]}, experiment
-                            )
-                            for key in (
-                                "method",
-                                "name",
-                                "variant",
-                                "horizon_hours",
-                                "fold",
-                                "train_end",
-                                "validation_end",
-                                "test_end",
-                            ):
-                                summary[key] = detail[key]
-                            summary.to_csv(
-                                folder / "test_summary_by_boiler.csv",
-                                index=False,
-                                encoding="utf-8-sig",
-                            )
-                            metrics.append(summary)
-                            selection = package["validation_selection"]
-                            actual = package["split_summary"].set_index("partition")
-                            for partition in ("train", "validation"):
-                                record[partition + "_rows"] = int(actual.loc[partition, "rows"])
-                                record[partition + "_positive"] = int(
-                                    actual.loc[partition, "positive"]
-                                )
-                                record[partition + "_negative"] = int(
-                                    actual.loc[partition, "negative"]
-                                )
-                                record[partition + "_events"] = int(
-                                    actual.loc[partition, "positive_events"]
-                                )
-                            record["validation_negative_groups"] = int(
-                                actual.loc["validation", "negative_groups"]
-                            )
-                            tested = (
-                                package["split_summary"]
-                                .loc[lambda d: d.partition.eq("test")]
-                                .iloc[0]
-                            )
-                            records.append(
-                                dict(
-                                    **record,
-                                    status="complete",
-                                    features=len(package["columns"]),
-                                    trees=package["model"].tree_count_,
-                                    validation_average_precision=selection["average_precision"],
-                                    validation_index_hash=selection["index_hash"],
-                                    test_rows=int(tested.rows),
-                                    test_positive=int(tested.positive),
-                                    test_negative=int(tested.negative),
-                                    test_events=int(tested.positive_events),
-                                    test_status="evaluated"
-                                    if package["predictions"].evaluation_eligible.any()
-                                    else "no_known_test_outcomes",
-                                    reason="",
-                                )
-                            )
-                            del package, summary
-                            gc.collect()
-                        except ValueError as exc:
-                            records.append(
-                                dict(
-                                    **record, status="insufficient_or_invalid_data", reason=str(exc)
-                                )
-                            )
-                            progress("Пропуск с явной причиной: " + str(exc))
-                        except Exception as exc:
-                            import traceback
-
-                            (folder / "error.txt").write_text(
-                                traceback.format_exc(), encoding="utf-8"
-                            )
-                            records.append(
-                                dict(
-                                    **record,
-                                    status="failed",
-                                    reason=type(exc).__name__ + ": " + str(exc),
-                                )
-                            )
-                            progress(
-                                "Ошибка эксперимента: "
-                                + str(exc)
-                                + ". Остальные модели продолжаются."
-                            )
-                        save()
-                    del meta
-                    gc.collect()
-                del x, schema
-                gc.collect()
-        save()
-        select_validation_variants(pd.DataFrame(records), root)
+        results.save()
+        select_validation_variants(pd.DataFrame(results.records), root)
         return (
-            pd.DataFrame(records),
-            pd.concat(metrics, ignore_index=True) if metrics else pd.DataFrame(),
+            pd.DataFrame(results.records),
+            pd.concat(results.metrics, ignore_index=True) if results.metrics else pd.DataFrame(),
         )
+
+    def _run_variant(
+        self,
+        contexts,
+        entries,
+        family,
+        variant,
+        horizons,
+        folds,
+        rolling,
+        max_mb,
+        progress,
+        results,
+    ):
+        options = self.options
+        progress(f"{family['method']} · {family['name']} · {variant}: загрузка одной матрицы")
+        try:
+            x, schema, mb = load_experiment_features(entries, family["units"], variant, max_mb)
+        except ValueError as exc:
+            results.records.append(
+                dict(
+                    **{k: v for k, v in family.items() if k != "units"},
+                    variant=variant,
+                    status="feature_error",
+                    reason=str(exc),
+                )
+            )
+            results.save()
+            return
+        progress(f"Активная матрица: {x.shape}; {mb:.1f} МБ (без суммирования горизонтов/моделей)")
+        for horizon in horizons:
+            base = direct_options(
+                {**options, "horizon_hours": horizon, "allow_single_class_evaluation": True}
+            )
+            try:
+                meta = self._labels(contexts, entries, family, base, x.index, progress, results)
+            except (ValueError, KeyError) as exc:
+                results.records.append(
+                    dict(
+                        method=family["method"],
+                        name=family["name"],
+                        variant=variant,
+                        horizon_hours=horizon,
+                        status="label_error",
+                        reason=str(exc),
+                    )
+                )
+                results.save()
+                progress("Не удалось подготовить разметку всей группы: " + str(exc))
+                continue
+            experiment = f"{family['method']}__{family['name']}__{variant}__{horizon}h"
+            for nominal in folds:
+                self._run_fold(
+                    contexts,
+                    family,
+                    variant,
+                    horizon,
+                    nominal,
+                    rolling,
+                    base,
+                    experiment,
+                    x,
+                    schema,
+                    mb,
+                    meta,
+                    progress,
+                    results,
+                )
+            del meta
+            gc.collect()
+        del x, schema
+        gc.collect()
+
+    def _labels(self, contexts, entries, family, base, index, progress, results):
+        cfg, horizon = self.config, base["horizon_hours"]
+        parts = {}
+        for unit in family["units"]:
+            progress(f"{unit}: метки горизонта {horizon} ч (кешируются отдельно от признаков)")
+            parts[unit], audit = cached_direct_labels(contexts[unit], entries[unit], cfg, base)
+            results.audits.append(audit)
+        meta = (
+            pd.concat(parts, names=["unit", "time"])
+            .swaplevel()
+            .sort_index(kind="stable")
+            .reindex(index)
+        )
+        meta.index.names = ["time", "unit"]
+        del parts
+        return meta
+
+    def _run_fold(
+        self,
+        contexts,
+        family,
+        variant,
+        horizon,
+        nominal,
+        rolling,
+        base,
+        experiment,
+        x,
+        schema,
+        mb,
+        meta,
+        progress,
+        results,
+    ):
+        cfg, root = self.config, results.root
+        plan_key = (family["method"], family["name"], horizon, nominal["fold"])
+        if plan_key not in results.plans:
+            results.plans[plan_key] = adaptive_direct_fold(meta, base, nominal, rolling)
+        fold = results.plans[plan_key]
+        folder = root / "experiments_v3" / experiment / fold["fold"]
+        folder.mkdir(parents=True, exist_ok=True)
+        detail = dict(
+            method=family["method"],
+            name=family["name"],
+            units=family["units"],
+            variant=variant,
+            horizon_hours=horizon,
+            fold=fold["fold"],
+            train_end=fold["train_end"],
+            validation_end=fold["validation_end"],
+            test_end=fold["test_end"],
+        )
+        record = dict(
+            **{k: v for k, v in detail.items() if k != "units"},
+            experiment=experiment,
+            folder=str(folder.resolve()),
+            matrix_mb=mb,
+            **{k: v for k, v in fold.items() if k not in detail},
+        )
+        progress(experiment + " · " + fold["fold"])
+        opts = direct_options(
+            {
+                **base,
+                **{k: fold[k] for k in ("train_end", "validation_end", "test_end")},
+            }
+        )
+        t = meta.index.get_level_values("time")
+        if not (
+            meta.eligible
+            & (t >= pd.Timestamp(fold["validation_end"]))
+            & (t < pd.Timestamp(fold["test_end"]))
+        ).any():
+            results.records.append(
+                dict(
+                    **record,
+                    status="no_test_observations",
+                    reason="Нет рабочих измерений в этом периоде.",
+                )
+            )
+            results.save()
+            return
+        if fold["split_status"] == "insufficient_past_events":
+            results.records.append(
+                dict(
+                    **record,
+                    status="insufficient_past_events",
+                    reason=fold["split_reason"],
+                )
+            )
+            results.save()
+            return
+        try:
+            package, _, _, _ = direct_fit(
+                x,
+                meta,
+                schema,
+                opts,
+                folder,
+                verbose=100,
+                contexts={u: contexts[u] for u in family["units"]},
+                cfg=cfg,
+                readiness=rolling_policy(rolling),
+                experiment=detail,
+            )
+            summary = self._record_package(
+                package, contexts, family, experiment, detail, record, folder, results
+            )
+            del package, summary
+            gc.collect()
+        except ValueError as exc:
+            results.records.append(
+                dict(**record, status="insufficient_or_invalid_data", reason=str(exc))
+            )
+            progress("Пропуск с явной причиной: " + str(exc))
+        except Exception as exc:
+            import traceback
+
+            (folder / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
+            results.records.append(
+                dict(
+                    **record,
+                    status="failed",
+                    reason=type(exc).__name__ + ": " + str(exc),
+                )
+            )
+            progress("Ошибка эксперимента: " + str(exc) + ". Остальные модели продолжаются.")
+        results.save()
+
+    def _record_package(
+        self, package, contexts, family, experiment, detail, record, folder, results
+    ):
+        record.update(
+            model_dir=package.get("deployment", {}).get("model_dir"),
+            export_status=package.get("deployment", {}).get("status"),
+        )
+        summary = direct_report_summary(
+            package, {u: contexts[u] for u in family["units"]}, experiment
+        )
+        for key in (
+            "method",
+            "name",
+            "variant",
+            "horizon_hours",
+            "fold",
+            "train_end",
+            "validation_end",
+            "test_end",
+        ):
+            summary[key] = detail[key]
+        summary.to_csv(
+            folder / "test_summary_by_boiler.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        results.metrics.append(summary)
+        selection = package["validation_selection"]
+        actual = package["split_summary"].set_index("partition")
+        for partition in ("train", "validation"):
+            record[partition + "_rows"] = int(actual.loc[partition, "rows"])
+            record[partition + "_positive"] = int(actual.loc[partition, "positive"])
+            record[partition + "_negative"] = int(actual.loc[partition, "negative"])
+            record[partition + "_events"] = int(actual.loc[partition, "positive_events"])
+        record["validation_negative_groups"] = int(actual.loc["validation", "negative_groups"])
+        tested = package["split_summary"].loc[lambda d: d.partition.eq("test")].iloc[0]
+        results.records.append(
+            dict(
+                **record,
+                status="complete",
+                features=len(package["columns"]),
+                trees=package["model"].tree_count_,
+                validation_average_precision=selection["average_precision"],
+                validation_index_hash=selection["index_hash"],
+                test_rows=int(tested.rows),
+                test_positive=int(tested.positive),
+                test_negative=int(tested.negative),
+                test_events=int(tested.positive_events),
+                test_status="evaluated"
+                if package["predictions"].evaluation_eligible.any()
+                else "no_known_test_outcomes",
+                reason="",
+            )
+        )
+        return summary

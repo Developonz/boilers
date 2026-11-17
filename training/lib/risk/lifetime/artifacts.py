@@ -142,6 +142,9 @@ def load(folder=None):
                 if p.is_file()
             }
             (folder / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            from ...artifacts.shared_runtime import compact_export
+
+            compact_export(folder)
             if not export_ready(folder, token):
                 raise ValueError("Не удалось проверить полный пакет времени до аварии")
             publish_export(folder, target, consume_source=True)

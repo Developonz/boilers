@@ -6,12 +6,66 @@ import importlib
 import importlib.abc
 import importlib.util
 import json
+import os
+import re
 import sys
+import zipfile
 from pathlib import Path
 from threading import RLock
 from types import MappingProxyType
 
 _PROTOCOL = "boiler-source-snapshot-1"
+
+
+def runtime_reference(root, manifest=None):
+    """Resolve an immutable shared runtime without extracting or importing it."""
+    root = Path(root).resolve()
+    reference = root / "runtime_ref.json"
+    if not reference.exists():
+        return None, {}
+    manifest = manifest or json.loads((root / "manifest.json").read_bytes())
+    content = reference.read_bytes()
+    if hashlib.sha256(content).hexdigest() != manifest.get("runtime_ref.json"):
+        raise ValueError("Export file changed: runtime_ref.json")
+    ref = json.loads(content)
+    identity, files = ref.get("sha256"), ref.get("files")
+    if ref.get("format") != "boiler-shared-runtime-1" or not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity):
+        raise ValueError("Invalid shared runtime reference")
+    if not isinstance(files, list) or not files or len(set(files)) != len(files):
+        raise ValueError("Invalid shared runtime file list")
+    for name in files:
+        if (not isinstance(name, str) or name not in manifest
+                or name.split("/")[0] not in {"lib", "runtime"}
+                or ".." in name.split("/") or "\\" in name
+                or Path(name).suffix not in {".py", ".json"}):
+            raise ValueError("Invalid shared runtime member: " + str(name))
+    stores = []
+    configured = os.getenv("BOILER_RUNTIME_DIR", "").strip()
+    if configured:
+        stores.append(Path(configured).resolve())
+    stores.extend(parent / "runtimes" for parent in (root, *root.parents))
+    for store in stores:
+        archive = store / identity / "runtime.zip"
+        if archive.is_file():
+            return archive, dict.fromkeys(files)
+    raise FileNotFoundError("Не найден общий runtime " + identity + "; перенесите папку runtimes рядом с моделями или задайте BOILER_RUNTIME_DIR")
+
+
+def physical_files(folder):
+    """Actual package dependencies for cache invalidation, including its archive."""
+    root = Path(folder).resolve()
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    archive, shared = runtime_reference(root, manifest)
+    files = [root / "manifest.json"]
+    for name in manifest:
+        path = (root / name).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("Invalid export path: " + name)
+        if name not in shared:
+            files.append(path)
+    if archive:
+        files.append(archive)
+    return files
 
 
 class BundleChangedError(RuntimeError):
@@ -46,17 +100,27 @@ def read_bundle(folder, required=(), *, capture=False):
         raise ValueError("Export manifest must list its files")
     if not set(required).issubset(manifest):
         raise ValueError("Incomplete export: " + ", ".join(sorted(set(required) - set(manifest))))
+    archive, shared = runtime_reference(root, manifest)
+    archived = {}
+    if archive:
+        if file_digest(archive) != archive.parent.name:
+            raise ValueError("Shared runtime checksum mismatch: " + str(archive))
+        with zipfile.ZipFile(archive) as source:
+            if len(source.namelist()) != len(shared) or set(source.namelist()) != set(shared):
+                raise ValueError("Shared runtime members do not match the package")
+            archived = {name: source.read(name) for name in shared}
     resources = {}
     for name, checksum in manifest.items():
         if not isinstance(name, str) or not isinstance(checksum, str):
             raise ValueError("Invalid export manifest entry")
         path = (root / name).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
+        if not path.is_relative_to(root) or (name not in shared and not path.is_file()):
             raise ValueError("Invalid export path: " + name)
-        if capture and path.suffix in (".py", ".json"):
-            content = path.read_bytes()
+        if name in shared or (capture and path.suffix in (".py", ".json")):
+            content = archived[name] if name in shared else path.read_bytes()
             digest = hashlib.sha256(content).hexdigest()
-            resources[name.replace("\\", "/")] = content
+            if capture:
+                resources[name.replace("\\", "/")] = content
         else:
             digest = file_digest(path)
         if digest != checksum:
@@ -82,6 +146,8 @@ def detector_files(config, manifest):
     }
     if config.get("aakr_contract") == 1:
         required.update({"aakr.json", "aakr_memory.csv", "aakr_bandwidth.csv"})
+    if config.get("condition_monitor_contract") in (1, 2):
+        required.add("condition_monitor.json")
     if "lib/inference/runtime.py" in manifest:
         required.update(
             {

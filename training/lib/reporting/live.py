@@ -115,9 +115,9 @@ class Panel:
             ]
             from sklearn.metrics import precision_recall_fscore_support, roc_auc_score
 
+            from ..alarms.evaluation import hourly_examples
             from ..alarms.scoring import evaluate
             from ..alarms.thresholds import split_view, view_title
-            from .detector_reports import hourly_examples
 
             metrics = []
             start = options["start"] or self.report.cfg["first_test"]

@@ -5,9 +5,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import comparison_options, load
+from ..config import detector_config as configure
 from ..preprocessing.catalog import load_sources
 from ..training.pipeline import run
-from ..training.profile import configure
 from .journal_comparison import TITLES, assert_comparable
 
 

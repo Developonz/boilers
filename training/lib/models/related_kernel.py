@@ -99,6 +99,9 @@ class RelatedKernelModel(KernelPredictor):
                 },
                 index=features.index,
             ).to_dict("records")
+            if getattr(self, "uses_local_spread", False):
+                for row in median.attrs["aakr_support"]:
+                    row["aakr_local_scale_coverage"] = 0.0
         if complete.any():
             m, s = super().expected(
                 self._conditions(features.loc[complete]), actual.loc[complete], **kwargs

@@ -1,0 +1,4 @@
+﻿target,input,input_count,includes_self,source,estimator
+temperature,"все проверяемые датчики, включая сам датчик",3,True,classical_all,AAKR
+pressure,"все проверяемые датчики, включая сам датчик",3,True,classical_all,AAKR
+constant_contact,"все проверяемые датчики, включая сам датчик",3,True,classical_all,AAKR

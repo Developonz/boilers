@@ -22,12 +22,4 @@ class NormalPredictor(Protocol):
 
     def errors(self, features: pd.DataFrame, actual: pd.DataFrame) -> pd.DataFrame: ...
 
-    def candidate(
-        self,
-        features: pd.DataFrame,
-        targets: pd.DataFrame,
-        validation_f: pd.DataFrame | None,
-        validation_y: pd.DataFrame | None,
-    ) -> tuple["NormalPredictor", dict[str, Any]]: ...
-
     def tree_counts(self) -> dict[str, int]: ...

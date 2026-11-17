@@ -8,8 +8,9 @@ import numpy as np
 import pandas as pd
 
 from ..constants import ST_NODATA, STATE_COL, TIME_COL
+from .contracts import validate_prepared_unit
 from .grid import normalize_grid
-from .history import healthy
+from .policy import SourcePreparationPolicy
 from .rules import read_rules
 from .schema import SensorSchema
 from .tables import TableReader
@@ -88,6 +89,7 @@ def prepared_sources_valid(contexts, cfg):
     try:
         signature = _preparation_signature(cfg)
         for unit, context in contexts.items():
+            validate_prepared_unit(context, require_source=True)
             if not required.issubset(context):
                 return False
             if context["unit"] != unit:
@@ -105,63 +107,12 @@ def prepared_sources_valid(contexts, cfg):
     return True
 
 
-def audit_unit(context, cfg, dest):
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    dest.mkdir(parents=True, exist_ok=True)
-    c = context
-    c["audit"].to_csv(dest / "sensor_audit.csv", index=False, encoding="utf-8-sig")
-    c["events"].to_csv(dest / "events_to_review.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame(c["regime_spec"]["audit"]).to_csv(
-        dest / "motor_current_audit.csv", index=False, encoding="utf-8-sig"
-    )
-    c["regime"].assign(
-        eligible=c["eligible"], healthy=healthy(c, cfg["first_test"], cfg)
-    ).to_parquet(dest / "regimes.parquet")
-    c["quality"].to_parquet(dest / "quality.parquet")
-    sensor = c["frame"][c["targets"]].agg(["count", "nunique", "min", "max"]).T
-    sensor["missing_fraction"] = c["frame"][c["targets"]].isna().mean()
-    sensor.to_csv(dest / "sensor_statistics.csv", encoding="utf-8-sig")
-    step_h = float(pd.Timedelta(cfg["step"]) / pd.Timedelta("1h"))
-    audit = dict(
-        unit=c["unit"],
-        source=c["path"],
-        rows=len(c["frame"]),
-        raw_rows=c["raw_rows"],
-        invalid_timestamps=c["invalid_timestamps"],
-        duplicate_timestamps=c["duplicate_timestamps"],
-        load=c["load"],
-        threshold=c["threshold"],
-        threshold_source=c["threshold_source"],
-        threshold_history_end=str(c["preparation_reference_end"]),
-        load_current_conflicts=int(c["regime"]["evidence_conflict"].sum()),
-        modes_hours={
-            str(k): float(v * step_h) for k, v in c["regime"]["mode"].value_counts().items()
-        },
-        work_label_but_stopped=int(
-            (c["frame"]["Состояние"].eq("Работа") & c["regime"]["mode"].eq("стоит")).sum()
-        ),
-        load_unknown=int(c["regime"]["mode"].eq("неизвестно").sum()),
-        label_status="repair reasons and correctness require human review",
-    )
-    (dest / "audit.json").write_text(
-        json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    from ..reporting.plots import plot_preparation
-
-    fig = plot_preparation(c)
-    fig.savefig(dest / "load_and_modes.png", dpi=130)
-    plt.close(fig)
-
-
 class SourceCatalog:
     def __init__(self, config):
         self.config = config
         self.schema = SensorSchema(config["sensor_file"])
         self.tables = TableReader()
+        self.policy = SourcePreparationPolicy(config)
 
     def load(self, output=None, strict=True):
         cfg = self.config
@@ -194,20 +145,7 @@ class SourceCatalog:
                 raw = self.tables.read(str(path))
                 if TIME_COL not in raw:
                     raise ValueError(f"Missing {TIME_COL}")
-                if "journal_comparison" in cfg or "detector_policy" in cfg:
-                    from ..events.journal import ANOMALY, STATE, anomalies, crop_source, options
-
-                    policy = options(cfg)
-                    raw = crop_source(raw, cfg)
-                    if any(
-                        (
-                            r["role"] != "exclude" and str(r["original"]).startswith("Ж_")
-                            for r in roles[unit]
-                        )
-                    ):
-                        raise ValueError(
-                            "Journal annotations cannot be predictor features or targets"
-                        )
+                raw = self.policy.crop(raw, roles[unit])
                 numeric_original = set(
                     (
                         r["original"]
@@ -234,44 +172,14 @@ class SourceCatalog:
                     mapped = pd.concat(
                         [mapped, pd.DataFrame(additions, index=mapped.index)], axis=1
                     )
-                comparison_exclusions = []
-                preparation_cfg = cfg
-                if "journal_comparison" in cfg or "detector_policy" in cfg:
-                    if policy["use_journal"]:
-                        if STATE not in grid or ANOMALY not in grid:
-                            raise ValueError("New dataset requires " + STATE + " and " + ANOMALY)
-                        mapped = pd.concat([mapped, grid[[STATE, ANOMALY]]], axis=1)
-                        anomalies(mapped)
-                    reference = pd.Timestamp(cfg["first_test"])
-                    if policy["allow_small_samples"]:
-                        load_name = next((c for c, r in channel_roles.items() if r == "load"))
-                        observed = mapped.index[
-                            mapped[load_name].gt(0) & mapped["Состояние"].eq("Работа")
-                        ]
-                        if len(observed) and (not (observed < reference).any()):
-                            reference = observed[0] + pd.DateOffset(
-                                months=policy["minimum_history_months"]
-                            )
-                            preparation_cfg = {**cfg, "first_test": str(reference)}
-                    if policy["drop_empty_initial"]:
-                        initial = mapped.loc[mapped.index < reference]
-                        comparison_exclusions = [
-                            c for c in channel_roles if not initial[c].notna().any()
-                        ]
-                        if any((channel_roles[c] == "load" for c in comparison_exclusions)):
-                            raise ValueError("Load has no observations before first_test")
-                        mapped = mapped.drop(columns=comparison_exclusions)
-                        channel_roles = {
-                            c: r for c, r in channel_roles.items() if c not in comparison_exclusions
-                        }
-                        declared_units = {
-                            c: v for c, v in declared_units.items() if c in channel_roles
-                        }
-                        aliases = {c: v for c, v in aliases.items() if v in channel_roles}
-                        roles[unit] = [
-                            dict(r, role="exclude") if r["key"] in comparison_exclusions else r
-                            for r in roles[unit]
-                        ]
+                selection = self.policy.apply(
+                    mapped, grid, channel_roles, declared_units, aliases, roles[unit]
+                )
+                mapped, channel_roles = selection.frame, selection.roles
+                declared_units, aliases = selection.units, selection.aliases
+                roles[unit] = selection.source_roles
+                comparison_exclusions = selection.exclusions
+                preparation_cfg = selection.preparation_config
                 load_cols = [c for c, r in channel_roles.items() if r == "load"]
                 if len(load_cols) != 1:
                     raise ValueError("Load channel missing or ambiguous")
@@ -284,7 +192,18 @@ class SourceCatalog:
                     **source_audit,
                     original_roles=roles[unit],
                 )
-                if "journal_comparison" in cfg or "detector_policy" in cfg:
+                load_row = next(row for row in roles[unit] if row["role"] == "load")
+                if load_row.get("sources"):
+                    from .schema import canonical_name
+
+                    source_rows = [next(row for row in roles[unit]
+                                        if row["original"] == original)
+                                   for original in load_row["sources"]]
+                    component_keys = [canonical_name(row["key"], unit) for row in source_rows]
+                    inverse = {key: original for original, key in aliases.items()}
+                    c["load_definition"] = dict(column=c["load"], sources=component_keys,
+                                                raw_sources=[inverse[key] for key in component_keys])
+                if self.policy.enabled:
                     c["comparison_exclusions"] = comparison_exclusions
                 if stamp != _source_stamp(path) or preparation_signature != _preparation_signature(
                     cfg
@@ -293,8 +212,10 @@ class SourceCatalog:
                         "Источник или правила изменились во время подготовки; повторите аудит"
                     )
                 c.update(_source_stamp=stamp, _preparation_signature=preparation_signature)
-                contexts[unit] = c
+                contexts[unit] = validate_prepared_unit(c, require_source=True)
                 if output:
+                    from ..reporting.source_audit import audit_unit
+
                     audit_unit(c, cfg, Path(output) / unit)
             except (ValueError, KeyError) as exc:
                 issues.append(dict(unit=unit, problem=str(exc), path=str(path.resolve())))

@@ -27,6 +27,7 @@ def family_key(spec):
         spec["horizon"],
         spec["scenario"],
         tuple(spec["sources"]) if spec["scenario"] == "transfer" else (),
+        tuple(sorted(spec.get("aakr_policy", {}).items())),
     )
 
 

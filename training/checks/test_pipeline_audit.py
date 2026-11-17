@@ -146,10 +146,12 @@ class PipelineAuditTests(unittest.TestCase):
             cfg = load(overrides={**fixture(tmp), "threshold_policy": dict(methods=["global"])})
             contexts, _ = load_sources(cfg)
             spec = next(pipeline.experiments(cfg))
-            original = pipeline.calibration_errors
+            from lib.models import calibration
+
+            original = calibration.fit_residual_calibration
             with (
                 numerical_threads(1),
-                patch.object(pipeline, "calibration_errors", wraps=original) as prediction,
+                patch.object(calibration, "fit_residual_calibration", wraps=original) as prediction,
             ):
                 state, audit = pipeline.update_at(contexts, spec, pd.Timestamp("2024-04-01"), cfg)
             self.assertIsNotNone(state, audit)
@@ -158,7 +160,7 @@ class PipelineAuditTests(unittest.TestCase):
             self.assertIsNot(state["model"], state["reference"])
             with (
                 patch.object(
-                    pipeline,
+                    __import__("lib.models.sampling", fromlist=["balanced_rows"]),
                     "balanced_rows",
                     side_effect=AssertionError("No sampling during recalibration"),
                 ),
@@ -202,7 +204,9 @@ class PipelineAuditTests(unittest.TestCase):
             pd.DataFrame([{"head": "risk_168h", "precision": 0.5}]).to_csv(
                 panel.directory / "risk_metrics.csv", index=False
             )
-            with patch.object(DR, "hourly_examples", wraps=DR.hourly_examples) as examples:
+            with patch(
+                "lib.alarms.evaluation.hourly_examples", wraps=DR.hourly_examples
+            ) as examples:
                 report.month(
                     "experiment",
                     spec,
@@ -273,7 +277,7 @@ class PipelineAuditTests(unittest.TestCase):
             self.assertEqual(ast.unparse(arguments["contexts"]), "CONTEXTS")
 
     def test_vectorized_weekly_interval_matches_original_sampling(self):
-        from lib.reporting.comparison import _weekly_rate_interval
+        from lib.training.comparison import _weekly_rate_interval
 
         blocks = pd.DataFrame({"notification": [0, 1, 4, 3, 0], "valid": [168, 130, 160, 140, 80]})
         rng = np.random.default_rng(42)
@@ -289,7 +293,7 @@ class PipelineAuditTests(unittest.TestCase):
         )
 
     def test_comparison_ignores_failed_and_unselected_old_outputs(self):
-        from lib.reporting.comparison import common_comparison
+        from lib.training.comparison import common_comparison
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -311,9 +315,9 @@ class PipelineAuditTests(unittest.TestCase):
             self.assertTrue(result.empty)
 
     def test_detector_matrix_initial_fit_calibration_and_score(self):
+        from lib.config import experiments
         from lib.threads import numerical_threads
         from lib.training.pipeline import score_month, update_at
-        from lib.training.specifications import experiments
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load(

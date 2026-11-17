@@ -4,12 +4,14 @@ import hashlib
 import importlib.metadata
 import json
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from ..artifacts.serialization import load_artifact
+from ..artifacts.training_cache import CacheIdentity, TrainingCache
+from ..performance import PerformanceRecorder
 from .export import ensure_classifier_export
 from .features import direct_native
 from .metrics import direct_metrics
@@ -34,6 +36,21 @@ def direct_fit(
     return DirectRiskClassifier(options).fit(
         features, meta, schema, folder, verbose, contexts, cfg, readiness, experiment
     )
+
+
+@dataclass(frozen=True)
+class DirectTrainingBatch:
+    masks: dict
+    partitions: pd.DataFrame
+    boundaries: dict
+    positions: np.ndarray
+    weights: object
+    balance: pd.DataFrame
+    train: pd.DataFrame
+    columns: list
+    dropped: list
+    categorical: list
+    frozen_preparation: dict | None
 
 
 class DirectRiskClassifier:
@@ -72,13 +89,40 @@ class DirectRiskClassifier:
         readiness=None,
         experiment=None,
     ):
-        options = self.options
-        from catboost import CatBoostClassifier, Pool
-
-        from ..threads import numerical_threads
-
+        """Prepare past-only samples, restore/fit, calibrate, publish, then evaluate."""
         folder = Path(folder)
+        cache = TrainingCache(folder / "classifier.joblib").path
         folder.mkdir(parents=True, exist_ok=True)
+        self.performance = PerformanceRecorder(folder)
+        with self.performance.measure("Подготовка классификатора", "preparation"):
+            batch = self.prepare(features, meta, schema, contexts, cfg, readiness)
+            token = self._fingerprint(features, meta, batch, contexts, cfg)
+        with self.performance.measure("Восстановление классификатора", "preparation"):
+            package = self._restore(cache, batch, schema, token)
+        if package is None:
+            with self.performance.measure("Обучение классификатора", "training"):
+                package = self._fit_model(features, meta, schema, batch, folder, token, verbose)
+            # Keep fitted state even if threshold selection is interrupted.
+            with self.performance.measure("Checkpoint классификатора", "export"):
+                save_classifier_package(package, cache)
+        if "thresholds" not in package or "validation_predictions" not in package:
+            with self.performance.measure("Калибровка классификатора", "calibration"):
+                self._calibrate(package, features, meta, batch, cfg, contexts)
+            with self.performance.measure("Checkpoint порогов", "export"):
+                save_classifier_package(package, cache)
+        with self.performance.measure("Публикация классификатора", "export"):
+            self._publish(package, folder, experiment)
+        if all(k in package for k in ("metrics", "predictions", "importance")):
+            print("Модель и проверка восстановлены: данные и настройки совпадают.", flush=True)
+            with self.performance.measure("Восстановление отчётов классификатора", "reporting"):
+                _direct_save_reports(package, folder)
+            return self._remember(package, batch.masks, batch.partitions, batch.balance)
+        return self._evaluate(
+            package, features, meta, batch.masks, batch.partitions, batch.balance, folder
+        )
+
+    def prepare(self, features, meta, schema, contexts=None, cfg=None, readiness=None):
+        options = self.options
         masks, partitions, boundaries = direct_split(meta, options)
         if readiness:
             tr = partitions.loc[partitions.partition.eq("train")].iloc[0]
@@ -107,6 +151,23 @@ class DirectRiskClassifier:
             from .export import freeze_preparation
 
             frozen_preparation = freeze_preparation(contexts, cfg)
+        return DirectTrainingBatch(
+            masks,
+            partitions,
+            boundaries,
+            positions,
+            weights,
+            balance,
+            train,
+            columns,
+            dropped,
+            categorical,
+            frozen_preparation,
+        )
+
+    def _fingerprint(self, features, meta, batch, contexts, cfg):
+        options, boundaries = self.options, batch.boundaries
+        frozen_preparation = batch.frozen_preparation
         signature = hashlib.sha256(
             json.dumps(
                 dict(
@@ -131,57 +192,37 @@ class DirectRiskClassifier:
         )
         for frame in (features, meta):
             signature.update(pd.util.hash_pandas_object(frame, index=True).to_numpy().tobytes())
-        token = signature.hexdigest()
-        cache = folder / "classifier.joblib"
-        if options["restore"] and cache.exists():
-            try:
-                cached = load_artifact(cache)
-            except Exception:
-                cached = {}
-            if not isinstance(cached, dict):
-                cached = {}
+        return signature.hexdigest()
+
+    def _restore(self, cache, batch, schema, token):
+        options, columns, categorical = self.options, batch.columns, batch.categorical
+        restored = TrainingCache(cache).read(
+            enabled=options["restore"],
+            identity=CacheIdentity(token),
+            required=("model", "columns", "categorical", "schema", "validation_scores"),
+        )
+        if restored.package is not None:
+            cached = restored.package
             compatible_schema = (
                 list(cached.get("columns", [])) == columns
                 and list(cached.get("categorical", [])) == categorical
                 and isinstance(cached.get("schema"), pd.DataFrame)
                 and cached["schema"].equals(schema)
             )
-            if (
-                compatible_schema
-                and cached.get("fingerprint") == token
-                and all(
-                    (
-                        k in cached
-                        for k in (
-                            "model",
-                            "columns",
-                            "categorical",
-                            "thresholds",
-                            "validation_scores",
-                        )
-                    )
-                )
-            ):
-                old_deployment = cached.get("deployment")
-                old_experiment = cached.get("experiment")
-                if experiment is not None:
-                    cached["experiment"] = dict(experiment)
-                ensure_classifier_export(cached, folder)
-                if old_deployment != cached.get("deployment") or old_experiment != cached.get(
-                    "experiment"
-                ):
-                    save_classifier_package(cached, cache)
-                if all((k in cached for k in ("metrics", "predictions", "importance"))):
-                    print(
-                        "Модель и проверка восстановлены: данные и настройки совпадают.", flush=True
-                    )
-                    _direct_save_reports(cached, folder)
-                    return self._remember(cached, masks, partitions, balance)
-                print(
-                    "Восстановлены обученная модель и пороги; досчитываются только результаты проверки.",
-                    flush=True,
-                )
-                return self._evaluate(cached, features, meta, masks, partitions, balance, folder)
+            if compatible_schema:
+                return cached
+        return None
+
+    def _fit_model(self, features, meta, schema, batch, folder, token, verbose):
+        from catboost import CatBoostClassifier, Pool
+
+        from ..threads import numerical_threads
+
+        options, masks, boundaries = self.options, batch.masks, batch.boundaries
+        train, positions, weights = batch.train, batch.positions, batch.weights
+        columns, categorical, dropped = batch.columns, batch.categorical, batch.dropped
+        partitions, balance = batch.partitions, batch.balance
+        frozen_preparation = batch.frozen_preparation
         validation = features.loc[masks["validation"]]
         model = CatBoostClassifier(
             iterations=int(options["iterations"]),
@@ -218,9 +259,6 @@ class DirectRiskClassifier:
         validation_scores = model.predict_proba(validation_pool, thread_count=options["threads"])[
             :, 1
         ]
-        threshold, threshold_table, threshold_status = direct_threshold(
-            meta.loc[masks["validation"], "label"].astype(int), validation_scores, options
-        )
         model.save_model(str(folder / "classifier.cbm"))
         package = dict(
             model=model,
@@ -230,8 +268,6 @@ class DirectRiskClassifier:
             feature_contract="telemetry_only_v1",
             schema=schema,
             boundaries=boundaries,
-            threshold=threshold,
-            threshold_status=threshold_status,
             dropped_columns=dropped,
             fingerprint=token,
             weights_revision=uuid.uuid4().hex,
@@ -243,11 +279,24 @@ class DirectRiskClassifier:
             train_prevalence=float(meta.loc[masks["train"], "label"].mean()),
             split_summary=partitions,
             balance_summary=balance,
-            threshold_table=threshold_table,
             validation_scores=validation_scores,
         )
         if frozen_preparation is not None:
             package["deployment_preparation"] = frozen_preparation
+        return package
+
+    def _calibrate(self, package, features, meta, batch, cfg, contexts):
+        from catboost import Pool
+
+        options, masks, boundaries = self.options, batch.masks, batch.boundaries
+        model, validation_scores = package["model"], package["validation_scores"]
+        columns, categorical = batch.columns, batch.categorical
+        threshold, threshold_table, threshold_status = direct_threshold(
+            meta.loc[masks["validation"], "label"].astype(int), validation_scores, options
+        )
+        package.update(
+            threshold=threshold, threshold_status=threshold_status, threshold_table=threshold_table
+        )
         from sklearn.metrics import average_precision_score
 
         val_y = meta.loc[masks["validation"], "label"].astype(int)
@@ -296,13 +345,18 @@ class DirectRiskClassifier:
                 boundaries["validation_end"],
             )
         package["thresholds"], _ = direct_thresholds(package)
+        return package
+
+    def _publish(self, package, folder, experiment):
+        previous = package.get("deployment"), package.get("experiment")
         if experiment is not None:
             package["experiment"] = dict(experiment)
-        save_classifier_package(package, cache)
         ensure_classifier_export(package, folder)
-        return self._evaluate(package, features, meta, masks, partitions, balance, folder)
+        if previous != (package.get("deployment"), package.get("experiment")):
+            save_classifier_package(package, folder / "classifier.joblib")
 
     def _evaluate(self, package, features, meta, masks, partitions, balance, folder):
+        profiler = getattr(self, "performance", None) or PerformanceRecorder(folder)
         options = self.options
         model = package["model"]
         columns, categorical = (package["columns"], package["categorical"])
@@ -313,66 +367,75 @@ class DirectRiskClassifier:
         cache = folder / "classifier.joblib"
         from catboost import Pool
 
-        inference = meta.eligible & (times >= pd.Timestamp(boundaries["validation_end"]))
-        if options["test_end"]:
-            inference &= times < pd.Timestamp(options["test_end"])
-        test_scores = (
-            model.predict_proba(
-                Pool(
-                    direct_native(features.loc[inference], columns, categorical),
-                    cat_features=categorical,
+        with profiler.measure("Прогнозы классификатора", "prediction"):
+            inference = meta.eligible & (times >= pd.Timestamp(boundaries["validation_end"]))
+            if options["test_end"]:
+                inference &= times < pd.Timestamp(options["test_end"])
+            test_scores = (
+                model.predict_proba(
+                    Pool(
+                        direct_native(features.loc[inference], columns, categorical),
+                        cat_features=categorical,
+                    ),
+                    thread_count=options["threads"],
+                )[:, 1]
+                if inference.any()
+                else np.array([])
+            )
+            predictions = meta.loc[inference].copy()
+            predictions["score"] = test_scores
+            predictions["prediction_05"] = test_scores >= 0.5
+            predictions["prediction_tuned"] = (
+                test_scores >= threshold if np.isfinite(threshold) else pd.NA
+            )
+            predictions["tuned_threshold_available"] = bool(np.isfinite(threshold))
+            predictions["evaluation_eligible"] = (
+                masks["test"].reindex(predictions.index).fillna(False)
+            )
+            predictions["model_available_at"] = pd.Timestamp(package["available_at"])
+        with profiler.measure("Метрики и отчёты классификатора", "reporting"):
+            rows = []
+            for name, labels, scores in [
+                ("validation", meta.loc[masks["validation"], "label"], validation_scores),
+                (
+                    "test",
+                    predictions.loc[predictions.evaluation_eligible, "label"],
+                    predictions.loc[predictions.evaluation_eligible, "score"],
                 ),
-                thread_count=options["threads"],
-            )[:, 1]
-            if inference.any()
-            else np.array([])
-        )
-        predictions = meta.loc[inference].copy()
-        predictions["score"] = test_scores
-        predictions["prediction_05"] = test_scores >= 0.5
-        predictions["prediction_tuned"] = (
-            test_scores >= threshold if np.isfinite(threshold) else pd.NA
-        )
-        predictions["tuned_threshold_available"] = bool(np.isfinite(threshold))
-        predictions["evaluation_eligible"] = masks["test"].reindex(predictions.index).fillna(False)
-        predictions["model_available_at"] = pd.Timestamp(package["available_at"])
-        rows = []
-        for name, labels, scores in [
-            ("validation", meta.loc[masks["validation"], "label"], validation_scores),
-            (
-                "test",
-                predictions.loc[predictions.evaluation_eligible, "label"],
-                predictions.loc[predictions.evaluation_eligible, "score"],
-            ),
-        ]:
-            for label, rule in package["thresholds"].items():
+            ]:
+                for label, rule in package["thresholds"].items():
+                    rows.append(
+                        dict(
+                            partition=name,
+                            decision=label,
+                            **direct_metrics(labels, scores, rule["threshold"]),
+                        )
+                    )
+            tested = predictions.loc[predictions.evaluation_eligible]
+            for name, values in [
+                ("constant_train_prevalence", np.full(len(tested), package["train_prevalence"])),
+                (
+                    "random_uniform_guess",
+                    np.random.default_rng(options["seed"]).random(len(tested)),
+                ),
+                ("always_alarm", np.ones(len(tested))),
+            ]:
                 rows.append(
                     dict(
-                        partition=name,
-                        decision=label,
-                        **direct_metrics(labels, scores, rule["threshold"]),
+                        partition="test", decision=name, **direct_metrics(tested.label, values, 0.5)
                     )
                 )
-        tested = predictions.loc[predictions.evaluation_eligible]
-        for name, values in [
-            ("constant_train_prevalence", np.full(len(tested), package["train_prevalence"])),
-            ("random_uniform_guess", np.random.default_rng(options["seed"]).random(len(tested))),
-            ("always_alarm", np.ones(len(tested))),
-        ]:
-            rows.append(
-                dict(partition="test", decision=name, **direct_metrics(tested.label, values, 0.5))
+            package.update(
+                predictions=predictions,
+                metrics=pd.DataFrame(rows),
+                importance=pd.DataFrame(
+                    dict(
+                        feature=columns,
+                        importance=model.get_feature_importance(thread_count=options["threads"]),
+                    )
+                ).sort_values("importance", ascending=False),
+                learning_curve=model.get_evals_result(),
             )
-        package.update(
-            predictions=predictions,
-            metrics=pd.DataFrame(rows),
-            importance=pd.DataFrame(
-                dict(
-                    feature=columns,
-                    importance=model.get_feature_importance(thread_count=options["threads"]),
-                )
-            ).sort_values("importance", ascending=False),
-            learning_curve=model.get_evals_result(),
-        )
-        save_classifier_package(package, cache)
-        _direct_save_reports(package, folder)
+            save_classifier_package(package, cache)
+            _direct_save_reports(package, folder)
         return self._remember(package, masks, partitions, balance)

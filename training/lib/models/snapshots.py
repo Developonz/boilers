@@ -31,7 +31,10 @@ def snapshot_model(model):
         elif isinstance(value, (list, tuple)):
             for child in value:
                 preserve(child)
-        elif isinstance(value, (NormalModel, RelatedModel, AnalogCorrection)):
+        elif isinstance(value, (NormalModel, RelatedModel, AnalogCorrection)) or (
+            callable(getattr(value, "tree_counts", None))
+            and isinstance(getattr(value, "cfg", None), dict)
+        ):
             preserve(vars(value))
 
     preserve(model)

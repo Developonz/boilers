@@ -20,13 +20,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
 from lib.alarms.scoring import alarm_stream, evaluate, view_policy
 from lib.alarms.thresholds import split_view
-from lib.config import load
-from lib.inference.runtime import Model, export
+from lib.artifacts.detector_bundle import export
+from lib.config import experiments, load
+from lib.inference.runtime import Model
 from lib.preprocessing.catalog import load_sources
+from lib.preprocessing.datasets import align_contexts, transfer_preparation
 from lib.threads import numerical_threads
-from lib.training.datasets import align_contexts, transfer_preparation
 from lib.training.pipeline import score_month, update_at
-from lib.training.specifications import experiments
 from test_runtime_performance import fixture
 
 

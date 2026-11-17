@@ -609,7 +609,7 @@ class AlarmThresholdCalibrator:
         cfg = self.config
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        from ..reporting.progress import current_progress
+        from ..progress import current_progress
         from ..threads import numerical_threads
 
         o = options(cfg)

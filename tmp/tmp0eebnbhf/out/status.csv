@@ -1,0 +1,7 @@
+﻿experiment,unit,status,cutoff,model_status
+test__local__К-1__AAKR__conditions__0,К-1,running,2024-04-01 00:00:00,updated
+test__local__К-1__AAKR__conditions_neighbors__0,К-1,planned,,
+test__local__К-1__AAKR__related__0,К-1,planned,,
+test__local__К-1__AAKRRobust__conditions__0,К-1,planned,,
+test__local__К-1__AAKRRobust__conditions_neighbors__0,К-1,planned,,
+test__local__К-1__AAKRRobust__related__0,К-1,planned,,

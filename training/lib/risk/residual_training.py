@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from ..preprocessing.encoding import FrozenEncoder
-from ..reporting.progress import phase
+from ..progress import phase
 
 CONTRACT = 3
 

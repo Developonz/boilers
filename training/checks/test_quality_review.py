@@ -19,13 +19,13 @@ from lib.alarms.scoring import score_views
 from lib.config import load
 from lib.inference.runtime import Model
 from lib.preprocessing.catalog import load_sources
+from lib.preprocessing.datasets import transfer_preparation
 from lib.preprocessing.encoding import FrozenEncoder
 from lib.preprocessing.evidence import evidence_features, fit_evidence
 from lib.preprocessing.grid import normalize_grid
 from lib.preprocessing.regimes import regimes
 from lib.preprocessing.unit import prepare_unit
 from lib.risk.residual_training import CONTRACT, train_classifier
-from lib.training.datasets import transfer_preparation
 from lib.training.partitioning import partition_history
 from lib.training.pipeline import run
 from test_runtime_performance import fixture
@@ -355,9 +355,9 @@ class QualityReviewTests(unittest.TestCase):
         self.assertEqual(label.duration_hours.iloc[0], 20.0)
 
     def test_retracted_normal_is_removed_by_a_visible_rebuild(self):
+        from lib.alarms.prediction import score_context
+        from lib.config import experiments
         from lib.training.pipeline import update_at
-        from lib.training.scoring import score_context
-        from lib.training.specifications import experiments
 
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             cfg = fixture(tmp)
@@ -560,8 +560,9 @@ class QualityReviewTests(unittest.TestCase):
                     "fit_initial",
                     side_effect=AssertionError("unnecessary initial fit"),
                 ),
-                patch.object(
-                    NormalModel, "candidate", side_effect=AssertionError("unnecessary update")
+                patch(
+                    "lib.training.trainer.update_candidate",
+                    side_effect=AssertionError("unnecessary update"),
                 ),
             ):
                 result = run(cfg)

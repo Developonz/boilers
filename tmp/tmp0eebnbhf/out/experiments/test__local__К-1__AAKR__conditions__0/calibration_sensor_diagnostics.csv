@@ -1,0 +1,3 @@
+﻿month,unit,sensor,observed,median_absolute_error,median_spread,constant_baseline_error,skill_vs_constant,status
+2024-03-01 00:00:00,К-1,temperature,336,0.13053852169207403,0.2395843376396805,8.20173157957646,0.9840840290339257,constant_or_predictable
+2024-03-01 00:00:00,К-1,pressure,336,0.0665686699149397,0.0973538101887078,1.37949428180651,0.9517441494373104,constant_or_predictable

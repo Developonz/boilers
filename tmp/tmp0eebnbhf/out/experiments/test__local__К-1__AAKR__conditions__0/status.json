@@ -1,0 +1,9 @@
+[
+  {
+    "experiment": "test__local__К-1__AAKR__conditions__0",
+    "unit": "К-1",
+    "status": "running",
+    "cutoff": "2024-04-01 00:00:00",
+    "model_status": "updated"
+  }
+]

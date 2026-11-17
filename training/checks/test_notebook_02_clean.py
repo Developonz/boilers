@@ -14,15 +14,15 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
 import lib.reporting.detectors as C
+from lib.alarms.prediction import score_context
+from lib.config import detector_config as configure
+from lib.config import experiments
 from lib.events.journal import background_mask, options
 from lib.models import NormalModel, RelatedKernelModel
 from lib.preprocessing.catalog import load_sources, prepared_sources_valid
 from lib.preprocessing.history import healthy
 from lib.threads import numerical_threads
 from lib.training.pipeline import run, update_at
-from lib.training.profile import configure
-from lib.training.scoring import score_context
-from lib.training.specifications import experiments
 from test_aakr_journal import paired_sources
 from test_runtime_performance import fixture
 

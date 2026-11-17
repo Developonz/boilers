@@ -13,15 +13,22 @@ class LinearStats:
         self.ridge = ridge
 
     def update(self, features, y):
-        for j in range(y.shape[1]):
-            good = np.isfinite(y[:, j]) & np.isfinite(features).all(axis=1)
+        finite = np.isfinite(y) & np.isfinite(features).all(axis=1)[:, None]
+        masks, inverse = np.unique(np.packbits(finite.T, axis=1), axis=0, return_inverse=True)
+        for group in range(len(masks)):
+            cols = np.flatnonzero(inverse == group)
+            good = finite[:, cols[0]]
             x = features[good]
-            self.xx[j] += x.T @ x
-            self.xy[:, j] += x.T @ y[good, j]
-            self.count[j] += int(good.sum())
+            self.xx[cols] += x.T @ x
+            self.xy[:, cols] += x.T @ y[np.ix_(good, cols)]
+            self.count[cols] += int(good.sum())
         reg = np.eye(features.shape[1]) * self.ridge
         reg[0, 0] = 1e-09
-        self.beta = np.column_stack(
-            [np.linalg.solve(self.xx[j] + reg, self.xy[:, j]) for j in range(y.shape[1])]
-        )
+        self.beta = np.empty_like(self.xy)
+        # Targets with identical accumulated histories share one factorization.
+        groups = {}
+        for j, matrix in enumerate(self.xx):
+            groups.setdefault(matrix.tobytes(), []).append(j)
+        for cols in groups.values():
+            self.beta[:, cols] = np.linalg.solve(self.xx[cols[0]] + reg, self.xy[:, cols])
         return self.beta

@@ -6,9 +6,9 @@ from pathlib import Path
 
 def save_classifier_package(package, path):
     """Keep the previous recoverable model until its replacement is complete."""
-    from ..artifacts.storage import atomic_dump
+    from ..artifacts.training_cache import TrainingCache
 
-    atomic_dump(package, path)
+    TrainingCache(path).save(package)
 
 
 def _direct_save_reports(package, folder):

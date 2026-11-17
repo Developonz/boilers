@@ -13,11 +13,10 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
-from lib.config import load
+from lib.config import experiments, load
 from lib.inference.runtime import Model
 from lib.models import RelatedKernelModel, snapshot_model
 from lib.training.pipeline import run
-from lib.training.specifications import experiments
 from test_runtime_performance import fixture
 from test_target_training import sample
 

@@ -42,7 +42,9 @@ def labels(frame, policy):
     out = pd.DataFrame({"unit": np.asarray(units), "season": season}, index=ix)
     cols = [c for c in regime_columns(frame, policy) if c in frame]
     out["regime"] = (
-        frame[cols].astype("string").fillna("__MISSING__").agg("|".join, axis=1) if cols else "all"
+        ["|".join(row) for row in frame[cols].astype("string").fillna("__MISSING__").to_numpy()]
+        if cols
+        else "all"
     )
     load = frame.attrs.get("load_column")
     out["load_bin"] = "all"
@@ -56,8 +58,11 @@ def labels(frame, policy):
 
 
 def _allocate(groups, budget):
-    counts = np.array([len(g) for g in groups])
-    quotas = np.zeros(len(groups), dtype=int)
+    return _equal_quotas(np.array([len(g) for g in groups]), budget)
+
+
+def _equal_quotas(counts, budget):
+    quotas = np.zeros(len(counts), dtype=int)
     while quotas.sum() < min(budget, counts.sum()):
         active = np.flatnonzero(quotas < counts)
         quotas[active[: budget - int(quotas.sum())]] += 1
@@ -92,32 +97,38 @@ def _representatives(frame, positions, count, policy, targets=None):
     numeric = numeric.replace([np.inf, -np.inf], np.nan)
     if numeric.empty:
         return np.r_[pool[np.linspace(0, len(pool) - 1, remaining).astype(int)], recent]
-    med = numeric.median()
-    scale = (numeric.quantile(0.75) - numeric.quantile(0.25)).replace(0, 1).fillna(1)
+    quantiles = numeric.quantile([0.25, 0.5, 0.75])
+    med = quantiles.loc[0.5]
+    scale = (quantiles.loc[0.75] - quantiles.loc[0.25]).replace(0, 1).fillna(1)
     x = numeric.sub(med).div(scale).fillna(0).clip(-10, 10).to_numpy(float)
     # Every channel contributes, including those beyond the first 32 columns.
     if x.shape[1] > 32:
-        projection = np.random.default_rng(42).normal(size=(x.shape[1], 32)) / np.sqrt(32)
+        projection = np.random.default_rng(policy.get("memory_seed", 42)).normal(
+            size=(x.shape[1], 32)
+        ) / np.sqrt(32)
         x = x @ projection
     chosen = [0]
     distance = np.square(x - x[0]).mean(axis=1)
+    temporal = np.abs(pool - pool[0])
     distance[0] = -1
     while len(chosen) < remaining:
         ties = np.flatnonzero(np.isclose(distance, distance.max(), rtol=1e-10, atol=1e-12))
         # Constant conditions need temporal coverage, not an oldest-row prefix.
-        temporal = np.abs(pool[ties, None] - pool[np.asarray(chosen)][None, :]).min(axis=1)
-        j = int(ties[np.argmax(temporal)])
+        j = int(ties[np.argmax(temporal[ties])])
         chosen.append(j)
         distance = np.minimum(distance, np.square(x - x[j]).mean(axis=1))
+        temporal = np.minimum(temporal, np.abs(pool - pool[j]))
         distance[chosen] = -1
     return np.r_[pool[chosen], recent]
 
 
-def select_memory(frame, policy, targets=None):
+def select_memory(frame, policy, targets=None, *, strata=None):
+    if policy.get("memory_selection", "diverse") == "representative":
+        return _representative_memory(frame, policy, strata=strata)
     budget = policy["memory_rows"]
     if len(frame) <= budget:
         return np.arange(len(frame))
-    strata = labels(frame, policy).reset_index(drop=True)
+    strata = labels(frame, policy).reset_index(drop=True) if strata is None else strata
     units = [np.asarray(ix) for ix in strata.groupby("unit", sort=True).indices.values()]
     if len(units) > budget:
         raise ValueError("AAKR memory cannot represent every selected unit; increase memory_rows")
@@ -145,6 +156,99 @@ def select_memory(frame, policy, targets=None):
             for rows, quota in zip(groups, _allocate(groups, season_quota)):
                 if quota:
                     selected.extend(_representatives(frame, rows, quota, policy, targets))
+    return np.sort(np.asarray(selected, dtype=int))
+
+
+def _proportional_quotas(capacities, budget, weights=None):
+    """Capped largest-remainder allocation; never exceed the available examples."""
+    capacities = np.asarray(capacities, dtype=int)
+    weights = capacities.astype(float) if weights is None else np.asarray(weights, dtype=float)
+    quotas = np.zeros(len(capacities), dtype=int)
+    remaining = min(int(budget), int(capacities.sum()))
+    while remaining:
+        active = np.flatnonzero(quotas < capacities)
+        mass = weights[active]
+        ideal = remaining * mass / mass.sum()
+        take = np.minimum(np.floor(ideal).astype(int), capacities[active] - quotas[active])
+        if not take.any():
+            order = np.argsort(-ideal, kind="stable")
+            take[order[:remaining]] = 1
+        quotas[active] += take
+        remaining -= int(take.sum())
+    return quotas
+
+
+def _representative_memory(frame, policy, *, strata=None):
+    """Sample normal occupancy, reserving a bounded budget for rare physical cells.
+
+    Outputs never enter selection. Within each unit/cell/calendar block retain
+    one random real hour, then sample without replacement. This preserves normal
+    variability instead of maximizing output extremes. A block limits adjacent
+    copies; it does not claim statistical independence of the selected hours.
+    """
+    if not len(frame):
+        return np.empty(0, dtype=int)
+    strata = labels(frame, policy).reset_index(drop=True) if strata is None else strata
+    units = [np.asarray(ix) for ix in strata.groupby("unit", sort=True).indices.values()]
+    budget = policy["memory_rows"]
+    if len(units) > budget:
+        raise ValueError("AAKR memory cannot represent every selected unit; increase memory_rows")
+    blocks = (
+        times(frame).as_unit("ns").asi8 // pd.Timedelta(hours=policy["memory_block_hours"]).value
+    )
+    rng = np.random.default_rng(policy["memory_seed"])
+    candidates, occupancy = [], []
+    for unit_rows in units:
+        groups = strata.loc[unit_rows].groupby(["season", "regime", "load_bin"], sort=True)
+        cells, counts = [], []
+        for positions in groups.groups.values():
+            positions = np.asarray(positions, dtype=int)
+            # Randomize ties before grouping so selected values are not always
+            # the first/last hour (which would bias ramps and switching periods).
+            shuffled = rng.permutation(positions)
+            _, first = np.unique(blocks[shuffled], return_index=True)
+            cells.append(shuffled[first])
+            counts.append(len(positions))
+        # Equal-frequency cells must not win scarce slots merely because their
+        # textual state names or season labels sort before the others.
+        order = rng.permutation(len(cells))
+        candidates.append([cells[i] for i in order])
+        occupancy.append(np.asarray(counts)[order])
+    # Thinning stable modes leaves fewer candidates per real hour than rapidly
+    # switching rare modes. Do not fill that deficit with rare modes: reduce the
+    # effective budget to the largest feasible occupancy-proportional sample.
+    unit_capacities = np.array(
+        [
+            min(
+                sum(map(len, cells)),
+                max(
+                    1,
+                    int(
+                        np.floor(
+                            weights.sum() * np.min(np.array(list(map(len, cells))) / weights) + 1e-9
+                        )
+                    ),
+                ),
+            )
+            for cells, weights in zip(candidates, occupancy)
+        ]
+    )
+    unit_quotas = _equal_quotas(unit_capacities, budget)
+    selected = []
+    for cells, weights, quota in zip(candidates, occupancy, unit_quotas):
+        capacity = np.array(list(map(len, cells)))
+        reserve = min(int(quota), int(np.ceil(quota * policy["memory_coverage_fraction"])))
+        coverage = _proportional_quotas(
+            np.minimum(
+                capacity, policy.get("memory_coverage_cap", policy.get("memory_min_per_regime", 5))
+            ),
+            reserve,
+        )
+        proportional = _proportional_quotas(
+            capacity - coverage, int(quota - coverage.sum()), weights
+        )
+        for cell, amount in zip(cells, coverage + proportional):
+            selected.extend(rng.choice(cell, size=int(amount), replace=False))
     return np.sort(np.asarray(selected, dtype=int))
 
 

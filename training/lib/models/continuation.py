@@ -22,7 +22,7 @@ def fit_continued(estimator, features, targets, previous=None, **kwargs):
                 params.pop(key, None)
             params["bootstrap_type"] = "No"
             replacement = type(estimator)(**params)
-            from ..reporting.progress import current_progress
+            from ..progress import current_progress
 
             progress = current_progress()
             if progress:

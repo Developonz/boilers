@@ -27,6 +27,9 @@ def sensor_scale(errors):
 def score_views(errors, scale, cfg, groups=None, event_sensors=(), event_changes=None):
     """Only target columns with real estimates take part in numerator AND denominator."""
     groups = groups or {}
+    # Pandas deep-copies attrs on column selection/rolling operations. Hundreds
+    # of diagnostic dictionaries belong to the report, not every score series.
+    errors = pd.DataFrame(errors, copy=False)
     normalized = errors.div(scale.reindex(errors.columns), axis=1)
     rare = [c for c in event_sensors if c in normalized]
     continuous = normalized.drop(columns=rare)

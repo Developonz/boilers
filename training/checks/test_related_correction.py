@@ -16,6 +16,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
 from catboost import CatBoost
+from lib.config import experiments
 from lib.inference.runtime import Model
 from lib.models import (
     CORRECTION_BASES,
@@ -27,7 +28,7 @@ from lib.models import (
 from lib.preprocessing.catalog import load_sources
 from lib.reporting.importance import regressor_importance
 from lib.training.pipeline import calibration_errors, run
-from lib.training.specifications import experiments
+from lib.training.updates import update_candidate
 from test_runtime_performance import fixture
 from test_target_training import sample
 
@@ -218,8 +219,8 @@ class RelatedCorrectionTests(unittest.TestCase):
         with patch.object(
             CatBoost, "__deepcopy__", side_effect=AssertionError("Native deepcopy forbidden")
         ):
-            selected, audit = model.candidate(
-                f.iloc[110:130], y.iloc[110:130], f.iloc[130:], y.iloc[130:]
+            selected, audit = update_candidate(
+                model, f.iloc[110:130], y.iloc[110:130], f.iloc[130:], y.iloc[130:]
             )
         self.assertIn("accepted", audit)
         self.assertEqual(model.tree_counts(), trees)

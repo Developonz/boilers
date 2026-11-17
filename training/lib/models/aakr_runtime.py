@@ -9,6 +9,19 @@ from .aakr_memory import regime_columns, select_memory, times
 
 def configure_distance(model):
     """Keep one-hot inputs for the linear baseline, but out of kernel distance."""
+    # These clocks grow even in an unchanged physical regime. A clock that was
+    # absent/constant at first fit otherwise collapses all weights onto one row
+    # after a later stop. Calendar proximity already has its own bounded penalty.
+    clocks = {
+        "since_start_hours",
+        "month_sin",
+        "month_cos",
+        "regime::observed_run_hours",
+        "regime::since_stop_hours",
+    }
+    excluded = {c for c in model.encoder.columns if c in clocks or c.endswith("::held_hours")}
+    model.aakr_distance_contract = 5
+    model.aakr_distance_excluded_columns = sorted(excluded)
     model.aakr_category_columns = list(
         dict.fromkeys(
             [c for c in model.encoder.categories if c != "unit"]
@@ -25,7 +38,7 @@ def configure_distance(model):
         if c in model.encoder.categories:
             position += len(model.encoder.categories[c]) + 1
         else:
-            if c not in model.aakr_category_columns:
+            if c not in model.aakr_category_columns and c not in excluded:
                 numeric_positions.append(position)
             position += 1 if getattr(model, "sensor_input_mode", None) == "all" else 2
     model.kernel.distance_columns = np.asarray(numeric_positions, dtype=int)
@@ -73,8 +86,11 @@ def fit_context(model):
     ]
     distance, allowed = context_distance(model, sample)
     # Identical normal conditions are valid neighbors; exclude only the same row.
-    self_positions = f.index.get_indexer(sample.index)
-    distance[np.arange(len(sample)), self_positions] = np.inf
+    # Simultaneous pooled copies are not independent support examples. Otherwise
+    # identical donor telemetry can force the support limit to zero and reject
+    # every genuinely new hour, despite abundant normal history in each unit.
+    same_moment = times(sample).to_numpy()[:, None] == times(f).to_numpy()[None]
+    distance[same_moment] = np.inf
     nearest = np.min(np.where(allowed, distance, np.inf), axis=1)
     known = nearest[np.isfinite(nearest)]
     model.aakr_support_limit = (
@@ -246,9 +262,12 @@ def tune(model, features, targets):
     try:
         for h in o["h_grid"]:
             model.kernel.h = h
-            expected, _ = model.expected(f, y)
+            expected, spread = model.expected(f, y)
             error = y.sub(expected).abs().div(scale)
             valid = np.isfinite(expected.to_numpy()) & y.notna().to_numpy()
+            if getattr(model, "uses_local_spread", False):
+                valid &= np.isfinite(spread.to_numpy())
+                error = error.where(valid)
             coverage_rows = pd.Series(
                 valid.sum(axis=1) / np.maximum(y.notna().sum(axis=1).to_numpy(), 1),
                 index=f.index,

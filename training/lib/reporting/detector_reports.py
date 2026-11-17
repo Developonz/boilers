@@ -7,15 +7,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from ..artifacts.serialization import load_artifact
+from ..alarms.evaluation import hourly_examples
+from ..artifacts.detector_results import load_timeline, regression_table, saved_experiments
 from ..models.registry import ModelFactory
 from .html import details, figure_html, read_csv, show_html, table
 
 
 def preparation_report(contexts, issues, cfg):
     from ..config import check_preparation_thresholds
+    from ..preprocessing.datasets import dataset
     from ..preprocessing.history import healthy
-    from ..training.datasets import dataset
     from .plots import plot_preparation
 
     check_preparation_thresholds(contexts, cfg)
@@ -150,157 +151,6 @@ def preparation_report(contexts, issues, cfg):
     return summary
 
 
-def saved_experiments(cfg):
-    from ..training.specifications import experiments
-
-    planned = list(experiments(cfg))
-    rows = []
-    for meta in sorted((Path(cfg["output"]) / "experiments").glob("*/experiment.json")):
-        spec = json.loads(meta.read_text(encoding="utf-8"))
-        if not any((spec == s for s in planned)):
-            continue
-        for unit in spec["recipients"]:
-            rows.append(
-                dict(
-                    experiment=meta.parent.name,
-                    unit=unit,
-                    method=spec["method"],
-                    variant=spec["variant"],
-                    scenario=spec["scenario"],
-                    directory=meta.parent / unit,
-                    spec=spec,
-                )
-            )
-    return rows
-
-
-def load_timeline(item, view, budget, cfg, context):
-    """Read finalized output, or reconstruct an explicitly provisional interrupted run.
-
-    Only cached scores with the current checkpoint/data fingerprint are admitted.
-    No fitting or retrospective prediction using the latest model is performed.
-    """
-    from ..alarms.scoring import alarm_stream, view_policy
-
-    directory = Path(item["directory"])
-    unit = item["unit"]
-    slug = view.replace(":", "_") + "__" + str(float(budget))
-    path = directory / (slug + ".parquet")
-    candidates_on_disk = list((directory.parent / "scored").glob("*/" + unit + ".joblib")) + list(
-        (directory.parent / "scored").glob("*/" + unit + ".detector.joblib")
-    )
-    if path.exists() and (
-        not any((p.stat().st_mtime_ns > path.stat().st_mtime_ns for p in candidates_on_disk))
-    ):
-        return (pd.read_parquet(path), False)
-    from ..artifacts.checkpoints import semantic_config
-    from ..training.scoring import score_fingerprint
-
-    parts = []
-    for checkpoint in sorted((directory.parent / "checkpoints").glob("*.joblib")):
-        folder = directory.parent / "scored" / checkpoint.stem
-        candidates = [
-            p
-            for p in (folder / (unit + ".detector.joblib"), folder / (unit + ".joblib"))
-            if p.exists()
-        ]
-        if not candidates:
-            continue
-        end = pd.Timestamp(checkpoint.stem) + pd.offsets.MonthBegin(1)
-        month = None
-        for cached in sorted(candidates, key=lambda p: p.stat().st_mtime_ns, reverse=True):
-            value = load_artifact(cached)
-            token = value.get("model_token")
-            old_cfg = value.get("report_config")
-            if token is None or old_cfg is None:
-                saved_state = load_artifact(checkpoint)
-                token = saved_state.get("compatibility")
-                old_cfg = getattr(saved_state["state"]["model"], "cfg", {})
-                del saved_state
-            if token is None or semantic_config(old_cfg, method=item["method"]) != semantic_config(
-                cfg, method=item["method"]
-            ):
-                continue
-            expected = score_fingerprint(context, end, token, value.get("threshold_token"))
-            if value.get("fingerprint") == expected:
-                month = value
-                break
-        if month is None:
-            continue
-        scores = month["month"]["views"].get(view)
-        if scores is not None:
-            parts.append(scores)
-    if not parts:
-        return (pd.DataFrame(), True)
-    d = pd.concat(parts).sort_index()
-    d = d.loc[~d.index.duplicated(keep="last")]
-    first = min(pd.Timestamp(cfg["first_test"]), d.index[0])
-    ix = context["frame"].index
-    ix = ix[(ix >= first) & (ix <= d.index[-1])]
-    d = d.reindex(ix)
-    threshold = "threshold_budget_" + str(float(budget))
-    if threshold not in d:
-        raise ValueError("Нет сохранённого порога " + threshold)
-    d["ratio"] = d.smoothed / d[threshold].where(np.isfinite(d[threshold]))
-    d["threshold"] = d[threshold]
-    if "threshold_status_budget_" + str(float(budget)) in d:
-        d["threshold_status"] = d["threshold_status_budget_" + str(float(budget))]
-    stream, _ = alarm_stream(d.ratio, view_policy(cfg, view))
-    d["active"] = stream.active
-    d["notification"] = stream.notification
-    d["eligible"] = context["eligible"].reindex(ix).fillna(False)
-    from ..events.journal import background_mask
-
-    d["background_eligible"] = background_mask(context, cfg).reindex(ix).fillna(False)
-    d["load_observed"] = context["cleaned"][context["load"]].reindex(ix).notna()
-    return (d, True)
-
-
-def hourly_examples(timeline, events, cfg, start, end=None):
-    """Exactly the hourly ranking population used by alarm_scores.evaluate.
-
-    Positive = an eligible score in the configured pre-failure window; negative
-    = eligible observed background. Neutral/unknown intervals are excluded.
-    This is not a classifier ground truth for arbitrary types of anomaly.
-    """
-    ix = timeline.index
-    end = pd.Timestamp(end) if end is not None else ix[-1] + pd.Timedelta(cfg["step"])
-    valid = (
-        timeline.score.notna()
-        & np.isfinite(timeline.ratio)
-        & (ix >= pd.Timestamp(start))
-        & (ix < end)
-    )
-    positive = pd.Series(False, index=ix)
-    background = pd.Series(True, index=ix)
-    uncertain = positive.copy()
-    for e in events.itertuples():
-        if pd.isna(e.stop):
-            continue
-        if e.type == "Неизвестно":
-            uncertain |= (ix >= e.stop - pd.Timedelta(days=cfg["pre_window_days"])) & (ix < e.stop)
-        if e.type != "Авария":
-            continue
-        positive |= (ix >= e.stop - pd.Timedelta(days=cfg["pre_window_days"])) & (
-            ix < e.stop - pd.Timedelta(hours=cfg["min_lead_hours"])
-        )
-        background &= ~(
-            (ix >= e.stop - pd.Timedelta(days=cfg["pre_window_days"] + cfg["neutral_days"]))
-            & (ix < e.stop)
-        )
-    background &= (
-        valid
-        & ~uncertain
-        & timeline.get("background_eligible", pd.Series(True, index=ix)).fillna(False)
-    )
-    take = (positive | background) & valid
-    return (
-        positive.loc[take].astype(int),
-        timeline.loc[take, "ratio"],
-        timeline.loc[take, "active"].fillna(False).astype(int),
-    )
-
-
 def timeline_figure(timeline, context, cfg, title, start, end, budget=None):
     import matplotlib.pyplot as plt
 
@@ -371,66 +221,6 @@ def timeline_figure(timeline, context, cfg, title, start, end, budget=None):
     axes[1].legend(fontsize=8)
     fig.tight_layout()
     return fig
-
-
-def regression_table(directory, context=None, start=None, end=None):
-    d = read_csv(Path(directory) / "prediction_diagnostics.csv")
-    if "month" in d:
-        when = pd.to_datetime(d.month)
-        if start is not None:
-            d = d.loc[when.ge(pd.Timestamp(start).to_period("M").to_timestamp())]
-        if end is not None:
-            d = d.loc[pd.to_datetime(d.month).le(pd.Timestamp(end))]
-    predictions = Path(directory) / "prequential_predictions.parquet"
-    errors = Path(directory) / "prequential_errors.parquet"
-    if context is not None and predictions.exists() and errors.exists():
-        from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-
-        predicted = pd.read_parquet(predictions).loc[start:end]
-        valid = pd.read_parquet(errors).reindex(predicted.index).notna()
-        rows = []
-        for sensor in predicted:
-            if sensor not in context["cleaned"]:
-                continue
-            a = context["cleaned"][sensor].reindex(predicted.index)
-            p = predicted[sensor]
-            take = valid[sensor] & np.isfinite(a) & np.isfinite(p)
-            a, p = (a.loc[take].astype(float), p.loc[take].astype(float))
-            if not len(a):
-                continue
-            rows.append(
-                dict(
-                    sensor=sensor,
-                    rows=len(a),
-                    MAE=float(mean_absolute_error(a, p)),
-                    RMSE=float(np.sqrt(mean_squared_error(a, p))),
-                    R2=float(r2_score(a, p)) if len(a) > 1 and a.nunique() > 1 else np.nan,
-                )
-            )
-        return (pd.DataFrame(rows), d)
-    sufficient = [
-        "regression_rows",
-        "absolute_error_sum",
-        "squared_error_sum",
-        "target_sum",
-        "target_squared_sum",
-    ]
-    if d.empty or not set(sufficient).issubset(d):
-        return (pd.DataFrame(), d)
-    d = d.loc[d.regression_rows.gt(0)].copy()
-    grouped = d.groupby("sensor")[sufficient].sum()
-    n = grouped.regression_rows
-    out = pd.DataFrame(
-        {
-            "sensor": grouped.index,
-            "rows": n.to_numpy(),
-            "MAE": (grouped.absolute_error_sum / n).to_numpy(),
-            "RMSE": np.sqrt(grouped.squared_error_sum / n).to_numpy(),
-        }
-    )
-    total = grouped.target_squared_sum - grouped.target_sum**2 / n
-    out["R2"] = (1 - grouped.squared_error_sum / total.where(total.gt(1e-10))).to_numpy()
-    return (out, d)
 
 
 def classification_html(
@@ -597,7 +387,7 @@ def render_detector_results(cfg, contexts, options=None):
         report_dir = directory / "notebook_report"
         report_dir.mkdir(exist_ok=True)
         if item["scenario"] != "local":
-            from ..training.datasets import align_contexts, transfer_preparation
+            from ..preprocessing.datasets import align_contexts, transfer_preparation
 
             members = list(dict.fromkeys(item["spec"]["sources"] + item["spec"]["recipients"]))
             c = transfer_preparation(align_contexts(contexts, members), item["spec"], cfg)[
@@ -610,6 +400,9 @@ def render_detector_results(cfg, contexts, options=None):
             method_title + " · " + item["unit"] + " · " + item["variant"] + " · " + item["scenario"]
         )
         part = "<p><b>" + escape(title) + "</b></p>"
+        from .conditions import condition_report
+
+        part += condition_report(item, cfg, c, options["start"], options["end"])
         model_dir = directory / "model"
         if all(
             (

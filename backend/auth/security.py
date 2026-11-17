@@ -56,7 +56,7 @@ async def require_authentication(
         )
     
     token = creds.credentials
-    logger.info(f"[AUTH] Token received: {token[:20]}...")
+    logger.info("[AUTH] Validating bearer token")
     
     try:
         user_info = await keycloak.get_user_info(token)

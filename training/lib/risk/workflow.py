@@ -46,6 +46,7 @@ def run_interpretation(
                 spec.get("horizon", 0),
                 item["scenario"],
                 "+".join(spec.get("sources", [])) if item["scenario"] == "transfer" else "",
+                tuple(sorted(spec.get("aakr_policy", {}).items())),
             )
             families.setdefault(key, []).append(item)
         for key, members in families.items():

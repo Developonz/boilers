@@ -1,0 +1,3 @@
+﻿month,unit,status,source_past_rows,operating_rows,enough_target_rows,missing_input_rows,admitted_normal_rows,complete_normal_rows,excluded_incomplete_normal_rows
+2025-10-01 00:00:00,К-1,initial,2208,2180,2154,0,1750,1750,0
+2025-11-01 00:00:00,К-1,candidate_rejected,2952,2924,2898,0,2483,2483,0

@@ -77,7 +77,12 @@ def validate_scores(scores, expected_source=None, require_source=False):
 def _row_horizon(row):
     if row.get("variant") != "forecast":
         return 0.0
-    value = row.get("horizon", str(row.get("experiment", "")).rsplit("__", 1)[-1])
+    value = row.get("horizon")
+    if pd.isna(value):
+        # New columns leave legacy registry rows empty; their original names
+        # still identify the horizon after appending newer model versions.
+        name = str(row.get("experiment", "")).split("__spread-", 1)[0]
+        value = name.rsplit("__", 1)[-1]
     try:
         return float(value)
     except (ValueError, TypeError):
@@ -101,6 +106,12 @@ def _explicit_spec(dest, unit, registry):
     state = dest / unit / "model" / "state.joblib"
     if state.exists():
         spec = load_artifact(state)["spec"]
+        if unit not in spec["recipients"]:
+            raise ValueError("Котёл не является получателем выбранного эксперимента: " + unit)
+        return {k: spec[k] for k in ("method", "variant", "scenario", "horizon")}
+    description = dest / "experiment.json"
+    if description.exists():
+        spec = json.loads(description.read_text(encoding="utf-8"))
         if unit not in spec["recipients"]:
             raise ValueError("Котёл не является получателем выбранного эксперимента: " + unit)
         return {k: spec[k] for k in ("method", "variant", "scenario", "horizon")}

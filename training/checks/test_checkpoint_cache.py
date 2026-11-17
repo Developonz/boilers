@@ -20,10 +20,10 @@ sys.path.insert(0, str(ROOT))
 from lib.artifacts.checkpoints import fingerprint, signatures
 from lib.artifacts.serialization import load_artifact
 from lib.artifacts.targets import initial_targets
+from lib.config import experiments
 from lib.models import NormalModel
 from lib.preprocessing.catalog import load_sources
 from lib.training.pipeline import run
-from lib.training.specifications import experiments
 from test_runtime_performance import fixture
 from test_target_training import sample
 
@@ -103,8 +103,9 @@ class CheckpointCacheTests(unittest.TestCase):
                 patch.object(
                     NormalModel, "fit_initial", side_effect=AssertionError("Initial fit repeated")
                 ),
-                patch.object(
-                    NormalModel, "candidate", side_effect=AssertionError("Monthly fit repeated")
+                patch(
+                    "lib.training.trainer.update_candidate",
+                    side_effect=AssertionError("Monthly fit repeated"),
                 ),
             ):
                 result = run(cfg)

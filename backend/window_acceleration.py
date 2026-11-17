@@ -9,7 +9,10 @@ import numpy as np
 import pandas as pd
 
 
-_FEATURES = '0d148051855e9de29f3025cf92c2cdd0df561dc7a1f6337bc8707e016d4bc56d'
+_FEATURES = {
+    '0d148051855e9de29f3025cf92c2cdd0df561dc7a1f6337bc8707e016d4bc56d',
+    '8bf7af6e3ab8e1a8e04bd1158c4e0e0618e81db51ed0089bf3a56fb3f21367a2',
+}
 _CLEANER = 'f78bba73bb8a775d54961e308f52dc29d2f04b8cc361119d229e7f34bba56d6f'
 
 
@@ -50,7 +53,7 @@ def install_window_acceleration(runtime):
         features = getattr(window, 'features', None)
     try:
         function = getattr(features, '__func__', features)
-        if function is None or digest(function) != _FEATURES:
+        if function is None or digest(function) not in _FEATURES:
             return False
         namespace = function.__globals__
         original = namespace['clean']

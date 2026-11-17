@@ -105,3 +105,30 @@ class StatusLedger:
                 encoding="utf-8",
             )
             os.replace(temporary, dest / "status.json")
+
+    @staticmethod
+    def mark_interrupted(root, exc):
+        """Mark unfinished rows atomically; ready models and completed rows survive."""
+        path = Path(root) / "status.csv"
+        if path.exists():
+            status = pd.read_csv(path)
+            waiting = status.status.isin(["running", "planned"])
+            status["reason"] = status.get("reason", pd.Series("", index=status.index)).astype(
+                "string"
+            )
+            status.loc[waiting, "status"] = (
+                "interrupted" if isinstance(exc, KeyboardInterrupt) else "aborted"
+            )
+            status.loc[waiting, "reason"] = type(exc).__name__ + ": " + str(exc)
+            tmp = path.with_suffix(".csv.tmp")
+            status.to_csv(tmp, index=False, encoding="utf-8-sig")
+            os.replace(tmp, path)
+            for name, rows in status.groupby("experiment"):
+                dest = path.parent / "experiments" / name
+                if dest.is_dir():
+                    tmp = dest / "status.json.tmp"
+                    tmp.write_text(
+                        rows.to_json(orient="records", force_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp, dest / "status.json")

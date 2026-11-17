@@ -5,8 +5,8 @@ from copy import deepcopy
 import numpy as np
 import pandas as pd
 
-from ..reporting.progress import phase
-from .base import NormalModel
+from ..progress import phase
+from .catboost import CatBoostModel
 from .sampling import balanced_rows
 
 
@@ -80,7 +80,7 @@ class RelatedModel:
                 )
 
     def _new_member(self):
-        return NormalModel("CatBoost", self.cfg)
+        return CatBoostModel(self.cfg)
 
     def fit_initial(self, features, targets):
         self.targets = list(targets)
@@ -121,5 +121,3 @@ class RelatedModel:
 
     def tree_counts(self):
         return {c: m.tree_counts().get(c, 0) for c, m in self.members.items()}
-
-    candidate = NormalModel.candidate

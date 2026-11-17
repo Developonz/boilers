@@ -1,0 +1,19 @@
+{
+  "contract": 1,
+  "diagnostics": [],
+  "heads": {},
+  "states": {
+    "rules": [],
+    "diagnostics": [
+      {
+        "unit": "К-1",
+        "state": "mechanism",
+        "status": "no_unique_current",
+        "candidates": []
+      }
+    ],
+    "grace_hours": 2.0,
+    "persist_hours": 3.0,
+    "step": "1h"
+  }
+}

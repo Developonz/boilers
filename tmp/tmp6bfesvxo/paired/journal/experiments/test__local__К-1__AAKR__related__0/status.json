@@ -1,0 +1,10 @@
+[
+  {
+    "experiment": "test__local__К-1__AAKR__related__0",
+    "unit": "К-1",
+    "status": "complete",
+    "cutoff": "2025-11-01 00:00:00",
+    "model_status": "candidate_rejected",
+    "model": "C:\\Users\\zapru\\Desktop\\ЦД\\tmp\\tmp6bfesvxo\\paired\\journal\\experiments\\test__local__К-1__AAKR__related__0\\К-1\\model"
+  }
+]

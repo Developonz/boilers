@@ -1,0 +1,22 @@
+{
+  "mode": "all",
+  "targets": [
+    "temperature",
+    "pressure",
+    "constant_contact"
+  ],
+  "exclude_self": false,
+  "linear_baseline": false,
+  "full_memory": false,
+  "conditions": [
+    "load",
+    "mechanism",
+    "context::evidence::fuel_mode",
+    "context::regime_status"
+  ],
+  "complete_vectors_only": true,
+  "missing_query": "no_estimate",
+  "solver": "kernel_average",
+  "ridge": null,
+  "pinv_rtol": null
+}

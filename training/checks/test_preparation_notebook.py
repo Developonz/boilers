@@ -19,9 +19,9 @@ sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
 import lib.reporting.detector_reports as DR
 import lib.reporting.preparation as E
 from lib.config import saved_settings
+from lib.preprocessing.datasets import dataset
 from lib.preprocessing.history import healthy
 from lib.risk import direct_features
-from lib.training.datasets import dataset
 from lib.training.partitioning import partition_history
 from test_runtime_performance import fixture
 

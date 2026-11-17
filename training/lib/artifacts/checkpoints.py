@@ -22,10 +22,39 @@ LIBRARIES = ("numpy", "pandas", "scipy", "scikit-learn", "catboost", "joblib")
 
 def semantic_config(cfg, model_only=False, method=None):
     result = {**DEFAULTS, **cfg}
+    result.pop("aakr_experiments", None)
+    result["aakr_policy"] = {
+        k: v
+        for k, v in result["aakr_policy"].items()
+        if k not in ("spread_modes", "memory_selections")
+    }
+    if result["aakr_policy"].get("memory_selection", "diverse") == "diverse":
+        result["aakr_policy"] = {
+            k: v
+            for k, v in result["aakr_policy"].items()
+            if k
+            not in (
+                "memory_selection",
+                "memory_block_hours",
+                "memory_coverage_fraction",
+                "memory_min_per_regime",
+                "memory_coverage_cap",
+                "memory_seed",
+            )
+        }
+    if "condition_monitor" not in cfg or not cfg["condition_monitor"].get("enabled", False):
+        result.pop("condition_monitor", None)
     if "aakr_policy" not in cfg:
         result["aakr_policy"] = {**DEFAULTS["aakr_policy"], "enabled": False}
     if not result["aakr_policy"].get("enabled", False):
         result.pop("aakr_policy")
+    elif result["aakr_policy"].get("spread_mode", "statistical") == "statistical":
+        # These defaults do not change the historical constant-scale algorithm.
+        result["aakr_policy"] = {
+            k: v
+            for k, v in result["aakr_policy"].items()
+            if k not in ("spread_mode", "spread_min_effective", "spread_floor_fraction")
+        }
     if method is not None and ModelFactory.kernel_family(method) != "AAKR":
         result.pop("aakr_policy", None)
     result = {
@@ -67,6 +96,10 @@ def _data_chunks(contexts, cutoff, cfg, spec):
 
 def signatures(contexts, cutoff, cfg, spec):
     """Hash data once, producing implementation and stable state signatures."""
+    if spec.get("aakr_policy"):
+        from ..config.detectors import experiment_config
+
+        cfg = experiment_config(cfg, spec)
     implementation = hashlib.sha256(
         json.dumps(dict(cfg=cfg, spec=spec), sort_keys=True, ensure_ascii=False).encode()
     )
@@ -76,12 +109,18 @@ def signatures(contexts, cutoff, cfg, spec):
     if ModelFactory.kernel_family(spec["method"]) != "AAKR":
         semantic.pop("aakr_policy", None)
     state_description = dict(contract=STATE_CONTRACT, cfg=semantic, spec=spec)
+    if cfg.get("condition_monitor", {}).get("enabled") and ModelFactory.kernel_family(spec["method"]) == "AAKR":
+        state_description["condition_monitor_contract"] = "shared_dictionary_v2"
     if ModelFactory.classical_kernel(spec["method"], spec["variant"]):
         state_description["kernel_related_contract"] = "classical_all_pinv_complete_v2"
+    if ModelFactory.kernel_family(spec["method"]) == "AAKR" and spec["variant"] == "conditions":
+        state_description["aakr_conditions_contract"] = "conditions_only_v1"
     if ModelFactory.kernel_family(spec["method"]) == "AAKR" and cfg.get("aakr_policy", {}).get(
         "enabled"
     ):
-        state_description["aakr_contract"] = "seasonal_memory_temporal_bandwidth_categorical_v3"
+        state_description["aakr_contract"] = (
+            "seasonal_memory_temporal_bandwidth_physical_distance_v5"
+        )
     if spec["variant"] == "related" and spec["method"] in (
         "CatBoostCorrection",
         "AAKR+CatBoostCorrection",
@@ -126,6 +165,22 @@ def _legacy_code():
 
 
 def legacy_compatible(saved, contexts, cutoff, cfg, spec):
+    if (cfg.get("condition_monitor", {}).get("enabled")
+            and ModelFactory.kernel_family(spec["method"]) == "AAKR"
+            and getattr(saved["state"].get("condition_monitor"), "contract", None) != 2):
+        return False
+    if (
+        ModelFactory.kernel_family(spec["method"]) == "AAKR"
+        and cfg.get("aakr_policy", {}).get("enabled", False)
+        and getattr(saved["state"]["model"], "aakr_distance_contract", None) != 5
+    ):
+        return False
+    if (
+        ModelFactory.kernel_family(spec["method"]) == "AAKR"
+        and spec["variant"] == "conditions"
+        and getattr(saved["state"]["model"], "sensor_input_mode", None) != "conditions_only"
+    ):
+        return False
     old_cfg = getattr(saved["state"]["model"], "cfg", None)
     if old_cfg is None:
         return False

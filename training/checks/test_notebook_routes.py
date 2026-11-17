@@ -15,14 +15,13 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
-from lib.config import saved_settings
+from lib.config import experiments, saved_settings
 from lib.inference.loader import load_detector
 from lib.models import NormalModel
 from lib.research.detector_comparison import DetectorComparison
 from lib.research.journal_comparison import prepare_pair
 from lib.threads import numerical_threads
 from lib.training.pipeline import update_at
-from lib.training.specifications import experiments
 from test_aakr_journal import paired_sources
 
 
@@ -120,7 +119,7 @@ class NotebookRouteTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(old)
                 self.assertIsNotNone(new)
-                from lib.training.scoring import score_context
+                from lib.alarms.prediction import score_context
 
                 old_views, _, old_errors, _ = score_context(
                     old, previous["contexts"][branch]["К-1"], next(experiments(old_cfg)), old_cfg

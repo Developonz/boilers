@@ -1,48 +1,69 @@
-"""Direct risk prediction from causal sensor windows."""
+"""Public risk APIs, loaded on demand without importing notebook presentation."""
 
-from .alarms import direct_alarm_evaluate as direct_alarm_evaluate
-from .alarms import direct_event_report as direct_event_report
-from .cache import cached_direct_labels as cached_direct_labels
-from .cache import experiment_columns as experiment_columns
-from .cache import load_experiment_features as load_experiment_features
-from .cache import prepare_direct_cache as prepare_direct_cache
-from .cache import trim_direct_contexts as trim_direct_contexts
-from .dataset import direct_dataset as direct_dataset
-from .experiments import DirectExperimentSuite as DirectExperimentSuite
-from .experiments import experiment_families as experiment_families
-from .experiments import run_direct_suite as run_direct_suite
-from .experiments import select_validation_variants as select_validation_variants
-from .features import SensorWindowFeatures as SensorWindowFeatures
-from .features import _direct_category as _direct_category
-from .features import _direct_slope as _direct_slope
-from .features import direct_features as direct_features
-from .features import direct_native as direct_native
-from .folds import adaptive_direct_fold as adaptive_direct_fold
-from .folds import rolling_direct_folds as rolling_direct_folds
-from .folds import rolling_policy as rolling_policy
-from .inference import direct_predict as direct_predict
-from .metrics import direct_metrics as direct_metrics
-from .options import DIRECT_DEFAULTS as DIRECT_DEFAULTS
-from .options import direct_options as direct_options
-from .reporting import _direct_figure_html as _direct_figure_html
-from .reporting import direct_nonzero_importance as direct_nonzero_importance
-from .reporting import direct_plot_segments as direct_plot_segments
-from .reporting import direct_report_html as direct_report_html
-from .reporting import direct_report_summary as direct_report_summary
-from .reporting import direct_standard_report as direct_standard_report
-from .reporting import direct_table_html as direct_table_html
-from .splitting import _direct_masks as _direct_masks
-from .splitting import _direct_stratified_positions as _direct_stratified_positions
-from .splitting import direct_balance as direct_balance
-from .splitting import direct_split as direct_split
-from .storage import _direct_save_reports as _direct_save_reports
-from .storage import _experiment_json as _experiment_json
-from .suite_reporting import aggregate_direct_folds as aggregate_direct_folds
-from .suite_reporting import combined_direct_report as combined_direct_report
-from .suite_reporting import direct_rolling_alarm_summary as direct_rolling_alarm_summary
-from .suite_reporting import render_direct_suite as render_direct_suite
-from .thresholds import direct_alarm_thresholds as direct_alarm_thresholds
-from .thresholds import direct_threshold as direct_threshold
-from .thresholds import direct_thresholds as direct_thresholds
-from .training import DirectRiskClassifier as DirectRiskClassifier
-from .training import direct_fit as direct_fit
+from importlib import import_module
+
+_EXPORTS = {
+    "direct_alarm_evaluate": (".alarms", "direct_alarm_evaluate"),
+    "direct_event_report": (".alarms", "direct_event_report"),
+    "cached_direct_labels": (".cache", "cached_direct_labels"),
+    "experiment_columns": (".cache", "experiment_columns"),
+    "load_experiment_features": (".cache", "load_experiment_features"),
+    "prepare_direct_cache": (".cache", "prepare_direct_cache"),
+    "trim_direct_contexts": (".cache", "trim_direct_contexts"),
+    "direct_dataset": (".dataset", "direct_dataset"),
+    "direct_report_summary": (".evaluation", "direct_report_summary"),
+    "DirectExperimentSuite": (".experiments", "DirectExperimentSuite"),
+    "experiment_families": (".experiments", "experiment_families"),
+    "run_direct_suite": (".experiments", "run_direct_suite"),
+    "select_validation_variants": (".experiments", "select_validation_variants"),
+    "SensorWindowFeatures": (".features", "SensorWindowFeatures"),
+    "_direct_category": (".features", "_direct_category"),
+    "_direct_slope": (".features", "_direct_slope"),
+    "direct_features": (".features", "direct_features"),
+    "direct_native": (".features", "direct_native"),
+    "adaptive_direct_fold": (".folds", "adaptive_direct_fold"),
+    "rolling_direct_folds": (".folds", "rolling_direct_folds"),
+    "rolling_policy": (".folds", "rolling_policy"),
+    "direct_predict": (".inference", "direct_predict"),
+    "direct_metrics": (".metrics", "direct_metrics"),
+    "DIRECT_DEFAULTS": (".options", "DIRECT_DEFAULTS"),
+    "direct_options": (".options", "direct_options"),
+    "_direct_figure_html": ("..reporting.classifier", "_direct_figure_html"),
+    "direct_nonzero_importance": ("..reporting.classifier", "direct_nonzero_importance"),
+    "direct_plot_segments": ("..reporting.classifier", "direct_plot_segments"),
+    "direct_report_html": ("..reporting.classifier", "direct_report_html"),
+    "direct_standard_report": ("..reporting.classifier", "direct_standard_report"),
+    "direct_table_html": ("..reporting.classifier", "direct_table_html"),
+    "_direct_masks": (".splitting", "_direct_masks"),
+    "_direct_stratified_positions": (".splitting", "_direct_stratified_positions"),
+    "direct_balance": (".splitting", "direct_balance"),
+    "direct_split": (".splitting", "direct_split"),
+    "_direct_save_reports": (".storage", "_direct_save_reports"),
+    "_experiment_json": (".storage", "_experiment_json"),
+    "aggregate_direct_folds": ("..reporting.classifier_suite", "aggregate_direct_folds"),
+    "combined_direct_report": ("..reporting.classifier_suite", "combined_direct_report"),
+    "direct_rolling_alarm_summary": (
+        "..reporting.classifier_suite",
+        "direct_rolling_alarm_summary",
+    ),
+    "render_direct_suite": ("..reporting.classifier_suite", "render_direct_suite"),
+    "direct_alarm_thresholds": (".thresholds", "direct_alarm_thresholds"),
+    "direct_threshold": (".thresholds", "direct_threshold"),
+    "direct_thresholds": (".thresholds", "direct_thresholds"),
+    "DirectRiskClassifier": (".training", "DirectRiskClassifier"),
+    "direct_fit": (".training", "direct_fit"),
+}
+__all__ = [name for name in _EXPORTS if not name.startswith("_")]
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module, attribute = _EXPORTS[name]
+    value = getattr(import_module(module, __name__), attribute)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_EXPORTS))

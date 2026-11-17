@@ -1,0 +1,21 @@
+﻿unit,season,regime,load_bin,available_rows,rows
+К-1,Лето,off|unknown|load_confirmed,"(139.999, 147.331]",84,3
+К-1,Лето,off|unknown|load_confirmed,"(147.331, 162.405]",49,3
+К-1,Лето,off|unknown|load_confirmed,"(162.405, 183.387]",52,3
+К-1,Лето,off|unknown|load_confirmed,"(183.387, 200.419]",48,3
+К-1,Лето,off|unknown|load_confirmed,"(200.419, 214.753]",60,3
+К-1,Лето,off|unknown|load_confirmed,"(214.753, 220.0]",74,3
+К-1,Лето,on|unknown|load_confirmed,"(139.999, 147.331]",72,2
+К-1,Лето,on|unknown|load_confirmed,"(147.331, 162.405]",91,2
+К-1,Лето,on|unknown|load_confirmed,"(162.405, 183.387]",87,2
+К-1,Лето,on|unknown|load_confirmed,"(183.387, 200.419]",95,2
+К-1,Лето,on|unknown|load_confirmed,"(200.419, 214.753]",95,2
+К-1,Лето,on|unknown|load_confirmed,"(214.753, 220.0]",92,2
+К-1,Осень,off|unknown|load_confirmed,"(139.999, 147.331]",2,2
+К-1,Осень,off|unknown|load_confirmed,"(162.405, 183.387]",16,5
+К-1,Осень,off|unknown|load_confirmed,"(183.387, 200.419]",22,5
+К-1,Осень,off|unknown|load_confirmed,"(200.419, 214.753]",2,2
+К-1,Осень,on|unknown|load_confirmed,"(139.999, 147.331]",8,4
+К-1,Осень,on|unknown|load_confirmed,"(147.331, 162.405]",25,4
+К-1,Осень,on|unknown|load_confirmed,"(162.405, 183.387]",11,4
+К-1,Осень,on|unknown|load_confirmed,"(200.419, 214.753]",8,4

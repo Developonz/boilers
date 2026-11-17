@@ -140,7 +140,7 @@ class ModelPublicationTests(unittest.TestCase):
 
             with (
                 patch("lib.artifacts.detectors.export_ready", return_value=False),
-                patch("lib.inference.runtime.export", side_effect=fail_export),
+                patch("lib.artifacts.detector_bundle.export", side_effect=fail_export),
             ):
                 with self.assertRaises(KeyboardInterrupt):
                     run(cfg, train_classifiers=False)

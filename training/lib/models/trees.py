@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 
-from ..reporting.progress import PredictionProgress, phase
+from ..progress import PredictionProgress, phase
 from .base import NormalModel
 from .sampling import balanced_rows
 
@@ -20,7 +20,7 @@ class TreePredictor(NormalModel):
 
     def _fit_trees(self, features, targets, initial):
         from ..artifacts.targets import TargetProgress, current_store
-        from ..reporting.progress import current_progress
+        from ..progress import current_progress
 
         native = self.encoder.native(features)
         cats = list(self.encoder.categories)

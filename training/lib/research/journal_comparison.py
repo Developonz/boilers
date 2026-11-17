@@ -13,9 +13,9 @@ from ..events.evaluation import evaluation_events
 from ..events.journal import anomalies, anomaly_window, training_masks
 from ..models import RelatedKernelModel
 from ..preprocessing.catalog import load_sources
+from ..preprocessing.datasets import dataset
 from ..preprocessing.history import healthy
 from ..reporting.timeline import timeline_figure
-from ..training.datasets import dataset
 from ..training.partitioning import partition_history
 from ..training.pipeline import run
 
@@ -37,8 +37,10 @@ def prepare_pair(
     minimum_history_months=1,
     threshold_methods=("global",),
 ):
-    if variant not in ("conditions", "related"):
-        raise ValueError("AAKR supports conditions or related")
+    from ..models.registry import ModelFactory
+
+    if not ModelFactory.supports("AAKR", variant):
+        raise ValueError("Unsupported AAKR input variant: " + str(variant))
     if pd.Timestamp(first_test) != pd.Timestamp(first_test).to_period("M").to_timestamp():
         raise ValueError("first_test must be the first day of a month")
     pair = {"configs": {}, "contexts": {}, "output": str(output)}

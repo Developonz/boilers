@@ -90,6 +90,7 @@ def freeze_preparation(contexts, cfg):
             threshold=c["threshold"],
             threshold_source=c["threshold_source"],
             load=c["load"],
+            load_definition=c.get("load_definition"),
             regime_spec=c["regime_spec"],
             reference_end=str(c["preparation_reference_end"]),
             history_start=str(c["frame"].index[0]),
@@ -142,7 +143,7 @@ def _copy_inference_source(source, target, runtime):
 
 def _runtime_sources():
     sources = {"inference.py": ROOT / "risk/portable.py"}
-    for name in ("cleaning", "regimes", "evidence", "grid"):
+    for name in ("cleaning", "regimes", "evidence", "grid", "load"):
         sources[f"preprocessing/{name}.py"] = ROOT / f"preprocessing/{name}.py"
     for name in ("features", "options"):
         sources[f"risk/{name}.py"] = ROOT / f"risk/{name}.py"
@@ -227,6 +228,8 @@ def ensure_classifier_export(package, folder):
     prepared = package.get("deployment_preparation")
     if not prepared:
         status = dict(status="unavailable", reason="missing_deployment_preparation", model_dir=None)
+    elif "threshold" not in package:
+        status = dict(status="unavailable", reason="threshold_calibration_pending", model_dir=None)
     else:
         target = folder / "model"
         token = _export_token(package)
@@ -447,6 +450,9 @@ def export_classifier(package, contexts, cfg, folder, fingerprint=None):
         if p.is_file() and p.name != "manifest.json" and ("__pycache__" not in p.parts)
     }
     _json(folder / "manifest.json", manifest)
+    from ..artifacts.shared_runtime import compact_export
+
+    compact_export(folder)
     return folder
 
 

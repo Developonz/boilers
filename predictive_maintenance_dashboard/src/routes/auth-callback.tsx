@@ -1,63 +1,11 @@
 /**
  * Auth Callback Page - Handles OAuth callback from Keycloak
  */
-import { useEffect, useState, type CSSProperties } from 'react';
-import { useSearchParams } from 'react-router-dom';
-import { setTokens } from '../lib/auth';
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { setTokens } from "../lib/auth";
 
-const styles: Record<string, CSSProperties> = {
-  container: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: '100vh',
-    backgroundColor: '#f5f5f5',
-    fontFamily: 'system-ui, -apple-system, sans-serif',
-  },
-  content: {
-    textAlign: 'center',
-    padding: '40px',
-    backgroundColor: 'white',
-    borderRadius: '8px',
-    boxShadow: '0 2px 10px rgba(0,0,0,0.1)',
-  },
-  title: {
-    fontSize: '24px',
-    fontWeight: 600,
-    color: '#333',
-    marginBottom: '8px',
-  },
-  subtitle: {
-    fontSize: '14px',
-    color: '#666',
-    marginBottom: '20px',
-  },
-  errorTitle: {
-    fontSize: '24px',
-    fontWeight: 600,
-    color: '#d32f2f',
-    marginBottom: '8px',
-  },
-  errorMessage: {
-    fontSize: '14px',
-    color: '#666',
-    marginBottom: '16px',
-  },
-  redirectText: {
-    fontSize: '12px',
-    color: '#999',
-    marginTop: '16px',
-  },
-  spinner: {
-    width: '24px',
-    height: '24px',
-    border: '3px solid #e0e0e0',
-    borderTopColor: '#1976d2',
-    borderRadius: '50%',
-    animation: 'spin 1s linear infinite',
-    margin: '0 auto',
-  },
-};
+import AuthScreen from "../components/AuthScreen";
 
 /**
  * Parses params from both the query string (?a=b) and the
@@ -71,7 +19,7 @@ function getCallbackParam(
   if (searchParams.has(key)) return searchParams.get(key);
 
   const hash = window.location.hash;
-  if (hash.startsWith('#') && hash.length > 1) {
+  if (hash.startsWith("#") && hash.length > 1) {
     return new URLSearchParams(hash.slice(1)).get(key);
   }
 
@@ -84,9 +32,7 @@ function getCallbackParam(
  */
 function isSafeRedirect(url: string | null | undefined): url is string {
   return (
-    typeof url === 'string' &&
-    url.startsWith('/') &&
-    !url.startsWith('//')
+    typeof url === "string" && url.startsWith("/") && !url.startsWith("//")
   );
 }
 
@@ -95,13 +41,13 @@ export default function AuthCallback() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const accessToken = getCallbackParam(searchParams, 'access_token');
-    const refreshToken = getCallbackParam(searchParams, 'refresh_token');
-    const nextUrl = getCallbackParam(searchParams, 'next');
-    const errorParam = getCallbackParam(searchParams, 'error');
+    const accessToken = getCallbackParam(searchParams, "access_token");
+    const refreshToken = getCallbackParam(searchParams, "refresh_token");
+    const nextUrl = getCallbackParam(searchParams, "next");
+    const errorParam = getCallbackParam(searchParams, "error");
     const errorDescription = getCallbackParam(
       searchParams,
-      'error_description',
+      "error_description",
     );
 
     let redirectTimer: number | undefined;
@@ -111,17 +57,17 @@ export default function AuthCallback() {
     const scrubUrl = () => {
       window.history.replaceState(
         null,
-        '',
+        "",
         window.location.pathname + window.location.search,
       );
     };
 
     if (errorParam) {
-      console.error('Auth error:', errorParam, errorDescription);
+      console.error("Auth error:", errorParam, errorDescription);
       scrubUrl();
       setError(errorDescription || errorParam);
       redirectTimer = window.setTimeout(() => {
-        window.location.replace('/login');
+        window.location.replace("/login");
       }, 3000);
       return () => window.clearTimeout(redirectTimer);
     }
@@ -130,15 +76,15 @@ export default function AuthCallback() {
       setTokens(accessToken, refreshToken);
       scrubUrl();
 
-      const savedPath = sessionStorage.getItem('auth_redirect_after_login');
+      const savedPath = sessionStorage.getItem("auth_redirect_after_login");
       const redirectTo = isSafeRedirect(nextUrl)
         ? nextUrl
         : isSafeRedirect(savedPath)
           ? savedPath
-          : '/';
-      sessionStorage.removeItem('auth_redirect_after_login');
+          : "/";
+      sessionStorage.removeItem("auth_redirect_after_login");
 
-      console.log('[callback] Tokens saved, redirecting to:', redirectTo);
+      console.log("[callback] Tokens saved, redirecting to:", redirectTo);
 
       redirectTimer = window.setTimeout(() => {
         window.location.replace(redirectTo);
@@ -146,43 +92,28 @@ export default function AuthCallback() {
       return () => window.clearTimeout(redirectTimer);
     }
 
-    console.error('Missing tokens in callback');
+    console.error("Missing tokens in callback");
     scrubUrl();
-    setError('Missing authentication tokens');
+    setError("Missing authentication tokens");
     redirectTimer = window.setTimeout(() => {
-      window.location.replace('/login');
+      window.location.replace("/login");
     }, 3000);
     return () => window.clearTimeout(redirectTimer);
   }, [searchParams]);
 
-  if (error) {
+  if (error)
     return (
-      <div style={styles.container}>
-        <div style={styles.content} role="alert">
-          <h1 style={styles.errorTitle}>Ошибка авторизации</h1>
-          <p style={styles.errorMessage}>{error}</p>
-          <p style={styles.redirectText}>Перенаправление на страницу входа...</p>
-        </div>
-      </div>
+      <AuthScreen
+        title="Ошибка авторизации"
+        message={error}
+        error
+        note="Перенаправление на страницу входа…"
+      />
     );
-  }
-
   return (
-    <>
-      {/* keyframes нельзя объявить через inline-styles,
-          поэтому вставляем их через <style> */}
-      <style>{`
-        @keyframes spin {
-          to { transform: rotate(360deg); }
-        }
-      `}</style>
-      <div style={styles.container}>
-        <div style={styles.content}>
-          <h1 style={styles.title}>Авторизация</h1>
-          <p style={styles.subtitle}>Пожалуйста, подождите...</p>
-          <div style={styles.spinner}></div>
-        </div>
-      </div>
-    </>
+    <AuthScreen
+      title="Авторизация"
+      message="Проверка доступа к системе мониторинга…"
+    />
   );
 }

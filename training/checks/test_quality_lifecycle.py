@@ -14,7 +14,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from lib.alarms.scoring import alarm_stream, score_views, view_policy
-from lib.config import load
+from lib.config import experiments, load
 from lib.events.registry import build_registry as registry
 from lib.events.registry import event_type_at
 from lib.inference.runtime import Model
@@ -28,7 +28,6 @@ from lib.risk.residual_features import risk_labels, train_head
 from lib.risk.residual_training import probabilities
 from lib.training.partitioning import partition_history
 from lib.training.pipeline import run, update_at
-from lib.training.specifications import experiments
 from test_runtime_performance import fixture
 
 

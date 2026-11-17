@@ -18,7 +18,7 @@ class DetectorModelPublisher:
         self.progress = progress
 
     def publish(self, state, contexts, cutoff, token, importance_dir=None):
-        from ..inference.runtime import export
+        from ..artifacts.detector_bundle import export
 
         tag = f"{self.spec['method']} · {'+'.join(self.spec['sources'])} · {cutoff:%Y-%m}"
         for unit in self.spec["recipients"]:

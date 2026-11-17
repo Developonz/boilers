@@ -18,6 +18,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import lib.preprocessing.schema as legacy_group
+from lib.alarms.prediction import score_context, score_fingerprint, scoring_context
 from lib.alarms.scoring import alarm_stream, calibrate_threshold, score_views
 from lib.artifacts.publication import publish_export
 from lib.config import load
@@ -26,7 +27,6 @@ from lib.models import NormalModel
 from lib.preprocessing.catalog import load_sources
 from lib.reporting.progress import Progress
 from lib.training.pipeline import run, score_month, update_at
-from lib.training.scoring import score_context, score_fingerprint, scoring_context
 
 
 def scalar_alarm(ratio, cfg):
@@ -205,9 +205,9 @@ class RuntimePerformanceTests(unittest.TestCase):
             self.assertAlmostEqual(actual["rate_resolution"], 720 / actual["hours"])
 
     def test_wide_mapping_and_forecast_do_not_fragment_frames(self):
+        from lib.preprocessing.datasets import dataset
         from lib.preprocessing.features import conditions
         from lib.preprocessing.regimes import regimes
-        from lib.training.datasets import dataset
 
         ix = pd.date_range("2024-01-01", periods=80, freq="h")
         raw = pd.DataFrame({f"s{i}": np.arange(80, dtype=float) for i in range(220)}, index=ix)
@@ -225,6 +225,7 @@ class RuntimePerformanceTests(unittest.TestCase):
             targets = [c for c, r in roles.items() if r == "target"]
             context = dict(
                 load="s0",
+                roles=roles,
                 features=features,
                 cleaned=frame,
                 targets=targets,
