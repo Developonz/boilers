@@ -7,12 +7,12 @@
 
 ## 1. Создать или обновить схему
 
-Установите зависимости из `backend/requirements.txt`. Заполните подключение
+Для локального запуска из корня добавьте каталог backend в PYTHONPATH. Установите зависимости из `backend/requirements.txt`. Заполните подключение
 в `backend/.env` или передайте другой файл через `--env-file`.
 Для подготовки схемы используйте владельца PostgreSQL.
 
 ```powershell
-python backend/import_monitoring_data.py --init-schema --env-file backend/.env
+python -m data_service.import_monitoring_data --init-schema --env-file backend/.env
 ```
 
 Если вы уже применяли предыдущую версию импортёра, эта команда перенесёт
@@ -28,7 +28,7 @@ python backend/import_monitoring_data.py --init-schema --env-file backend/.env
 Если схему уже подготовили, достаточно `--import-fleet`.
 
 ```powershell
-python backend/import_monitoring_data.py --root . --init-schema --import-fleet
+python -m data_service.import_monitoring_data --root . --init-schema --import-fleet
 ```
 
 - `stations` и `boilers` содержат ТЭЦ и котлы. PostgreSQL назначает ID
@@ -85,8 +85,8 @@ Parquet или регрессоре команда указывает исход
 Коды с ведущими нулями храните в Excel как текст.
 
 ```powershell
-python backend/import_monitoring_data.py --links "data/Связи_элементов_OPC_mapping.csv" --root . --env-file backend/.env --check
-python backend/import_monitoring_data.py --links "data/Связи_элементов_OPC_mapping.csv" --root . --env-file backend/.env
+python -m data_service.import_monitoring_data --links "data/Связи_элементов_OPC_mapping.csv" --root . --env-file backend/.env --check
+python -m data_service.import_monitoring_data --links "data/Связи_элементов_OPC_mapping.csv" --root . --env-file backend/.env
 ```
 
 `--check` читает каталог из PostgreSQL и проверяет схемы Parquet и связи без
@@ -143,8 +143,8 @@ backend/*.env
 журналу ремонтов.
 
 ```text
-docker compose build dashboard
-docker compose up -d dashboard
+docker compose build data-service
+docker compose up -d data-service
 ```
 
 Запускайте `up` после миграций и заполнения справочников. При включённом
@@ -187,8 +187,7 @@ POSTGRES_AUTO_HOURS=true
 
 ## Автоматическая загрузка телеметрии
 
-Чтобы запустить импортёр внутри контейнера дашборда, добавьте в окружение
-бэкенда:
+Для импорта Parquet отключите КХД в корневом .env и добавьте в backend/data.env следующие параметры.
 
 ```dotenv
 TELEMETRY_IMPORT_ENABLED=true
@@ -201,7 +200,7 @@ TELEMETRY_IMPORT_POLL_SECONDS=60
 инициализации можно выполнить в контейнере:
 
 ```text
-docker compose run --rm --no-deps dashboard python /app/backend/import_monitoring_data.py --root /app --init-schema --import-fleet
+docker compose run --rm --no-deps data-service python -m data_service.import_monitoring_data --root /app --init-schema --import-fleet
 ```
 
 После запуска бэкенда первая проверка выполняется сразу в отдельном потоке.
@@ -220,7 +219,7 @@ docker compose run --rm --no-deps dashboard python /app/backend/import_monitorin
 Запуск на машине импортёра:
 
 ```powershell
-python backend/import_monitoring_data.py --watch --links "data/Связи_элементов_OPC_mapping.csv" --root . --env-file backend/.env
+python -m data_service.import_monitoring_data --watch --links "data/Связи_элементов_OPC_mapping.csv" --root . --env-file backend/.env
 ```
 
 Источники `boiler_import_sources` должны указывать на файлы, доступные по

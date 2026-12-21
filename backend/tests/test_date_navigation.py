@@ -11,10 +11,10 @@ import pandas as pd
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-import auth as dashboard_auth
-from dashboard import details as dashboard_details
-from dashboard import http as dashboard_http
-from dashboard import routes as dashboard_routes
+from shared import auth as dashboard_auth
+from ml_service.dashboard import details as dashboard_details
+from ml_service.dashboard import http as dashboard_http
+from ml_service.dashboard import routes as dashboard_routes
 
 
 class DateNavigationTests(unittest.TestCase):
@@ -43,7 +43,7 @@ class DateNavigationTests(unittest.TestCase):
 
     def test_chart_request_fills_cached_last_point_across_model_months(self):
         import main
-        from jobs.queue import CalculationQueue
+        from ml_service.jobs.queue import CalculationQueue
 
         anchor = pd.Timestamp("2026-10-01 13:00")
         grid = pd.date_range(end=anchor, periods=168, freq="h")
@@ -99,7 +99,7 @@ class DateNavigationTests(unittest.TestCase):
         self.assertEqual(service.evaluate.call_count, 2)
 
     def test_chart_uses_hours_saved_while_waiting_in_the_queue(self):
-        from jobs.queue import CalculationQueue
+        from ml_service.jobs.queue import CalculationQueue
 
         anchor = pd.Timestamp("2026-10-01 13:00")
         first = anchor - pd.Timedelta(hours=1)
@@ -139,7 +139,7 @@ class DateNavigationTests(unittest.TestCase):
 
         from fastapi import HTTPException
 
-        from telemetry.access import telemetry_moment
+        from shared.telemetry.access import telemetry_moment
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
             os.environ, DASHBOARD_START_DATE="2026-01-03", DASHBOARD_TIMEZONE="Asia/Irkutsk"
@@ -158,8 +158,8 @@ class DateNavigationTests(unittest.TestCase):
 
     def test_date_range_reads_only_timestamps_without_queue_or_model(self):
         import main
-        from dashboard.fleet_registry import Fleet
-        from telemetry.access import read_telemetry
+        from ml_service.dashboard.fleet_registry import Fleet
+        from shared.telemetry.access import read_telemetry
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "hourly.parquet"
@@ -181,7 +181,7 @@ class DateNavigationTests(unittest.TestCase):
                 with (
                     patch.object(main.runtime, "fleet", Fleet([boiler])),
                     patch.object(main.runtime, "calculations", SimpleNamespace(begin=forbidden)),
-                    patch("telemetry.access.read_telemetry", wraps=read_telemetry) as reader,
+                    patch("shared.telemetry.access.read_telemetry", wraps=read_telemetry) as reader,
                 ):
                     client = TestClient(main.app)
                     response = client.get("/api/data-range?tpp_id=t&ka_id=1")
@@ -198,7 +198,7 @@ class DateNavigationTests(unittest.TestCase):
 
     def test_repair_mode_is_available_for_requested_hour_before_any_queue_or_inference(self):
         import main
-        from dashboard.fleet_registry import Fleet
+        from ml_service.dashboard.fleet_registry import Fleet
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "hourly.parquet"

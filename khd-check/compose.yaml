@@ -1,0 +1,9 @@
+name: khd-check
+services:
+  check:
+    build: .
+    env_file:
+      - .env
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

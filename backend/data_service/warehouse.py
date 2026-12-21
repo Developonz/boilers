@@ -1,0 +1,410 @@
+"""Synchronize closed OPC hours from the PostgreSQL warehouse."""
+
+import argparse
+import logging
+import os
+import threading
+from dataclasses import dataclass, field
+from itertools import groupby
+from operator import itemgetter
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import psycopg
+from data_service.opc_hourly import STATUS_GOOD, hourly_values
+from psycopg import sql
+from shared.storage.database import PostgresStore
+from shared.storage.keys import lock_number
+
+from shared.telemetry.importer import publish_telemetry_revision
+from shared.telemetry.repair_states import _unit
+
+logger = logging.getLogger(__name__)
+HOUR = pd.Timedelta(hours=1)
+
+
+def warehouse_enabled() -> bool:
+    flag = os.getenv("KHD_ENABLED", "false").strip().lower()
+    if flag in {"true", "1"}:
+        return True
+    if flag in {"false", "0", ""}:
+        return False
+    raise ValueError("KHD_ENABLED: true или false")
+
+
+def utc_hour(value, timezone):
+    at = pd.Timestamp(value)
+    if at.tz is None:
+        at = at.tz_localize(timezone)
+    return at.tz_convert("UTC").floor("h")
+
+
+def column_names(connection, relation):
+    cursor = connection.execute(sql.SQL("SELECT * FROM {} LIMIT 0").format(relation))
+    return {col.name.replace("_", "").casefold(): col.name for col in cursor.description}
+
+
+def column(names, *aliases, optional=False):
+    for alias in aliases:
+        if name := names.get(alias.replace("_", "").casefold()):
+            return sql.Identifier(name)
+    if optional:
+        return None
+    raise ValueError(f"В таблице КХД отсутствует колонка {aliases[0]}")
+
+
+@dataclass(frozen=True)
+class WarehouseSettings:
+    connection: dict = field(repr=False)
+    schema: str
+    timezone: str
+    station: str | None
+    start: pd.Timestamp | None
+    lag: int
+    overlap: int
+    batch_hours: int
+    batches: int
+    carry_hours: int
+    discrete_table: str
+
+    @classmethod
+    def from_env(cls, dashboard_timezone):
+        def bounded(key, default, minimum, maximum):
+            value = int(os.getenv("KHD_" + key, str(default)))
+            if not minimum <= value <= maximum:
+                raise ValueError(f"KHD_{key}: допустимый диапазон {minimum}–{maximum}")
+            return value
+
+        timezone = os.getenv("KHD_TIMEZONE", dashboard_timezone)
+        ZoneInfo(timezone)
+        start = os.getenv("KHD_START_AT", "").strip()
+        host, user = os.getenv("KHD_HOST"), os.getenv("KHD_USER")
+        if not host or not user:
+            raise ValueError("При KHD_ENABLED=true укажите KHD_HOST и KHD_USER")
+        overlap = bounded("LOOKBACK_HOURS", 2, 0, 168)
+        batch_hours = bounded("BATCH_HOURS", 24, 1, 168)
+        batches = bounded("BATCHES_PER_RUN", 7, 1, 100)
+        if overlap >= batch_hours * batches:
+            raise ValueError("KHD_LOOKBACK_HOURS должен быть меньше KHD_BATCH_HOURS × KHD_BATCHES_PER_RUN")
+        return cls(
+            connection={
+                "host": host, "port": bounded("PORT", 5432, 1, 65535),
+                "user": user, "password": os.getenv("KHD_PASSWORD", ""),
+                "dbname": os.getenv("KHD_DB", "dw"), "sslmode": os.getenv("KHD_SSLMODE", "prefer"),
+                "connect_timeout": 10, "application_name": "data-prepare-toir",
+                "options": "-c default_transaction_read_only=on -c statement_timeout=120000",
+            },
+            schema=os.getenv("KHD_SCHEMA", "dw_gen"), timezone=timezone,
+            station=os.getenv("KHD_STATION_ID") or None,
+            start=utc_hour(start, dashboard_timezone) if start else None,
+            lag=bounded("LAG_MINUTES", 10, 0, 59),
+            overlap=overlap, batch_hours=batch_hours, batches=batches,
+            carry_hours=bounded("MAX_CARRY_HOURS", 24, 1, 720),
+            discrete_table=os.getenv("KHD_DISCRETE_TABLE", "").strip(),
+        )
+
+    def through(self, now):
+        return utc_hour(now - pd.Timedelta(minutes=self.lag), self.timezone)
+
+
+class OpcWarehouse:
+    def __init__(self, connection, settings):
+        self.connection = connection
+        connection.execute("SELECT set_config('TimeZone', %s, false)", (settings.timezone,))
+        items = sql.Identifier(settings.schema, "item_opc")
+        values = sql.Identifier(settings.schema, "value_opc")
+        item_columns, value_columns = column_names(connection, items), column_names(connection, values)
+        item_code = column(item_columns, "kod_itemopc")
+        item_name = column(item_columns, "name", "item_name", optional=True)
+        value_code = column(value_columns, "kod_itemopc")
+        at = column(value_columns, "time_value", "timestamp")
+        status = column(value_columns, "curr_status")
+        value = column(value_columns, "curr_value")
+        text_column = column(value_columns, "curr_text", "value_text", "txt", optional=True)
+        text = sql.SQL("v.{}::text").format(text_column) if text_column else sql.SQL("NULL::text")
+        decode = sql.SQL("")
+        extra_item = sql.SQL("")
+        if settings.discrete_table and not text_column:
+            dictionary = sql.Identifier(settings.schema, settings.discrete_table)
+            names = column_names(connection, dictionary)
+            extra_item = sql.SQL(", {} AS discrete_code").format(column(item_columns, "kod_diskret"))
+            decode = sql.SQL(
+                "LEFT JOIN {dictionary} d ON d.{code}=i.discrete_code AND d.{state}=v.{value}"
+            ).format(dictionary=dictionary, code=column(names, "kod_diskret"),
+                     state=column(names, "status_val"), value=value)
+            text = sql.SQL("d.{}::text").format(column(names, "description"))
+        name = sql.SQL("{}::text").format(item_name) if item_name else sql.SQL("NULL::text")
+        self.codes = sql.SQL("SELECT {code}::text,{name} FROM {items} WHERE {code}::text=ANY(%s)").format(
+            code=item_code, items=items, name=name,
+        )
+        matched = sql.SQL(
+            "SELECT {code} AS code {extra} FROM {items} WHERE {code}::text=ANY(%s)"
+        ).format(code=item_code, extra=extra_item, items=items)
+        self.latest = sql.SQL("""
+            SELECT max(v.at) FROM ({matched}) i
+            CROSS JOIN LATERAL (
+                SELECT v.{at} AS at FROM {values} v WHERE v.{code}=i.code
+                  AND v.{status}=%s AND v.{at} < %s
+                ORDER BY v.{at} DESC LIMIT 1
+            ) v
+        """).format(matched=matched, values=values, at=at, code=value_code, status=status)
+        self.measurements = sql.SQL("""
+            SELECT i.code::text, v.{at}, v.{value}, {text}
+            FROM ({matched}) i
+            CROSS JOIN LATERAL (
+                (SELECT v.* FROM {values} v WHERE v.{code}=i.code AND v.{status}=%s
+                    AND v.{at} >= %s AND v.{at} < %s ORDER BY v.{at} DESC LIMIT 1)
+                UNION ALL
+                SELECT v.* FROM {values} v WHERE v.{code}=i.code AND v.{status}=%s
+                    AND v.{at} >= %s AND v.{at} < %s
+            ) v
+            {decode}
+            ORDER BY i.code::text, v.{at}
+        """).format(matched=matched, values=values, at=at, value=value, text=text, code=value_code,
+                    status=status, decode=decode)
+
+    def inventory(self, codes):
+        rows = self.connection.execute(self.codes, (codes,)).fetchall()
+        matched = dict(rows)
+        if len(rows) != len(matched):
+            raise ValueError("КХД: item_opc содержит повторяющиеся Kod_ItemOPC из выбранного справочника")
+        return matched
+
+    def latest_hour(self, codes, through):
+        # A record on or after the right edge establishes that the previous hour
+        # has arrived. The upper bound leaves room for this last record.
+        return self.connection.execute(
+            self.latest, (codes, STATUS_GOOD, (through + HOUR).to_pydatetime()),
+        ).fetchone()[0]
+
+    def aggregate(self, sensors, start, end, settings):
+        before = start - settings.carry_hours * HOUR
+        hours = pd.date_range(start, end, freq="h")[1:]
+        edges = np.arange(len(hours) + 1) * 3600
+        begin, finish = start.to_pydatetime(), end.to_pydatetime()
+        with self.connection.transaction(), self.connection.cursor(name="khd_opc_values") as cursor:
+            cursor.itersize = 4000
+            cursor.execute(self.measurements, (
+                list(sensors), STATUS_GOOD, before.to_pydatetime(), begin, STATUS_GOOD, begin, finish,
+            ))
+            for code, rows in groupby(cursor, key=itemgetter(0)):
+                sensor = sensors[code]
+                raw = pd.DataFrame((row[1:] for row in rows), columns=["t", "v", "txt"])
+                raw["t"] = pd.to_datetime(raw["t"])
+                if raw["t"].dt.tz is None:
+                    raw["t"] = raw["t"].dt.tz_localize(settings.timezone)
+                raw["t"] = raw["t"].dt.tz_convert("UTC")
+                raw["v"] = pd.to_numeric(raw["v"], errors="coerce").astype(float)
+                raw.loc[~np.isfinite(raw["v"]), "v"] = np.nan
+                numeric = sensor["signal_type"] == "numeric"
+                raw = raw.drop_duplicates()
+                if raw["t"].duplicated().any():
+                    raise ValueError(f"КХД: конфликтующие значения OPC {code} на одной отметке времени")
+                values = hourly_values(raw, "num" if numeric else "txt", edges, start,
+                                       max_age_seconds=settings.carry_hours * 3600)
+                for hour, value in zip(hours, values):
+                    if pd.notna(value):
+                        yield (sensor["id"], hour.to_pydatetime(), float(value) if numeric else None,
+                               None if numeric else str(value))
+
+
+def warehouse_sensors(store, station):
+    with store.connection() as conn:
+        rows = conn.execute("""
+            SELECT s.id,s.boiler_id,s.kod_itemopc,s.signal_type,b.name AS boiler_name FROM sensors s
+            JOIN boilers b ON b.id=s.boiler_id JOIN stations st ON st.id=b.station_id
+            WHERE s.source_column IS NOT NULL AND s.kod_itemopc IS NOT NULL
+              AND (%s::text IS NULL OR st.external_id=%s)
+            ORDER BY s.boiler_id,s.id
+        """, (station, station)).fetchall()
+    if not rows:
+        raise ValueError("КХД: в выбранном справочнике пока нет OPC-датчиков")
+    return {key: list(group) for key, group in groupby(rows, key=lambda row: row["boiler_id"])}
+
+
+def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop, *, refresh=True):
+    checkpoint = conn.execute("""
+        SELECT start_at,through_at FROM warehouse_sync_checkpoints WHERE boiler_id=%s
+    """, (boiler_id,)).fetchone()
+    if checkpoint:
+        start, previous = map(pd.Timestamp, (checkpoint["start_at"], checkpoint["through_at"]))
+    else:
+        latest = conn.execute("SELECT max(timestamp) AS at FROM telemetry_hours WHERE boiler_id=%s",
+                              (boiler_id,)).fetchone()["at"]
+        start = previous = settings.start if settings.start is not None else (
+            utc_hour(latest, store.settings.timezone) if latest else None
+        )
+        if start is None:
+            raise ValueError(f"КХД: для котла {boiler_id} без истории задайте KHD_START_AT")
+    # When the upstream feed stalls, poll its watermark without reloading
+    # the same overlap for every boiler each minute.
+    if through < previous or (through == previous and not refresh):
+        return None
+    begin = max(start, previous - (settings.overlap if checkpoint else 0) * HOUR)
+    conn.commit()
+    first = begin
+    rows_added = 0
+    for _ in range(settings.batches):
+        if stop.is_set() or begin >= through:
+            break
+        end = min(through, begin + settings.batch_hours * HOUR)
+        with conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_number("monitoring/import"),))
+            rows_added += write_hours(conn, source, sensors, boiler_id, begin, end, settings)
+            conn.execute("""
+                INSERT INTO warehouse_sync_checkpoints(boiler_id,start_at,through_at)
+                VALUES (%s,%s,%s) ON CONFLICT(boiler_id) DO UPDATE SET
+                through_at=GREATEST(warehouse_sync_checkpoints.through_at,EXCLUDED.through_at),
+                updated_at=now()
+            """, (boiler_id, start, end))
+        begin = end
+    return (first, begin, rows_added) if begin > first else None
+
+
+def write_hours(conn, source, sensors, boiler_id, begin, end, settings):
+    conn.execute("""
+        CREATE TEMP TABLE khd_values (sensor_id bigint, timestamp timestamptz,
+            value_numeric double precision, value_text text, PRIMARY KEY (sensor_id,timestamp))
+        ON COMMIT DROP
+    """)
+    with conn.cursor().copy("COPY khd_values FROM STDIN") as copy:
+        count = 0
+        for row in source.aggregate(sensors, begin, end, settings):
+            copy.write_row(row)
+            count += 1
+    changed = conn.execute("""
+        WITH new_hours AS (
+            INSERT INTO telemetry_hours(boiler_id,timestamp)
+            SELECT %s, hour FROM generate_series(%s::timestamptz + interval '1 hour',
+                %s::timestamptz, interval '1 hour') AS h(hour)
+            ON CONFLICT DO NOTHING RETURNING timestamp
+        ), changed AS (
+            INSERT INTO sensor_measurements SELECT * FROM khd_values
+            ON CONFLICT(sensor_id,timestamp) DO UPDATE SET
+            value_numeric=EXCLUDED.value_numeric,value_text=EXCLUDED.value_text
+            WHERE (sensor_measurements.value_numeric,sensor_measurements.value_text)
+                IS DISTINCT FROM (EXCLUDED.value_numeric,EXCLUDED.value_text)
+            RETURNING timestamp
+        ), removed AS (
+            DELETE FROM sensor_measurements m WHERE m.sensor_id=ANY(%s)
+              AND m.timestamp>%s AND m.timestamp<=%s AND NOT EXISTS (
+                 SELECT 1 FROM khd_values v WHERE (v.sensor_id,v.timestamp)=(m.sensor_id,m.timestamp))
+            RETURNING timestamp
+        )
+        SELECT LEAST((SELECT min(timestamp) FROM new_hours), (SELECT min(timestamp) FROM changed),
+            (SELECT min(timestamp) FROM removed)) AS first_changed
+    """, (boiler_id, begin, end, [s["id"] for s in sensors.values()], begin, end)).fetchone()["first_changed"]
+    publish_telemetry_revision(conn, boiler_id, changed)
+    return count
+
+
+def sync_once(store, settings, through, stop) -> bool:
+    """Return True only when all matched boilers have reached the requested hour."""
+    boilers = warehouse_sensors(store, settings.station)
+    with store.connection() as local, psycopg.connect(**settings.connection, autocommit=True) as remote:
+        key = lock_number("monitoring/warehouse")
+        if not local.execute("SELECT pg_try_advisory_lock(%s) AS ok", (key,)).fetchone()["ok"]:
+            logger.info("КХД: синхронизация уже выполняется")
+            return False
+        local.commit()
+        try:
+            source = OpcWarehouse(remote, settings)
+            all_codes = [s["kod_itemopc"] for sensors in boilers.values() for s in sensors]
+            inventory = source.inventory(list(dict.fromkeys(all_codes)))
+            if not inventory:
+                raise ValueError("КХД: ни один Kod_ItemOPC из локального справочника не найден")
+            local_codes = {}
+            for sensor in (s for sensors in boilers.values() for s in sensors if s["kod_itemopc"] in inventory):
+                local_codes.setdefault(sensor["kod_itemopc"], []).append(sensor)
+            assigned = {}
+            for code, entries in local_codes.items():
+                if len(entries) > 1:
+                    unit = _unit(inventory[code])
+                    entries = [s for s in entries if unit and _unit(s["boiler_name"]) == unit]
+                    if len(entries) != 1:
+                        raise ValueError(f"КХД: неоднозначный Kod_ItemOPC {code}. Проверьте имя OPC и KHD_STATION_ID.")
+                sensor = entries[0]
+                assigned.setdefault(sensor["boiler_id"], {})[code] = sensor
+            observed = source.latest_hour(list(local_codes), through)
+            if observed is None:
+                logger.warning("КХД: по выбранным датчикам пока нет измерений хорошего качества")
+                return False
+            # The warehouse stream can keep arriving while a stopped boiler's
+            # channels remain unchanged. Synchronize all boilers to its bound.
+            available = utc_hour(observed, settings.timezone)
+            source_current = available >= through
+            caught_up = source_current
+            through = min(through, available)
+            errors = []
+            for boiler in boilers:
+                if stop.is_set():
+                    return False
+                matching = assigned.get(boiler)
+                if not matching:
+                    logger.warning("КХД: у котла %s нет совпавших OPC-кодов", boiler)
+                    continue
+                try:
+                    result = sync_boiler(
+                        local, source, matching, boiler, through, store, settings, stop,
+                        refresh=source_current,
+                    )
+                    if result:
+                        first, last, count = result
+                        caught_up = caught_up and last >= through
+                        logger.info("КХД: котёл %s, %s – %s, %s значений", boiler, first, last, count)
+                except Exception:
+                    local.rollback()
+                    logger.exception("КХД: ошибка загрузки котла %s", boiler)
+                    errors.append(boiler)
+            if errors:
+                raise RuntimeError(f"Синхронизация завершилась с ошибками у котлов: {errors}")
+            return caught_up and not stop.is_set()
+        finally:
+            local.rollback()
+            local.execute("SELECT pg_advisory_unlock(%s)", (key,))
+
+
+def warehouse_loop(store, settings, stop, status=None):
+    status = {} if status is None else status
+    completed = None
+    while not stop.is_set():
+        target = settings.through(pd.Timestamp.now(tz="UTC"))
+        if completed != target:
+            try:
+                status.update(state="running", target=target.isoformat())
+                if sync_once(store, settings, target, stop):
+                    completed = target
+                    status.update(state="current", completed=target.isoformat())
+                    logger.info("КХД: почасовая синхронизация завершена до %s", target)
+                else:
+                    status.update(state="pending")
+            except Exception:
+                status.update(state="retrying")
+                logger.exception("КХД: синхронизация не завершена, повтор через минуту")
+        stop.wait(60)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="Одна синхронизация, затем выход")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    if not warehouse_enabled():
+        logger.info("Синхронизация отключена (KHD_ENABLED=false)")
+        return
+    store = PostgresStore()
+    stop = threading.Event()
+    try:
+        settings = WarehouseSettings.from_env(store.settings.timezone)
+        if args.once:
+            if not sync_once(store, settings, settings.through(pd.Timestamp.now(tz="UTC")), stop):
+                logger.warning("КХД: целевой час пока не достигнут")
+        else:
+            warehouse_loop(store, settings, stop)
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

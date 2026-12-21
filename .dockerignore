@@ -1,10 +1,11 @@
 **
-!docker/
-!docker/*.Dockerfile
-!docker/frontend.mjs
+!postgres/
+!postgres/Dockerfile
 !backend/
 !backend/**
 !frontend/
+!frontend/Dockerfile
+!frontend/frontend.mjs
 !frontend/index.html
 !frontend/package.json
 !frontend/package-lock.json
@@ -17,3 +18,7 @@
 backend/**/*.env
 **/__pycache__/
 **/*.pyc
+backend/tests/
+backend/docs/
+backend/tools/
+backend/*.env

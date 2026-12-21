@@ -16,7 +16,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from regression.types import M_STOP
+from ml_service.regression.types import M_STOP
 
 SMOOTH_H = 6                       # как SMOOTH_H в ноутбуке
 FAIL_LABEL = 'Аварийный ремонт'

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from dashboard.equipment import EquipmentMapping, equipment_line, unique_equipment
+from ml_service.dashboard.equipment import EquipmentMapping, equipment_line, unique_equipment
 
 
 class EquipmentMappingTests(unittest.TestCase):

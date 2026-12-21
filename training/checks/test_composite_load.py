@@ -103,9 +103,9 @@ class CompositeLoadTests(unittest.TestCase):
             self.assertNotIn(context["load"], missing)
             pd.testing.assert_frame_equal(features, expected_features)
             sys.path.insert(0, str(ROOT.parent / "backend"))
-            from regression.service import RegressorService
-            from telemetry.steam_load import steam_load
-            from telemetry.causal_cleaning import install_window_acceleration
+            from ml_service.regression.service import RegressorService
+            from shared.telemetry.steam_load import steam_load
+            from shared.telemetry.causal_cleaning import install_window_acceleration
 
             with patch.dict(WindowModel.features.__globals__, {}):
                 self.assertTrue(install_window_acceleration(SimpleNamespace(features=WindowModel.features)))

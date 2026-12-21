@@ -8,8 +8,8 @@ from unittest.mock import patch
 import pandas as pd
 from fastapi import HTTPException
 
-from dashboard.auth_routes import refresh_token
-from dashboard.signals import categorize_column
+from api.auth_routes import refresh_token
+from ml_service.dashboard.signals import categorize_column
 
 BACKEND = Path(__file__).resolve().parents[1]
 TRAINING = next(parent / 'training' for parent in BACKEND.parents if (parent / 'training/lib').is_dir())
@@ -38,7 +38,7 @@ class RefreshEndpointTests(unittest.IsolatedAsyncioTestCase):
         for status in (401, 503):
             async def refresh(token):raise ProviderError(status)
             client = SimpleNamespace(refresh_token=refresh)
-            with patch("dashboard.auth_routes.get_keycloak_client", return_value=client):
+            with patch("api.auth_routes.get_keycloak_client", return_value=client):
                 with self.assertRaises(HTTPException) as caught:
                     await refresh_token(SimpleNamespace(json=body))
             self.assertEqual(caught.exception.status_code, status)
@@ -114,11 +114,11 @@ class LifetimeDashboardTests(unittest.TestCase):
     def test_each_boiler_has_its_own_alarm_view_even_with_legacy_lifetime_settings(self):
         import json
 
-        from dashboard.fleet_registry import load_fleet
+        from ml_service.dashboard.fleet_registry import load_fleet
         path = self.root / 'boilers.json'
         base = dict(tpp_id='t', tpp_name='ТЭЦ', data_path='hourly.parquet', model_dir='unchanged', view='mean::instant', history_days=None, window_hours=24, health_good=.5, health_zero=3, levels=[1, 2, 3])
         path.write_text(json.dumps({'defaults': base, 'boilers': [dict(ka_id='5', name='К-5', risk_display='lifetime', lifetime=dict(model_dir='version/model', unit='К-1'), alarm_view='top5::instant'), dict(ka_id='6', name='К-6')]}), encoding='utf-8')
-        with self.assertLogs('dashboard.fleet_registry', level='WARNING') as warning:
+        with self.assertLogs('ml_service.dashboard.fleet_registry', level='WARNING') as warning:
             fleet = load_fleet(self.root, 'boilers.json', {}, {})
         self.assertIn('используется классификатор', warning.output[0])
         self.assertEqual(fleet.boilers[0].service.view_name, 'top5::instant')

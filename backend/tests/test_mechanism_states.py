@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from regression.service import RegressorService
-from regression.types import M_RUN, LoadedModel
+from ml_service.regression.service import RegressorService
+from ml_service.regression.types import M_RUN, LoadedModel
 
 
 class MechanismStateTests(unittest.TestCase):
@@ -54,7 +54,7 @@ class MechanismStateTests(unittest.TestCase):
             service = RegressorService(root, str(path), str(folder), 'mean::instant', None, 24, .5, 3, (1, 2, 3))
             boiler = SimpleNamespace(service=service, tpp=dict(id='t', name='ТЭЦ'),
                                      unit=dict(id='1', name='К-1', description=''))
-            with patch('regression.service.load_model', return_value=lm), \
+            with patch('ml_service.regression.service.load_model', return_value=lm), \
                  patch.object(main.runtime.presenter.sensors, 'equipment_of', return_value=[]):
                 evaluation = service.evaluate(raw.TimeValue.iloc[-1])
                 bundle = main.runtime.presenter.build_bundle(evaluation, boiler)
@@ -75,7 +75,7 @@ class MechanismStateTests(unittest.TestCase):
             self.assertEqual(evaluation.ratio_now, .25)
 
     def test_typical_state_only_uses_prior_comparable_hours(self):
-        from telemetry.mechanism_states import historical_reference
+        from shared.telemetry.mechanism_states import historical_reference
 
         index = pd.date_range("2026-01-01", periods=31, freq="h")
         values = ["Нет"] * 18 + ["Скорость 1"] * 12 + ["Скорость 2"]

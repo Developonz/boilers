@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from dashboard import snapshots as dashboard_snapshots
-from regression.operating_policy import assessment_paused
+from ml_service.dashboard import snapshots as dashboard_snapshots
+from ml_service.regression.operating_policy import assessment_paused
 
 
 class OperatingPolicyTests(unittest.TestCase):
@@ -39,7 +39,7 @@ class OperatingPolicyTests(unittest.TestCase):
     def test_automatic_repair_hours_do_not_inspect_model_packages(self):
         from unittest.mock import Mock
 
-        from jobs.observation_worker import ObservationWorker
+        from ml_service.jobs.observation_worker import ObservationWorker
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "hourly.parquet"
@@ -67,7 +67,7 @@ class OperatingPolicyTests(unittest.TestCase):
                     operatingState="repair", operatingStateSource="repairs"
                 ),
             )
-            with patch("model_packages.identity.artifact_identity") as weights:
+            with patch("shared.model_packages.identity.artifact_identity") as weights:
                 worker.tick()
                 weights.assert_not_called()
             versions.assert_not_called()
@@ -89,8 +89,8 @@ class OperatingPolicyTests(unittest.TestCase):
 
     def test_cold_repair_keeps_raw_parameters_without_loading_or_calling_models(self):
         import main
-        from dashboard.persistence import DashboardPersistence
-        from regression.service import RegressorService
+        from ml_service.dashboard.persistence import DashboardPersistence
+        from ml_service.regression.service import RegressorService
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -151,14 +151,14 @@ class OperatingPolicyTests(unittest.TestCase):
                 patch.object(main.runtime.presenter, "repairs", SimpleNamespace(lookup=lambda *args: repair)),
                 patch.object(main.runtime.presenter, "persistence", DashboardPersistence(store)),
                 patch.object(main.runtime.snapshots, "get_bundle", side_effect=AssertionError("Detector called")),
-                patch("regression.service.load_model", side_effect=AssertionError("Native weights loaded")),
+                patch("ml_service.regression.service.load_model", side_effect=AssertionError("Native weights loaded")),
             ):
                 payload = main.runtime.snapshots.compute_dashboard_snapshot(raw.TimeValue.iloc[-1], boiler)
                 # Display-only repair data bypasses even a completely busy queue.
                 import threading
 
-                from dashboard.fleet_registry import Fleet
-                from jobs.queue import CalculationQueue, DashboardCalculations
+                from ml_service.dashboard.fleet_registry import Fleet
+                from ml_service.jobs.queue import CalculationQueue, DashboardCalculations
 
                 queue = CalculationQueue(workers=1)
                 release, started = threading.Event(), threading.Event()
@@ -173,7 +173,7 @@ class OperatingPolicyTests(unittest.TestCase):
                     with (
                         patch.object(main.runtime.presenter, "store", store),
                         patch(
-                            "dashboard.snapshot_cache.DashboardSnapshotCache.risk_identity",
+                            "ml_service.dashboard.snapshot_cache.DashboardSnapshotCache.risk_identity",
                             side_effect=AssertionError("Classifier package inspected"),
                         ),
                     ):
@@ -203,7 +203,7 @@ class OperatingPolicyTests(unittest.TestCase):
                     side_effect=AssertionError("Direct detector call during repair"),
                 ),
                 patch(
-                    "regression.service.load_model",
+                    "ml_service.regression.service.load_model",
                     side_effect=AssertionError("Weights loaded during repair"),
                 ),
             ):

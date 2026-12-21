@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from jobs.profiling import numerical_budget
-from model_packages.runtime import bootstrap, package_path
-from telemetry.access import read_telemetry
-from telemetry.causal_cleaning import install_window_acceleration
+from shared.profiling import numerical_budget
+from shared.model_packages.runtime import bootstrap, package_path
+from shared.telemetry.access import read_telemetry
+from shared.telemetry.causal_cleaning import install_window_acceleration
 
 
 class LifetimeService:

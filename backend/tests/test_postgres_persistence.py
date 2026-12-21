@@ -16,9 +16,9 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from jobs.observation_worker import ObservationWorker
-from risk.persistence import ClassifierCache
-from storage.database import DatabaseSettings, DatabaseUnavailable, PostgresStore
+from ml_service.jobs.observation_worker import ObservationWorker
+from ml_service.risk.persistence import ClassifierCache
+from shared.storage.database import DatabaseSettings, DatabaseUnavailable, PostgresStore
 
 
 @unittest.skipUnless(
@@ -97,8 +97,8 @@ class PostgresTests(unittest.TestCase):
         from lib.risk import direct_dataset, direct_fit, direct_options
         from test_direct_risk import context
 
-        from risk.artifacts import load_classifier
-        from risk.classifier import ClassifierService
+        from ml_service.risk.artifacts import load_classifier
+        from ml_service.risk.classifier import ClassifierService
 
         c, cfg = context(2600, failures=[500, 1200, 1900])
         options = direct_options(
@@ -161,8 +161,8 @@ class PostgresTests(unittest.TestCase):
                 changed = service().evaluate(at)
                 self.assertEqual(changed["status"], "ok", changed)
                 self.assertEqual(predict.call_count, 2)
-                from jobs.history_batch import _risk_block
-                from telemetry.access import file_version
+                from ml_service.jobs.history_batch import _risk_block
+                from shared.telemetry.access import file_version
 
                 head = service()
                 hours = pd.date_range(at, periods=3, freq='h')

@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from dashboard import details as dashboard_details
-from dashboard import views as dashboard_views
-from storage.database import DatabaseSettings, PostgresStore, ReviewConflict
-from storage.keys import digest
+from ml_service.dashboard import details as dashboard_details
+from ml_service.dashboard import views as dashboard_views
+from shared.storage.database import DatabaseSettings, PostgresStore, ReviewConflict
+from shared.storage.keys import digest
 
 
 @unittest.skipUnless(
@@ -113,7 +113,7 @@ class NormalizedStorageTests(unittest.TestCase):
             )
 
     def test_hourly_graph_preserves_month_versions_and_skips_future_models(self):
-        from dashboard.health_history import health_points
+        from ml_service.dashboard.health_history import health_points
 
         at = pd.Timestamp("2026-02-01 01:00")
         settings = {"view": "mean::instant"}
@@ -260,7 +260,7 @@ class NormalizedStorageTests(unittest.TestCase):
         from types import SimpleNamespace
 
         import main
-        from dashboard.persistence import DashboardPersistence
+        from ml_service.dashboard.persistence import DashboardPersistence
 
         frame = pd.DataFrame(dict(load=[200.0], temperature=[110.0]), index=[self.at])
         boiler = SimpleNamespace(
@@ -303,7 +303,7 @@ class NormalizedStorageTests(unittest.TestCase):
                     )
                 )
                 for migration in sorted(
-                    (Path(__file__).resolve().parents[1] / "migrations").glob("00[1-4]*.sql")
+                    (Path(__file__).resolve().parents[1] / "shared" / "migrations").glob("00[1-4]*.sql")
                 ):
                     conn.execute(migration.read_text(encoding="utf-8"))
                 bindings, observations = [], []
@@ -433,9 +433,9 @@ class NormalizedStorageTests(unittest.TestCase):
         from test_runtime_performance import fixture
 
         import main
-        from dashboard.fleet_registry import Boiler
-        from dashboard.persistence import DashboardPersistence
-        from regression.service import RegressorService
+        from ml_service.dashboard.fleet_registry import Boiler
+        from ml_service.dashboard.persistence import DashboardPersistence
+        from ml_service.regression.service import RegressorService
 
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -497,7 +497,7 @@ class NormalizedStorageTests(unittest.TestCase):
                 self.assertIsInstance(names, list)
                 with (
                     patch.object(service, "evaluate", side_effect=AssertionError("Native inference repeated")),
-                    patch("dashboard.snapshot_cache.read_telemetry", side_effect=AssertionError("Summary read sensor channels")),
+                    patch("ml_service.dashboard.snapshot_cache.read_telemetry", side_effect=AssertionError("Summary read sensor channels")),
                     patch.object(dashboard_details, "read_hourly", wraps=dashboard_details.read_hourly) as read_hour,
                 ):
                     restored = main.runtime.snapshots.dashboard_snapshot(None, boiler)
@@ -541,7 +541,7 @@ class NormalizedStorageTests(unittest.TestCase):
                 earlier = pd.Timestamp(raw.TimeValue.max()) - pd.Timedelta(hours=1)
                 archive = main.runtime.snapshots.compute_dashboard_snapshot(earlier, boiler)
                 cache = main.runtime.snapshots.new_snapshot_cache()
-                from telemetry.access import file_version
+                from shared.telemetry.access import file_version
 
                 source = file_version(path)
                 model_key = cache.model_identity(boiler, earlier)
@@ -551,7 +551,7 @@ class NormalizedStorageTests(unittest.TestCase):
                 self.store.save_dashboard_snapshot(boiler.key, earlier, model_key, input_key, archive)
                 with (
                     patch.object(service, "evaluate", side_effect=AssertionError("Legacy hour recalculated")),
-                    patch("dashboard.snapshot_cache.read_telemetry", side_effect=AssertionError("Legacy prefix read")),
+                    patch("ml_service.dashboard.snapshot_cache.read_telemetry", side_effect=AssertionError("Legacy prefix read")),
                 ):
                     old = main.runtime.snapshots.dashboard_snapshot(earlier, boiler)
                     self.assertEqual(old["storage"]["calculationId"], archive["storage"]["calculationId"])

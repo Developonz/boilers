@@ -2,19 +2,31 @@
 
 | Сервис Compose | Имя контейнера | Dockerfile | Задача |
 | --- | --- | --- | --- |
-| postgres | digital_toir_predict | postgres.Dockerfile | Справочники, телеметрия, расчёты и экспертные проверки |
-| backend | backend-toir | backend.Dockerfile | FastAPI, Keycloak, экспорт и экспертные решения |
-| frontend | dashboard-toir | frontend.Dockerfile | Собранный React и передача запросов API через Node |
-| ml-service | predict-toir | ml.Dockerfile | Инференс, фоновая очередь и месячное обучение |
-| data-service | data-prepare-toir | data.Dockerfile | Миграции, получение часов из КХД и подготовка таблицы входов для ML |
+| postgres | digital_toir_predict | postgres/Dockerfile | Справочники, телеметрия, расчёты и экспертные проверки |
+| backend | backend-toir | backend/api/Dockerfile | FastAPI, Keycloak, экспорт и экспертные решения |
+| frontend | dashboard-toir | frontend/Dockerfile | Собранный React и передача запросов API через Node |
+| ml-service | predict-toir | backend/ml_service/Dockerfile | Инференс, фоновая очередь и месячное обучение |
+| data-service | data-prepare-toir | backend/data_service/Dockerfile | Миграции, получение часов из КХД и подготовка таблицы входов для ML |
 
 Извне доступен порт фронтенда, по умолчанию 8000. Запросы к API и Keycloak callback идут через тот же адрес.
 
 ## Отдельное развёртывание сервисов
 
-Для сборки нужны compose.yaml, .dockerignore, backend, docker и frontend. Репозиторий обучения, его датасеты и ноутбуки не требуются. На сервере сохраните существующие .env, backend/data.env, backend/ml.env, каталоги моделей и данных и том PostgreSQL. При новой установке создайте .env из .env.compose.example и укажите пути к моделям и данным.
+Для сборки нужны compose.yaml, .dockerignore, backend, postgres и frontend. Репозиторий обучения, его датасеты и ноутбуки не требуются. На сервере сохраните существующие .env, backend/data.env, backend/ml.env, каталоги моделей и данных и том PostgreSQL. При новой установке создайте .env из .env.compose.example и укажите пути к моделям и данным.
 
-backend/data_tools содержит агрегацию OPC и обработку ремонтов. backend/lib содержит отдельную копию библиотеки для ежемесячного обучения. Изменения в репозитории обучения не попадают в сервисы автоматически. При обновлении версии библиотеки синхронизируйте исходники и JSON-ресурсы, затем проверьте импорты и совместимость пакетов моделей. Пустой MONTHLY_TRAIN_CONFIG отключает планировщик.
+В backend/shared находятся общие модули, включая доступ к БД и миграции. Агрегация OPC находится в backend/data_service, обработка ремонтов для обучения в backend/ml_service/data_tools. backend/ml_service/lib содержит отдельную копию библиотеки для ежемесячного обучения. Изменения в репозитории обучения не попадают в сервисы автоматически. При обновлении версии библиотеки синхронизируйте исходники и JSON-ресурсы, затем проверьте импорты и совместимость пакетов моделей. Пустой MONTHLY_TRAIN_CONFIG отключает планировщик.
+
+## Запуск без КХД на существующей базе
+
+Оставьте `KHD_ENABLED=false` и `MONTHLY_TRAIN_CONFIG=` в корневом .env. В backend/data.env оставьте `TELEMETRY_IMPORT_ENABLED=false`, если не нужен фоновый импорт Parquet. При наличии заполненного каталога, локальной истории и установленных моделей можно запустить все пять сервисов.
+
+~~~sh
+docker compose config -q
+docker compose up -d --build --wait
+docker compose ps
+~~~
+
+При обновлении используйте чистый каталог исходников, сохранив прежние COMPOSE_PROJECT_NAME, POSTGRES_VOLUME, настройки, пути к моделям и данным. В новой структуре прежние файлы backend/ml_service.py и backend/data_service.py заменены пакетами. Запускайте Compose из корня. У всех образов общий контекст сборки.
 
 ## Подготовка сервера
 
@@ -57,9 +69,9 @@ docker compose build
 ~~~sh
 docker volume create pgdata
 docker compose up -d --wait postgres data-service
-docker compose exec data-service python /app/backend/import_monitoring_data.py \
+docker compose exec data-service python -m data_service.import_monitoring_data \
   --root /app --init-schema --import-fleet /app/data/boilers.json
-docker compose exec data-service python /app/backend/import_monitoring_data.py \
+docker compose exec data-service python -m data_service.import_monitoring_data \
   --root /app --links /app/data/Связи_элементов_OPC_mapping.csv
 docker compose up -d --wait
 ~~~
@@ -109,30 +121,10 @@ target и completed указываются в UTC. Недоступность в
 
 ~~~sh
 docker compose logs -f data-service
-docker compose exec data-service python -m telemetry.warehouse --once
+docker compose exec data-service python -m data_service.warehouse --once
 ~~~
 
-## Временный справочник дискретных сигналов
-
-На компьютере с исходными данными нужны Python, pandas и pyarrow. Скопируйте backend/telemetry/discrete.py рядом с opc_raw. Выполните команду из каталога со скриптом.
-
-~~~sh
-python discrete.py opc_raw --station 1 --output diskret_status.json
-~~~
-
-Внутри opc_raw ожидаются каталоги К-1, К-2 и т. д. с файлами <код OPC>.parquet. Если рядом есть sensors_list.csv, берутся только каналы type=2. Подписи извлекаются из пар v и txt при s=192. В старых файлах без s считаются допустимыми все записи. Часовая таблица hourly.parquet не содержит таких пар. При разных подписях для одного состояния одного датчика генератор прервётся без замены справочника.
-
-Перенесите JSON в MONITORING_DATA_DIR на сервере и обеспечьте чтение файлу для UID 65532. Укажите в корневом .env
-
-~~~env
-KHD_STATION_ID=1
-KHD_DISCRETE_FILE=/app/data/diskret_status.json
-KHD_DISCRETE_TABLE=
-~~~
-
-При обновлении кода выполните `docker compose up -d --build --no-deps data-service`. Проверяйте `docker compose logs --tail=100 data-service`. Файл читается при каждом проходе и имеет приоритет над таблицей. Текст измерения из КХД сохраняется. Пустые подписи восстанавливаются по котлу, OPC-коду и числовому состоянию до часовой агрегации. Незнакомые состояния сохраняются числовым кодом в текстовом поле с предупреждением в журнале. Если файл недоступен или станция не совпадает, синхронизация остановится до исправления настроек.
-
-Когда появится таблица, очистите KHD_DISCRETE_FILE, укажите KHD_DISCRETE_TABLE=diskret_status и выполните `docker compose up -d --no-deps --force-recreate data-service`. За пределами KHD_LOOKBACK_HOURS ранее записанная история автоматически не пересчитывается.
+Пока таблицы diskret_status нет, оставьте KHD_DISCRETE_TABLE пустым. Если у измерения нет текстовой подписи, дискретное состояние сохраняется числом в текстовом поле. Для моделей, ожидающих подписи, категории могут не совпасть. После появления таблицы задайте KHD_DISCRETE_TABLE=diskret_status и пересоздайте data-service. История за пределами KHD_LOOKBACK_HOURS автоматически не обновляется.
 
 ## Ежемесячное обновление моделей
 
@@ -148,7 +140,7 @@ KHD_DISCRETE_TABLE=
 
 ~~~sh
 docker compose logs -f ml-service
-docker compose exec ml-service python -m jobs.monthly_training --once
+docker compose exec ml-service python -m ml_service.jobs.monthly_training --once
 ~~~
 
 Запись scheduled-пакетов требует свободного места на файловой системе models. Том training-state хранит контрольные точки, аудиты и данные для продолжения обучения после перезапуска.

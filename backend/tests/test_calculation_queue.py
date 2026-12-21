@@ -10,8 +10,8 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from jobs.observation_worker import ObservationWorker
-from jobs.queue import (
+from ml_service.jobs.observation_worker import ObservationWorker
+from ml_service.jobs.queue import (
     CalculationBusy,
     CalculationQueue,
     DashboardCalculations,
@@ -340,8 +340,8 @@ class CalculationQueueTests(unittest.TestCase):
         calculate = Mock(return_value={"storage": {"status": "unavailable"}})
         worker = ObservationWorker(store, SimpleNamespace(boilers=[boiler]), calculate)
         with (
-            patch("jobs.observation_worker.read_telemetry", return_value=pd.DataFrame({"TimeValue": hours})),
-            patch("jobs.observation_worker.file_version", return_value="revision"),
+            patch("ml_service.jobs.observation_worker.read_telemetry", return_value=pd.DataFrame({"TimeValue": hours})),
+            patch("ml_service.jobs.observation_worker.file_version", return_value="revision"),
         ):
             worker.tick()
         calculate.assert_called_once_with(hours[0], boiler)
@@ -356,7 +356,7 @@ class CalculationQueueTests(unittest.TestCase):
             SimpleNamespace(boilers=[first, second]), lambda *_: self.fail("Expected cached result"),
             queue=self.queue, restore=restore, revision=lambda *_: "version",
         )
-        with self.assertLogs("jobs.queue", level="ERROR"):
+        with self.assertLogs("ml_service.jobs.queue", level="ERROR"):
             run, _ = calculations.begin(None, first, interactive=False)
         self.assertEqual(run.jobs[second.key].status, "failed")
         selected = calculations.focus(None, second)
@@ -367,7 +367,7 @@ class CalculationQueueTests(unittest.TestCase):
         def fail():
             raise ValueError("invalid artifact")
 
-        with self.assertLogs('jobs.queue', level='ERROR'):
+        with self.assertLogs('ml_service.jobs.queue', level='ERROR'):
             failed = self.queue.request(("bad",), ("a",), fail)
             with self.assertRaisesRegex(ValueError, "invalid artifact"):
                 failed.future.result(1)

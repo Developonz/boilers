@@ -13,13 +13,13 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from jobs.profiling import numerical_budget
-from telemetry import access
+from shared.profiling import numerical_budget
+from shared.telemetry import access
 
 
 class PerformanceTests(unittest.TestCase):
     def test_history_evicts_idle_detector_but_never_an_active_one(self):
-        from jobs.resident_models import HistoryResidents
+        from ml_service.jobs.resident_models import HistoryResidents
 
         evicted = []
         residents = HistoryResidents(1, lambda service: evicted.append(service.name))
@@ -33,7 +33,7 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(evicted, ['b', 'a'])
 
     def test_shared_condition_views_do_not_require_their_own_native_model(self):
-        from regression.acceleration import cache_counters, install_acceleration
+        from ml_service.regression.acceleration import cache_counters, install_acceleration
 
         monitor = SimpleNamespace(heads={"pressure": SimpleNamespace(target="pressure")})
         model = SimpleNamespace(state={"model": SimpleNamespace(), "condition_monitor": monitor})
@@ -166,7 +166,7 @@ class PerformanceTests(unittest.TestCase):
     def test_cached_classifier_can_be_used_during_a_cold_load(self):
         from collections import OrderedDict
 
-        from risk import artifacts
+        from ml_service.risk import artifacts
 
         started, release = threading.Event(), threading.Event()
         warm, cold = Path("warm").resolve(), Path("cold").resolve()
@@ -198,7 +198,7 @@ class PerformanceTests(unittest.TestCase):
         import sys
         from collections import OrderedDict
 
-        from risk import artifacts
+        from ml_service.risk import artifacts
 
         runtime_source = """import json
 class Model:
@@ -259,7 +259,7 @@ class Model:
                     sys.modules.pop(name, None)
 
     def test_row_fingerprints_match_original_for_all_cutoffs_and_replacements(self):
-        from telemetry.fingerprints import FrameFingerprints, frame_identity
+        from shared.telemetry.fingerprints import FrameFingerprints, frame_identity
 
         frame = pd.DataFrame(
             {
@@ -314,7 +314,7 @@ class Model:
 
     def test_sync_fleet_reuses_snapshot_jobs_in_configured_order(self):
         import main
-        from jobs.queue import CalculationQueue, DashboardCalculations
+        from ml_service.jobs.queue import CalculationQueue, DashboardCalculations
 
         calls = []
         boilers = [SimpleNamespace(key=("t", str(i)), tpp={"id": "t"}) for i in (5, 6)]
@@ -361,7 +361,7 @@ class Model:
         )
         from lib.preprocessing.cleaning import clean
 
-        from telemetry.causal_cleaning import cleaned_inputs
+        from shared.telemetry.causal_cleaning import cleaned_inputs
 
         rng = np.random.default_rng(42)
         frame = pd.DataFrame(

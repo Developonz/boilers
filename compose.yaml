@@ -14,7 +14,7 @@ services:
     container_name: digital_toir_predict
     build:
       context: .
-      dockerfile: docker/postgres.Dockerfile
+      dockerfile: postgres/Dockerfile
       args:
         POSTGRES_BASE_IMAGE: ${POSTGRES_BASE_IMAGE:-postgres:16}
     image: cd-postgres:16
@@ -36,7 +36,7 @@ services:
     container_name: data-prepare-toir
     build:
       context: .
-      dockerfile: docker/data.Dockerfile
+      dockerfile: backend/data_service/Dockerfile
     image: cd-data:local
     env_file:
       - path: ./backend/data.env
@@ -62,7 +62,6 @@ services:
       KHD_BATCH_HOURS: ${KHD_BATCH_HOURS:-24}
       KHD_BATCHES_PER_RUN: ${KHD_BATCHES_PER_RUN:-7}
       KHD_DISCRETE_TABLE: ${KHD_DISCRETE_TABLE:-}
-      KHD_DISCRETE_FILE: ${KHD_DISCRETE_FILE:-}
     volumes:
       - ${MONITORING_DATA_DIR:-./data}:/app/data:ro
       - ${MONITORING_MODELS_DIR:-./models}:/app/models:ro
@@ -82,7 +81,7 @@ services:
     container_name: predict-toir
     build:
       context: .
-      dockerfile: docker/ml.Dockerfile
+      dockerfile: backend/ml_service/Dockerfile
     image: cd-ml:local
     env_file:
       - path: ./backend/ml.env
@@ -120,7 +119,7 @@ services:
     container_name: backend-toir
     build:
       context: .
-      dockerfile: docker/backend.Dockerfile
+      dockerfile: backend/api/Dockerfile
     image: cd-backend:local
     environment:
       <<: *postgres-client
@@ -150,7 +149,7 @@ services:
     container_name: dashboard-toir
     build:
       context: .
-      dockerfile: docker/frontend.Dockerfile
+      dockerfile: frontend/Dockerfile
     image: cd-frontend:local
     environment:
       API_UPSTREAM: http://backend:8000

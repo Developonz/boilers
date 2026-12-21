@@ -6,7 +6,7 @@ from unittest.mock import patch
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from dashboard.review_routes import review_router
+from api.review_routes import review_router
 
 
 class ExpertAccessTests(unittest.TestCase):

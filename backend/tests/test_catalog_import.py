@@ -20,37 +20,37 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from psycopg import sql
 
-import auth as dashboard_auth
-from auth import get_keycloak_client, require_authentication
-from auth.security import require_export_authentication
-from dashboard import details as dashboard_details
-from dashboard.export_routes import (
+from shared import auth as dashboard_auth
+from shared.auth import get_keycloak_client, require_authentication
+from shared.auth.security import require_export_authentication
+from ml_service.dashboard import details as dashboard_details
+from api.export_routes import (
     ARCHIVE_EXPORTS,
     EXPORTS,
     archive_chunks,
     export_router,
 )
-from dashboard.fleet_registry import load_fleet
-from import_monitoring_data import main as import_command
-from jobs.backfill import HistoricalHours
-from regression.telemetry import read_hourly
-from storage.database import DatabaseSettings, PostgresStore
-from storage.fleet_import import import_fleet
-from telemetry.access import file_version, read_telemetry, telemetry_moment
-from telemetry.import_sources import (
+from ml_service.dashboard.fleet_registry import load_fleet
+from data_service.import_monitoring_data import main as import_command
+from ml_service.jobs.backfill import HistoricalHours
+from ml_service.regression.telemetry import read_hourly
+from shared.storage.database import DatabaseSettings, PostgresStore
+from shared.storage.fleet_import import import_fleet
+from shared.telemetry.access import file_version, read_telemetry, telemetry_moment
+from shared.telemetry.import_sources import (
     BoilerInput,
     Sensor,
     equipment_links,
     load_inputs,
     physical_sensors,
 )
-from telemetry.importer import (
+from shared.telemetry.importer import (
     TelemetryImportWorker,
     import_boiler,
     import_sources,
     source_fingerprint,
 )
-from telemetry.postgres_source import PostgresTelemetry
+from shared.telemetry.postgres_source import PostgresTelemetry
 
 
 class ExportAuthTest(unittest.TestCase):
@@ -278,7 +278,7 @@ class CatalogImportTest(unittest.TestCase):
 
             args = SimpleNamespace(boiler_id=[boiler_id], root=root, links=links, watch=True,
                                    check=False, allow_unmatched_links=False)
-            with patch("telemetry.importer.import_history") as history:
+            with patch("shared.telemetry.importer.import_history") as history:
                 import_sources(self.runtime, args)
                 history.assert_not_called()
             hour = self.runtime.dashboard_hour(("1", "К-1"), at, "dashboard", input_key="input")
@@ -369,7 +369,7 @@ class CatalogImportTest(unittest.TestCase):
                     "POSTGRES_DB": settings.dbname, "POSTGRES_USER": settings.user,
                     "FLEET_CONFIG": "data/saved-fleet.json",
                 }, clear=True),
-                patch("sys.argv", ["telemetry.importer.py", "--root", str(root),
+                patch("sys.argv", ["shared.telemetry.importer.py", "--root", str(root),
                                    "--env-file", str(root / "unused.env"), "--init-schema", "--import-fleet"]),
             ):
                 import_command()
@@ -739,15 +739,15 @@ class CatalogImportTest(unittest.TestCase):
             ))
             self.assertEqual(queue.due(unit, first, end, "models-v2", 12), [first, second, last, added])
 
-            with patch("telemetry.importer.import_boiler", side_effect=AssertionError("already imported")):
+            with patch("shared.telemetry.importer.import_boiler", side_effect=AssertionError("already imported")):
                 import_sources(self.owner, args)
 
     def test_bulk_history_scores_a_window_once_and_publishes_all_tables(self):
-        from dashboard.fleet_registry import Fleet
-        from dashboard.snapshot_cache import DashboardSnapshotCache
-        from dashboard.views import technical_state
-        from jobs.history_batch import HistoricalBatch
-        from jobs.queue import DashboardCalculations
+        from ml_service.dashboard.fleet_registry import Fleet
+        from ml_service.dashboard.snapshot_cache import DashboardSnapshotCache
+        from ml_service.dashboard.views import technical_state
+        from ml_service.jobs.history_batch import HistoricalBatch
+        from ml_service.jobs.queue import DashboardCalculations
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -789,7 +789,7 @@ class CatalogImportTest(unittest.TestCase):
             weekly = dict(kind='classifier', artifact='batch-risk', method='CatBoost', available='2025-01-01',
                 settings={}, probability=.8, threshold=.6, rule='configured', risk=True, confirmed=False,
                 details={'status': 'ok', 'horizonHours': 168})
-            with patch('jobs.history_batch._classifier', return_value={times[-1]: weekly}):
+            with patch('ml_service.jobs.history_batch._classifier', return_value={times[-1]: weekly}):
                 self.assertEqual(processor.run(boiler, pd.DatetimeIndex(leased).sort_values(), token), 3)
             self.assertEqual(len(calls), 1)
             self.assertEqual(queue.claim_many(unit, times)[1], [])

@@ -9,8 +9,8 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from dashboard import views as dashboard_views
-from telemetry.steam_load import add_model_load, steam_load
+from ml_service.dashboard import views as dashboard_views
+from shared.telemetry.steam_load import add_model_load, steam_load
 
 
 class SteamLoadTests(unittest.TestCase):
@@ -82,8 +82,8 @@ class SteamLoadTests(unittest.TestCase):
         self.assertIn('"steamOutputTph" in overview', cards)
 
     def test_classifier_projection_keeps_physical_components_of_derived_load(self):
-        from risk.classifier import ClassifierService
-        from telemetry.access import file_version
+        from ml_service.risk.classifier import ClassifierService
+        from shared.telemetry.access import file_version
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -12,9 +12,9 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from regression.acceleration import fast_causal_clean_numeric
-from regression.scoring_policy import install_scoring_policy
-from telemetry.repair_states import RepairSnapshots, operating_label
+from ml_service.regression.acceleration import fast_causal_clean_numeric
+from ml_service.regression.scoring_policy import install_scoring_policy
+from shared.telemetry.repair_states import RepairSnapshots, operating_label
 
 
 def write_snapshots(path, items, station="НИТЭЦ"):
@@ -27,7 +27,7 @@ def write_snapshots(path, items, station="НИТЭЦ"):
 
 class DashboardUpdatesTests(unittest.TestCase):
     def test_missing_primary_horizon_is_unscored_and_other_horizons_are_never_selected(self):
-        from risk.classifier import ClassifierHeads
+        from ml_service.risk.classifier import ClassifierHeads
 
         short = (pd.Timestamp("2025-02-01"), Path("24h"), {"options": {"horizon_hours": 24}})
         weekly = (pd.Timestamp("2025-01-01"), Path("168h"), {"options": {"horizon_hours": 168}})
@@ -40,7 +40,7 @@ class DashboardUpdatesTests(unittest.TestCase):
         self.assertEqual(head._select([weekly, short], pd.Timestamp("2025-03-01"))[1], weekly[1])
 
     def test_primary_classifier_keeps_unscored_status_and_prefers_matching_forecast(self):
-        from risk.classifier import ClassifierHeads, unavailable
+        from ml_service.risk.classifier import ClassifierHeads, unavailable
 
         heads = ClassifierHeads(Path("."), "unused", {
             "primary_horizon": 168, "models": [{"horizon_hours": 168}, {"horizon_hours": 168}],
@@ -63,7 +63,7 @@ class DashboardUpdatesTests(unittest.TestCase):
 
     def test_recommendation_only_names_equipment_and_contribution_rounding_is_shared(self):
         import main
-        from regression.types import SensorEval
+        from ml_service.regression.types import SensorEval
 
         se = SensorEval(
             "temperature",
@@ -92,7 +92,7 @@ class DashboardUpdatesTests(unittest.TestCase):
         self.assertEqual(parameter["recommendation"], "Проверить оборудование: Двигатель (M1).")
 
     def test_kts_chart_has_a_week_independently_of_sensor_window(self):
-        from dashboard.views import health_series
+        from ml_service.dashboard.views import health_series
 
         ix = pd.date_range("2026-01-01", periods=300, freq="h")
         health = pd.Series(90.0, index=ix)
@@ -108,8 +108,8 @@ class DashboardUpdatesTests(unittest.TestCase):
         self.assertEqual(len(health_series(ev, hours=168)), 6)
 
     def test_classifier_card_can_be_served_when_regressor_is_unavailable(self):
-        from dashboard.snapshots import SnapshotService
-        from regression.types import DataUnavailable
+        from ml_service.dashboard.snapshots import SnapshotService
+        from ml_service.regression.types import DataUnavailable
 
         at = pd.Timestamp("2025-01-01")
         risk = {"status": "ok", "risk": True, "label": "Есть", "asOf": at.isoformat()}
@@ -122,7 +122,7 @@ class DashboardUpdatesTests(unittest.TestCase):
         presenter = SimpleNamespace(store=SimpleNamespace(enabled=False), repairs=SimpleNamespace(lookup=lambda *_: {}))
         snapshots = SnapshotService(SimpleNamespace(boilers=[boiler]), presenter, False, None, None)
         with (
-            patch("dashboard.snapshots.telemetry_moment", return_value=(at, {})),
+            patch("ml_service.dashboard.snapshots.telemetry_moment", return_value=(at, {})),
             patch.object(snapshots, "get_bundle", side_effect=DataUnavailable("regressor unavailable")),
             patch.object(snapshots, "assess_risk", return_value=risk),
         ):
@@ -131,7 +131,7 @@ class DashboardUpdatesTests(unittest.TestCase):
         self.assertIsNone(payload["summary"]["healthScore"])
 
     def test_bundle_cache_refreshes_state_when_only_repair_file_changes(self):
-        from dashboard.snapshots import SnapshotService
+        from ml_service.dashboard.snapshots import SnapshotService
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "repairs.csv"
@@ -153,7 +153,7 @@ class DashboardUpdatesTests(unittest.TestCase):
             fleet = SimpleNamespace(boilers=[boiler], select=lambda: boiler)
             snapshots = SnapshotService(fleet, presenter, False, None, None)
             with (
-                patch("dashboard.snapshots.telemetry_moment", return_value=(ev.at, {})),
+                patch("ml_service.dashboard.snapshots.telemetry_moment", return_value=(ev.at, {})),
                 patch.object(snapshots, "paused_bundle", side_effect=lambda _, at, state: bundle(ev, boiler, state)),
             ):
                 original = snapshots.get_bundle(None)

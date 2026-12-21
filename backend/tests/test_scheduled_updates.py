@@ -13,11 +13,11 @@ import pandas as pd
 import psycopg
 from psycopg import sql
 
-from jobs.monthly_inputs import RepairLabels, write_snapshot
-from model_packages.scheduled import release_key, write_index
-from regression.artifacts import deployed_regressor, regressor_candidates
-from storage.database import DatabaseSettings, PostgresStore
-from telemetry.warehouse import WarehouseSettings, sync_once
+from ml_service.jobs.monthly_inputs import RepairLabels, write_snapshot
+from shared.model_packages.scheduled import release_key, write_index
+from ml_service.regression.artifacts import deployed_regressor, regressor_candidates
+from shared.storage.database import DatabaseSettings, PostgresStore
+from data_service.warehouse import WarehouseSettings, sync_once
 
 
 class ScheduledDeploymentTest(unittest.TestCase):

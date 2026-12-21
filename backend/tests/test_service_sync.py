@@ -8,8 +8,8 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 from fastapi.testclient import TestClient
 
-import data_service
-from telemetry import warehouse as wh
+from data_service import app as data_service
+from data_service import warehouse as wh
 
 
 class WarehouseTests(unittest.TestCase):

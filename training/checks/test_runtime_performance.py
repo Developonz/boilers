@@ -165,7 +165,7 @@ class RuntimePerformanceTests(unittest.TestCase):
     def test_dashboard_aakr_reuses_context_with_exact_moving_window_results(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, MODEL_ACCELERATION="1"):
             with patch.object(sys, "path", [str(ROOT.parent / "backend"), *sys.path]):
-                from regression.service import RegressorService
+                from ml_service.regression.service import RegressorService
 
             cfg = fixture(temporary)
             cfg["models"] = ["AAKR"]

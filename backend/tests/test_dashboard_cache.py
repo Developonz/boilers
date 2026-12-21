@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 
-from dashboard.snapshot_cache import DashboardSnapshotCache
+from ml_service.dashboard.snapshot_cache import DashboardSnapshotCache
 
 
 class Store:
@@ -252,15 +252,15 @@ class DashboardCacheTests(unittest.TestCase):
     def test_postgres_cache_miss_uses_revision_without_reading_raw_telemetry(self):
         from unittest.mock import patch
 
-        from telemetry.postgres_source import PostgresTelemetry
+        from shared.telemetry.postgres_source import PostgresTelemetry
 
         path = PostgresTelemetry(self.store, 1, {})
         self.boiler.service.hourly_path = path
         self.store.dashboard_hour = lambda *args, **kwargs: None
         cache = DashboardSnapshotCache(self.store, hourly_renderer=lambda *args: None)
         version = ("postgresql:test", 6, 0, 0)
-        with (patch("dashboard.snapshot_cache.telemetry_moment", return_value=(self.at, {})),
-              patch("dashboard.snapshot_cache.file_version", return_value=version),
+        with (patch("ml_service.dashboard.snapshot_cache.telemetry_moment", return_value=(self.at, {})),
+              patch("ml_service.dashboard.snapshot_cache.file_version", return_value=version),
               patch.object(cache, "model_identity", return_value="model"),
               patch.object(cache, "input_identity", side_effect=AssertionError("full telemetry read"))):
             snapshot = cache.get(self.at, self.boiler, self.compute)

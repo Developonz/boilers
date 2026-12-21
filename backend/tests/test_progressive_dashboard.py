@@ -10,15 +10,15 @@ import anyio.to_thread
 import httpx
 from fastapi.testclient import TestClient
 
-import auth as dashboard_auth
-from dashboard import views as dashboard_views
-from jobs.queue import CalculationQueue, DashboardCalculations
+from shared import auth as dashboard_auth
+from ml_service.dashboard import views as dashboard_views
+from ml_service.jobs.queue import CalculationQueue, DashboardCalculations
 
 
 class AsyncDashboardTests(unittest.IsolatedAsyncioTestCase):
     async def test_waiting_and_cancelled_call_leave_http_worker_and_shared_job_available(self):
         import main
-        from dashboard.fleet_registry import Fleet
+        from ml_service.dashboard.fleet_registry import Fleet
 
         started, release = threading.Event(), threading.Event()
         boiler = SimpleNamespace(key=("t", "1"), tpp={"id": "t"}, unit={"id": "1"})
@@ -62,7 +62,7 @@ class AsyncDashboardTests(unittest.IsolatedAsyncioTestCase):
             calculations.close()
 
     async def test_keycloak_session_reuses_transport_and_keeps_requests_stateless(self):
-        from auth import KeycloakClient
+        from shared.auth import KeycloakClient
 
         requests = []
 
@@ -76,7 +76,7 @@ class AsyncDashboardTests(unittest.IsolatedAsyncioTestCase):
             return client(*args, **kwargs, transport=httpx.MockTransport(handle))
 
         keycloak = KeycloakClient(server_url="https://sso.example.com")
-        with patch("auth.keycloak_client.httpx.AsyncClient", side_effect=make_client) as factory:
+        with patch("shared.auth.keycloak_client.httpx.AsyncClient", side_effect=make_client) as factory:
             async with keycloak.session():
                 await keycloak.get_user_info("first")
                 await keycloak.get_user_info("second")
@@ -88,7 +88,7 @@ class AsyncDashboardTests(unittest.IsolatedAsyncioTestCase):
 class ProgressiveDashboardTests(unittest.TestCase):
     def test_detail_selection_restores_only_selected_boiler_during_fleet_load(self):
         import main
-        from dashboard.fleet_registry import Fleet
+        from ml_service.dashboard.fleet_registry import Fleet
 
         boilers = [SimpleNamespace(key=("t", str(i)), tpp={"id": "t"}, unit={"id": str(i)})
                    for i in range(3)]
@@ -133,7 +133,7 @@ class ProgressiveDashboardTests(unittest.TestCase):
 
     def test_selected_response_does_not_wait_for_the_rest_and_polling_does_not_recompute(self):
         import main
-        from dashboard.fleet_registry import Fleet
+        from ml_service.dashboard.fleet_registry import Fleet
 
         selected_started, selected_release = threading.Event(), threading.Event()
         background_started, background_release = threading.Event(), threading.Event()

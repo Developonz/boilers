@@ -2,12 +2,12 @@
 
 import os
 
-from dashboard.settings import BASE_DIR, load_local_env
+from ml_service.dashboard.settings import BASE_DIR, load_local_env
 
 load_local_env(BASE_DIR)
 
-from dashboard.application import create_app
-from dashboard.runtime import DashboardRuntime
+from ml_service.dashboard.application import create_app
+from ml_service.dashboard.runtime import DashboardRuntime
 
 runtime = DashboardRuntime.from_environment(BASE_DIR)
 app = create_app(runtime)
@@ -16,7 +16,7 @@ app = create_app(runtime)
 if __name__ == "__main__":
     import uvicorn
 
-    from regression.types import DataUnavailable
+    from ml_service.regression.types import DataUnavailable
 
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8000"))

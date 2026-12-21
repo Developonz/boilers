@@ -26,7 +26,7 @@ from test_direct_risk import context
 ClassifierService = None
 if os.environ.get("BOILER_TEST_BACKEND"):
     sys.path.insert(0, os.environ["BOILER_TEST_BACKEND"])
-    from risk.classifier import ClassifierService
+    from ml_service.risk.classifier import ClassifierService
 
 
 class PreparationCompatibilityTests(unittest.TestCase):
@@ -155,8 +155,8 @@ class ClassifierDeploymentTests(unittest.TestCase):
 
     @unittest.skipUnless(ClassifierService, "Set BOILER_TEST_BACKEND for server integration")
     def test_dashboard_reuses_native_preparation_without_changing_hourly_features(self):
-        from risk.preparation import classifier_source
-        from risk.artifacts import load_classifier as server_load
+        from ml_service.risk.preparation import classifier_source
+        from ml_service.risk.artifacts import load_classifier as server_load
 
         self.assertTrue((self.export / "runtime_ref.json").exists())
         model = server_load(self.export)
