@@ -12,12 +12,12 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import psycopg
-from psycopg import sql
-
 from data_tools.opc_hourly import STATUS_GOOD, hourly_values
+from psycopg import sql
 from storage.database import PostgresStore
 from storage.keys import lock_number
 
+from .discrete import fill_labels, load_dictionary
 from .importer import publish_telemetry_revision
 from .repair_states import _unit
 
@@ -68,6 +68,7 @@ class WarehouseSettings:
     batches: int
     carry_hours: int
     discrete_table: str
+    discrete_file: str = ""
 
     @classmethod
     def from_env(cls, dashboard_timezone):
@@ -89,20 +90,21 @@ class WarehouseSettings:
         if overlap >= batch_hours * batches:
             raise ValueError("KHD_LOOKBACK_HOURS должен быть меньше KHD_BATCH_HOURS × KHD_BATCHES_PER_RUN")
         return cls(
-            connection=dict(
-                host=host, port=bounded("PORT", 5432, 1, 65535),
-                user=user, password=os.getenv("KHD_PASSWORD", ""),
-                dbname=os.getenv("KHD_DB", "dw"), sslmode=os.getenv("KHD_SSLMODE", "prefer"),
-                connect_timeout=10, application_name="data-prepare-toir",
-                options="-c default_transaction_read_only=on -c statement_timeout=120000",
-            ),
+            connection={
+                "host": host, "port": bounded("PORT", 5432, 1, 65535),
+                "user": user, "password": os.getenv("KHD_PASSWORD", ""),
+                "dbname": os.getenv("KHD_DB", "dw"), "sslmode": os.getenv("KHD_SSLMODE", "prefer"),
+                "connect_timeout": 10, "application_name": "data-prepare-toir",
+                "options": "-c default_transaction_read_only=on -c statement_timeout=120000",
+            },
             schema=os.getenv("KHD_SCHEMA", "dw_gen"), timezone=timezone,
             station=os.getenv("KHD_STATION_ID") or None,
             start=utc_hour(start, dashboard_timezone) if start else None,
             lag=bounded("LAG_MINUTES", 10, 0, 59),
             overlap=overlap, batch_hours=batch_hours, batches=batches,
             carry_hours=bounded("MAX_CARRY_HOURS", 24, 1, 720),
-            discrete_table=os.getenv("KHD_DISCRETE_TABLE", ""),
+            discrete_table=os.getenv("KHD_DISCRETE_TABLE", "").strip(),
+            discrete_file=os.getenv("KHD_DISCRETE_FILE", "").strip(),
         )
 
     def through(self, now):
@@ -126,7 +128,10 @@ class OpcWarehouse:
         text = sql.SQL("v.{}::text").format(text_column) if text_column else sql.SQL("NULL::text")
         decode = sql.SQL("")
         extra_item = sql.SQL("")
-        if settings.discrete_table and not text_column:
+        self.labels = None
+        if settings.discrete_file:
+            self.labels = load_dictionary(settings.discrete_file, settings.station)
+        elif settings.discrete_table and not text_column:
             dictionary = sql.Identifier(settings.schema, settings.discrete_table)
             names = column_names(connection, dictionary)
             extra_item = sql.SQL(", {} AS discrete_code").format(column(item_columns, "kod_diskret"))
@@ -198,10 +203,12 @@ class OpcWarehouse:
                 raw["t"] = raw["t"].dt.tz_convert("UTC")
                 raw["v"] = pd.to_numeric(raw["v"], errors="coerce").astype(float)
                 raw.loc[~np.isfinite(raw["v"]), "v"] = np.nan
+                numeric = sensor["signal_type"] == "numeric"
+                if not numeric and self.labels is not None:
+                    fill_labels(raw, self.labels, _unit(sensor["boiler_name"]), code)
                 raw = raw.drop_duplicates()
                 if raw["t"].duplicated().any():
                     raise ValueError(f"КХД: конфликтующие значения OPC {code} на одной отметке времени")
-                numeric = sensor["signal_type"] == "numeric"
                 values = hourly_values(raw, "num" if numeric else "txt", edges, start,
                                        max_age_seconds=settings.carry_hours * 3600)
                 for hour, value in zip(hours, values):

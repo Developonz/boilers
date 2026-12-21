@@ -75,7 +75,7 @@ class SteamLoadTests(unittest.TestCase):
         self.assertEqual(overview["steamLoadSources"], card["steamLoadSources"])
 
     def test_frontend_never_overrides_load_with_parameter_name_search(self):
-        src = Path(__file__).resolve().parents[2] / "predictive_maintenance_dashboard/src"
+        src = Path(__file__).resolve().parents[2] / "frontend/src"
         app = (src / "App.jsx").read_text(encoding="utf-8")
         cards = (src / "dashboard" / "boilerCards.js").read_text(encoding="utf-8")
         self.assertNotIn("load?.current ?? overview?.steamOutputTph", app + cards)

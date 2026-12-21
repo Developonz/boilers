@@ -20,7 +20,7 @@ def spa_router(dist_dir, version):
             "version": version,
             "status": "running",
             "docs": "/docs",
-            "hint": "Сборка фронтенда не найдена. Выполните: cd predictive_maintenance_dashboard && npm run build",
+            "hint": "Сборка фронтенда не найдена. Выполните: cd frontend && npm run build",
         }
 
     @router.get("/{path:path}", include_in_schema=False)

@@ -7,9 +7,10 @@ training/runs/
 training/saved_model_checks/
 catboost_info/
 node_modules/
-/predictive_maintenance_dashboard/dist/
+/frontend/dist/
 tests/
 !/backend/tests/
 
 /backend/data.env
 /backend/ml.env
+/New folder/

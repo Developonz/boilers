@@ -1,6 +1,6 @@
 FROM node:22-bookworm-slim AS build
 WORKDIR /app
-COPY predictive_maintenance_dashboard/package.json predictive_maintenance_dashboard/package-lock.json ./
+COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund \
     && if ! node -e 'require("rollup")'; then \
          pkg="@rollup/rollup-linux-$(node -p process.arch)-gnu" \
@@ -10,8 +10,8 @@ RUN npm ci --no-audit --no-fund \
          && tar -xf "$archive" --strip-components=1 -C "node_modules/$pkg" \
          && node -e 'require("rollup")'; \
        fi
-COPY predictive_maintenance_dashboard/index.html predictive_maintenance_dashboard/vite.config.js predictive_maintenance_dashboard/tsconfig.json ./
-COPY predictive_maintenance_dashboard/src ./src
+COPY frontend/index.html frontend/vite.config.js frontend/tsconfig.json ./
+COPY frontend/src ./src
 RUN npm run build
 
 FROM node:22-bookworm-slim

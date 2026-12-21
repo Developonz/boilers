@@ -49,7 +49,7 @@ class DashboardSettings:
 
     @property
     def dist_dir(self):
-        return self.base_dir / "predictive_maintenance_dashboard" / "dist"
+        return self.base_dir / "frontend" / "dist"
 
     @classmethod
     def from_environment(cls, base_dir, store):
