@@ -1,9 +1,0 @@
-[
-  {
-    "experiment": "test__local__К-1__AAKR__related__0",
-    "unit": "К-1",
-    "status": "running",
-    "cutoff": "2025-11-01 00:00:00",
-    "model_status": "candidate_rejected"
-  }
-]

@@ -1,0 +1,251 @@
+/* Keep the page geometry while independent calculations finish. */
+.loading-block {
+  position: relative;
+  overflow: hidden;
+  min-height: 60px;
+}
+.skeleton-line {
+  display: block;
+  height: 15px;
+  width: 78%;
+  margin: 12px 0;
+  border-radius: 3px;
+  background: linear-gradient(
+    100deg,
+    var(--raised) 20%,
+    var(--border) 45%,
+    var(--raised) 70%
+  );
+  background-size: 250% 100%;
+  animation: skeleton-wave 1.8s ease-in-out infinite;
+}
+.skeleton-line:nth-child(2n) {
+  width: 56%;
+}
+@keyframes skeleton-wave {
+  to {
+    background-position: -250% 0;
+  }
+}
+.block-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--fg);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  font-size: 12px;
+  z-index: 1;
+}
+.block-loading.is-compact {
+  font-size: 10px;
+  gap: 5px;
+}
+.inline-loader {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  border: 2px solid var(--border);
+  border-top-color: var(--cyan);
+  border-radius: 50%;
+  animation: spin 0.85s linear infinite;
+}
+.is-compact .inline-loader {
+  width: 12px;
+  height: 12px;
+  flex-basis: 12px;
+}
+.calculation-notice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.calculation-notice > span:last-child:not(.inline-loader) {
+  margin-left: 8px;
+}
+.skeleton-tab {
+  padding: 12px 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.skeleton-tab.active {
+  color: var(--cyan);
+  border-bottom: 2px solid var(--cyan);
+}
+.dashboard-skeleton .panel {
+  min-height: 200px;
+  padding: 18px;
+}
+.dashboard-skeleton .panel h2 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.dashboard-skeleton .loading-block > h2,
+.dashboard-skeleton .is-big > span:first-child {
+  position: relative;
+  z-index: 2;
+}
+.dashboard-skeleton .skeleton-chart {
+  min-height: 300px;
+}
+.ghost-chart {
+  height: 210px;
+  margin-top: 20px;
+  background: repeating-linear-gradient(
+    to top,
+    transparent 0 40px,
+    var(--border) 41px 42px
+  );
+}
+.skeleton-table {
+  min-height: 370px !important;
+}
+.boiler-pending {
+  display: block;
+  min-height: 53px;
+}
+.boiler-pending .skeleton-line {
+  height: 10px;
+  margin: 9px 0;
+}
+.fleet-pending {
+  min-height: 31px;
+}
+.fleet-pending .skeleton-line {
+  height: 10px;
+  margin: 9px 0;
+}
+.fleet-boiler.is-calculating {
+  border-style: dashed;
+}
+.unit-results.is-refreshing :is(.panel, .equipment-status-strip > div) {
+  position: relative;
+}
+.unit-results.is-refreshing :is(.panel, .equipment-status-strip > div)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--surface) 65%, transparent);
+  cursor: progress;
+}
+.unit-results.is-refreshing :is(.panel, .equipment-status-strip > div)::before {
+  content: "";
+  position: absolute;
+  top: calc(50% - 9px);
+  left: calc(50% - 9px);
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--border);
+  border-top-color: var(--cyan);
+  border-radius: 50%;
+  z-index: 4;
+  animation: spin 0.85s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-line,
+  .inline-loader,
+  .unit-results.is-refreshing ::before {
+    animation: none;
+  }
+}
+.rejected-parameters > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  padding: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.rejected-parameters > summary::-webkit-details-marker {
+  display: none;
+}
+.rejected-parameters summary b {
+  font-size: 11px;
+  font-weight: 400;
+}
+.rejected-parameters summary .icon {
+  margin-left: auto;
+}
+.rejected-parameters[open] summary .icon {
+  transform: rotate(180deg);
+}
+.rejected-parameters > p {
+  color: var(--muted);
+  font-size: 11px;
+  padding: 0 12px 12px;
+}
+.rejected-list > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--line);
+  padding: 12px;
+  text-align: left;
+}
+.rejected-list > button:hover {
+  background: var(--hover);
+}
+.rejected-list strong {
+  display: block;
+  font-weight: 550;
+  font-size: 12px;
+}
+.rejected-list small {
+  display: block;
+  color: var(--muted);
+  font-size: 10px;
+  margin-top: 4px;
+}
+.rejected-empty {
+  padding: 0 12px 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+@media (max-width: 900px) {
+  .fleet-station-row {
+    grid-template-columns: 110px minmax(0, 1fr);
+    gap: 10px;
+  }
+  .fleet-stations {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 650px) {
+  .app-brand strong {
+    font-size: 16px;
+  }
+  .risk-bar {
+    grid-template-columns: 23px minmax(0, 1fr) 70px 35px;
+    gap: 8px;
+  }
+  .fleet-station-row {
+    display: flex;
+    flex-direction: column;
+  }
+  .fleet-station-title {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .fleet-boilers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rejected-list > button {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

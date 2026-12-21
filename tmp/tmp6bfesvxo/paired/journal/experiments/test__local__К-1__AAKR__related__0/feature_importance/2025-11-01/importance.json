@@ -1,9 +1,0 @@
-{
-  "contract": 1,
-  "fingerprint": "3c05dec73e913f36a2e9214f4eabbbc6dff21241a85e27aaa296f721387f7754",
-  "type": "PredictionValuesChange",
-  "meaning": "global model reliance, not direction or cause of a specific anomaly",
-  "previous_version": "C:\\Users\\zapru\\Desktop\\ЦД\\tmp\\tmp6bfesvxo\\paired\\journal\\experiments\\test__local__К-1__AAKR__related__0\\feature_importance\\2025-10-01",
-  "weights_token": "d5d0e231779c4ee89c81324be95f1705",
-  "aggregation": "equal mean across available target models; constant/untrained targets excluded"
-}

@@ -27,6 +27,7 @@ DIRECT_DEFAULTS = dict(
     test_end=None,
     restore=True,
     allow_single_class_evaluation=False,
+    deployment_only=False,
     macro_thresholds=True,
     alarm_selection=False,
     alarm_persist_hours=3,
@@ -44,6 +45,8 @@ def direct_options(overrides=None):
         raise ValueError("Неизвестные параметры: " + str(sorted(extra)))
     if options["window_hours"] != 24:
         raise ValueError("Этот контракт признаков рассчитан на окно 24 часа.")
+    if not isinstance(options["deployment_only"], bool):
+        raise ValueError("deployment_only должен быть bool")
     for name in ("lags_hours", "trends_hours", "delta_hours", "switch_hours"):
         if any((h <= 0 or h > 24 for h in options[name])):
             raise ValueError(name + ": допустимы часы от 0 до 24.")

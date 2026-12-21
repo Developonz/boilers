@@ -411,7 +411,8 @@ class QualityLifecycleTests(unittest.TestCase):
             periods = pd.read_csv(Path(cfg["output"]) / "comparison_periods.csv")
             self.assertEqual(set(periods.policy), {"adaptive", "frozen_initial"})
             self.assertTrue((folder.parent.parent / "frozen/mean__instant__1.0.parquet").exists())
-            self.assertTrue((folder / "feature_importance.csv").exists())
+            self.assertFalse((folder / "feature_importance.csv").exists())
+            self.assertTrue((folder.parents[2] / "feature_importance.csv").exists())
             from lib.reporting.notebook import show_detail
 
             with self.assertRaisesRegex(ValueError, "Нет сохранённой важности"):

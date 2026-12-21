@@ -41,6 +41,7 @@ def _direct_save_reports(package, folder):
                 categorical_columns=package["categorical"],
                 dropped_columns=package["dropped_columns"],
                 score_status=package["score_status"],
+                training_purpose=package.get("training_purpose", "evaluation"),
                 available_at=package["available_at"],
                 alarm_step=package.get("alarm_step", "1h"),
                 train_prevalence=package.get("train_prevalence"),

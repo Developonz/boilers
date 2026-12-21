@@ -17,6 +17,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
 
+from lib.reporting.conditions import diagnostics_for_model
 from lib.artifacts.checkpoints import semantic_config
 from lib.config import experiments, load
 from lib.config.detectors import experiment_config
@@ -333,7 +334,7 @@ class MemoryPublicationTests(unittest.TestCase):
             tokens = set()
             for row in registry.itertuples():
                 folder = Path(row.model_dir)
-                meta = json.loads((folder / "aakr.json").read_text(encoding="utf-8"))
+                meta = json.loads((diagnostics_for_model(folder) / "aakr.json").read_text(encoding="utf-8"))
                 self.assertEqual(meta["policy"]["memory_selection"], row.aakr_memory_selection)
                 self.assertEqual(meta["spread_mode"], row.aakr_spread_mode)
                 config = json.loads((folder / "config.json").read_text(encoding="utf-8"))

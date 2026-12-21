@@ -128,7 +128,7 @@ class AutomaticExportTests(unittest.TestCase):
 
     def test_dashboard_loads_shared_classifier_with_same_probabilities(self):
         sys.path.insert(0, str(ROOT.parent / "backend"))
-        from classifier_service import _load as dashboard_load
+        from risk.artifacts import load_classifier as dashboard_load
 
         folder = self.fit_folder / "model"
         at = self.context["frame"].index[2200]

@@ -1,0 +1,29 @@
+{
+  "units": {
+    "К-5": ["1", "ka-5"]
+  },
+  "repairs": "/app/data/Ремонты_НИТЭЦ.csv",
+  "repairs_shift_hours": 5,
+  "training": {
+    "groups": {"БКЗ-500": ["К-5"]},
+    "sensor_file": "/app/data/sensor_roles.xlsx",
+    "sensor_rules": "/app/data/sensor_rules.json",
+    "first_test": "2025-03-01",
+    "run_thresholds": {"К-5": 140},
+    "models": ["AAKR"],
+    "feature_sets": ["conditions"],
+    "scenarios": ["local"],
+    "threads": 2
+  },
+  "regressors": {"К-5": null},
+  "classifiers": [
+    {
+      "scope": "unit",
+      "name": "К-5",
+      "horizon_hours": 168,
+      "variant": "numeric",
+      "validation_days": 0
+    }
+  ],
+  "max_classifier_mb": 2048
+}

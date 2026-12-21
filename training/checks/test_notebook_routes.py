@@ -54,8 +54,8 @@ class NotebookRouteTests(unittest.TestCase):
         values = saved_settings(
             ROOT / "02_Регрессоры.ipynb", names=("RUN_MODE", "SETTINGS", "PROFILE")
         )
-        self.assertEqual(values["RUN_MODE"], "single")
-        self.assertEqual(values["SETTINGS"]["models"], ["CatBoost"])
+        self.assertEqual(values["RUN_MODE"], "zone_comparison")
+        self.assertEqual(values["SETTINGS"]["models"], ["AAKR"])
         self.assertTrue(values["PROFILE"]["enabled"])
 
     def test_comparison_preserves_selection_and_rejects_different_telemetry(self):

@@ -129,6 +129,11 @@ class SourceCatalog:
             )
         ):
             raise ValueError("Repair metadata cannot be assigned a predictor/target role")
+        if any(
+            r["role"] != "exclude" and str(r["original"]).strip().casefold().startswith("event_")
+            for rows in roles.values() for r in rows
+        ):
+            raise ValueError("Event journal annotations cannot be predictor features or targets")
         for members in cfg["groups"].values():
             aligned, _ = self.schema.align_load_roles({u: roles[u] for u in members})
             roles.update(aligned)

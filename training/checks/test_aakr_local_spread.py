@@ -14,6 +14,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
+from lib.reporting.conditions import diagnostics_for_model
 from lib.artifacts.checkpoints import legacy_compatible, semantic_config
 from lib.artifacts.serialization import load_artifact
 from lib.config import experiments, load
@@ -245,7 +246,7 @@ class LocalSpreadTests(unittest.TestCase):
             raw = raw.assign(TimeValue=pd.to_datetime(raw.TimeValue)).set_index("TimeValue")
             for row in models.itertuples():
                 folder = Path(row.model_dir)
-                metadata = json.loads((folder / "aakr.json").read_text(encoding="utf-8"))
+                metadata = json.loads((diagnostics_for_model(folder) / "aakr.json").read_text(encoding="utf-8"))
                 self.assertEqual(metadata["spread_mode"], "local")
                 self.assertTrue((folder / "runtime_ref.json").is_file())
                 frozen, native = load_detector(folder), Model(folder)

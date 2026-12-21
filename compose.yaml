@@ -1,0 +1,176 @@
+name: digital-toir
+
+x-postgres-client: &postgres-client
+  POSTGRES_ENABLED: "true"
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:-monitoring}
+  POSTGRES_USER: ${POSTGRES_USER:-monitoring}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+services:
+  postgres:
+    networks: [storage]
+    container_name: digital_toir_predict
+    build:
+      context: .
+      dockerfile: docker/postgres.Dockerfile
+      args:
+        POSTGRES_BASE_IMAGE: ${POSTGRES_BASE_IMAGE:-postgres:16}
+    image: cd-postgres:16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-monitoring}
+      POSTGRES_USER: ${POSTGRES_USER:-monitoring}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+    restart: unless-stopped
+
+  data-service:
+    networks: [storage]
+    container_name: data-prepare-toir
+    build:
+      context: .
+      dockerfile: docker/data.Dockerfile
+    image: cd-data:local
+    env_file:
+      - path: ./backend/data.env
+        required: false
+    environment:
+      <<: *postgres-client
+      POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-digital_toir_predict}
+      DASHBOARD_TIMEZONE: ${DASHBOARD_TIMEZONE:-Asia/Irkutsk}
+      KHD_ENABLED: ${KHD_ENABLED:-false}
+      KHD_HOST: ${KHD_HOST:-}
+      KHD_PORT: ${KHD_PORT:-5432}
+      KHD_USER: ${KHD_USER:-}
+      KHD_PASSWORD: ${KHD_PASSWORD:-}
+      KHD_DB: ${KHD_DB:-dw}
+      KHD_SCHEMA: ${KHD_SCHEMA:-dw_gen}
+      KHD_SSLMODE: ${KHD_SSLMODE:-prefer}
+      KHD_TIMEZONE: ${KHD_TIMEZONE:-${DASHBOARD_TIMEZONE:-Asia/Irkutsk}}
+      KHD_STATION_ID: ${KHD_STATION_ID:-}
+      KHD_START_AT: ${KHD_START_AT:-}
+      KHD_LAG_MINUTES: ${KHD_LAG_MINUTES:-10}
+      KHD_LOOKBACK_HOURS: ${KHD_LOOKBACK_HOURS:-2}
+      KHD_MAX_CARRY_HOURS: ${KHD_MAX_CARRY_HOURS:-24}
+      KHD_BATCH_HOURS: ${KHD_BATCH_HOURS:-24}
+      KHD_BATCHES_PER_RUN: ${KHD_BATCHES_PER_RUN:-7}
+      KHD_DISCRETE_TABLE: ${KHD_DISCRETE_TABLE:-}
+    volumes:
+      - ${MONITORING_DATA_DIR:-./data}:/app/data:ro
+      - ${MONITORING_MODELS_DIR:-./models}:/app/models:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8002/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  ml-service:
+    networks: [storage]
+    container_name: predict-toir
+    build:
+      context: .
+      dockerfile: docker/ml.Dockerfile
+    image: cd-ml:local
+    env_file:
+      - path: ./backend/ml.env
+        required: false
+    environment:
+      <<: *postgres-client
+      POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-digital_toir_predict}
+      DASHBOARD_TIMEZONE: ${DASHBOARD_TIMEZONE:-Asia/Irkutsk}
+      TELEMETRY_IMPORT_ENABLED: "false"
+      DATA_SERVICE_URL: http://data-service:8002
+      DATA_SOURCE: hourly
+      ML_INTERNAL_TOKEN: ${ML_INTERNAL_TOKEN:?Set ML_INTERNAL_TOKEN in .env}
+      MONTHLY_TRAIN_CONFIG: ${MONTHLY_TRAIN_CONFIG:-}
+      MONTHLY_TRAIN_WORKDIR: /app/training-state
+      MONTHLY_MODELS_ROOT: /app/models
+      MONTHLY_TRAIN_DAY: ${MONTHLY_TRAIN_DAY:-2}
+      MONTHLY_TRAIN_HOUR: ${MONTHLY_TRAIN_HOUR:-2}
+    volumes:
+      - ${MONITORING_DATA_DIR:-./data}:/app/data:ro
+      - ${MONITORING_MODELS_DIR:-./models}:/app/models
+      - training-state:/app/training-state
+    depends_on:
+      data-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/api/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  backend:
+    networks: [storage, web]
+    container_name: backend-toir
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    image: cd-backend:local
+    environment:
+      <<: *postgres-client
+      POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-digital_toir_predict}
+      DASHBOARD_TIMEZONE: ${DASHBOARD_TIMEZONE:-Asia/Irkutsk}
+      ML_SERVICE_URL: http://ml-service:8001
+      ML_INTERNAL_TOKEN: ${ML_INTERNAL_TOKEN:?Set ML_INTERNAL_TOKEN in .env}
+      KEYCLOAK_SERVER_URL: ${KEYCLOAK_SERVER_URL:-https://kc.enplus.group}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-ENTAPP}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-digitaltoir}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?Set KEYCLOAK_CLIENT_SECRET in .env}
+      ML_REQUEST_TIMEOUT: ${ML_REQUEST_TIMEOUT:-300}
+      API_URL: ${PUBLIC_URL:-http://localhost:8000}
+      APP_URL: ${PUBLIC_URL:-http://localhost:8000}
+    depends_on:
+      ml-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/health', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  frontend:
+    networks: [web]
+    container_name: dashboard-toir
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+    image: cd-frontend:local
+    environment:
+      API_UPSTREAM: http://backend:8000
+    ports:
+      - "${FRONTEND_BIND:-0.0.0.0}:${FRONTEND_PORT:-8000}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+networks:
+  web:
+  storage:
+
+volumes:
+  training-state:
+  postgres-data:
+    external: true
+    name: ${POSTGRES_VOLUME:-pgdata}

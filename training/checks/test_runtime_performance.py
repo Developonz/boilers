@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -161,6 +162,41 @@ def fixture(root):
 
 
 class RuntimePerformanceTests(unittest.TestCase):
+    def test_dashboard_aakr_reuses_context_with_exact_moving_window_results(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, MODEL_ACCELERATION="1"):
+            with patch.object(sys, "path", [str(ROOT.parent / "backend"), *sys.path]):
+                from regression.service import RegressorService
+
+            cfg = fixture(temporary)
+            cfg["models"] = ["AAKR"]
+            cfg["threshold_policy"]["methods"] = ["global"]
+            cfg["aakr_policy"].update(memory_rows=60, bandwidth="adaptive")
+            with redirect_stdout(io.StringIO()):
+                run(cfg)
+            folder = Path(pd.read_csv(Path(temporary) / "out/models.csv").iloc[-1].model_dir)
+            self.assertTrue((folder / "runtime_ref.json").exists())
+            data = Path(temporary) / "source" / "К-1" / "hourly.parquet"
+
+            def service():
+                return RegressorService(Path(temporary), str(data), str(folder), "mean::instant", 264,
+                                 24, .5, 3, (1, 2, 3))
+
+            baseline, accelerated = service(), service()
+            hours = pd.date_range("2024-03-31 21:00", periods=8, freq="h")
+            hits = encoded_hits = 0
+            for at in hours:
+                with patch.dict(os.environ, MODEL_ACCELERATION="0"):
+                    expected = baseline.evaluate(at)
+                actual = accelerated.evaluate(at)
+                hits += accelerated.last_performance["context_rows_reused"]
+                encoded_hits += accelerated.last_performance["encoding_rows_reused"]
+                for name in ("expected", "errors", "errors_smooth"):
+                    pd.testing.assert_frame_equal(getattr(actual, name), getattr(expected, name), check_exact=True)
+                for name in ("health", "alarm", "mode"):
+                    pd.testing.assert_series_equal(getattr(actual, name), getattr(expected, name), check_exact=True)
+            self.assertGreater(hits, 0)
+            self.assertGreater(encoded_hits, 0)
+
     def test_vectorized_alarms_match_streaming_contract(self):
         rng = np.random.default_rng(71)
         for step in ("1h", "30min", "15min"):

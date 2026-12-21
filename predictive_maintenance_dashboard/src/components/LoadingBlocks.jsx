@@ -1,4 +1,5 @@
 import React from "react";
+import OperatingState from './OperatingState';
 
 export function BlockLoading({ label = "Расчёт…", compact = false }) {
   return (
@@ -16,8 +17,10 @@ function Ghost({ className = "" }) {
   return <span className={`skeleton-line ${className}`} aria-hidden="true" />;
 }
 
-export function DashboardSkeleton({ tab, status }) {
+export function DashboardSkeleton({ tab, status, operatingState }) {
+  const paused = operatingState?.assessmentPaused;
   const label =
+    paused ? 'Загрузка параметров. Оценка моделями не выполняется.' :
     status === "queued" ? "Котёл ожидает расчёта…" : "Расчёт выбранного котла…";
   return (
     <div className="dashboard-skeleton" aria-busy="true" aria-label={label}>
@@ -29,13 +32,16 @@ export function DashboardSkeleton({ tab, status }) {
         {[
           "Состояние работы",
           "Коэффициент технического состояния",
-          "Оценка риска",
+          "Риск останова",
           "Наибольшее отклонение",
         ].map((title) => (
           <div className="is-big loading-block" key={title}>
             <span>{title}</span>
-            <Ghost />
-            <BlockLoading compact />
+            {title === 'Состояние работы' && operatingState?.operatingState ? (
+              <strong><OperatingState data={operatingState} /></strong>
+            ) : paused ? (
+              <strong>{title === 'Риск останова' ? 'Не применяется' : 'Нет оценки'}</strong>
+            ) : <><Ghost /><BlockLoading compact /></>}
           </div>
         ))}
       </section>
@@ -59,14 +65,14 @@ export function DashboardSkeleton({ tab, status }) {
             <section className="panel loading-block skeleton-chart">
               <h2>Коэффициент технического состояния</h2>
               <div className="ghost-chart" />
-              <BlockLoading />
+              <BlockLoading label={paused ? 'Загрузка данных…' : undefined} />
             </section>
             <section className="panel loading-block">
               <h2>Параметры, требующие внимания</h2>
               {[1, 2, 3, 4].map((i) => (
                 <Ghost key={i} />
               ))}
-              <BlockLoading />
+              <BlockLoading label={paused ? 'Загрузка данных…' : undefined} />
             </section>
           </div>
           <div className="analysis-grid">
@@ -76,7 +82,7 @@ export function DashboardSkeleton({ tab, status }) {
                 {[1, 2, 3, 4].map((i) => (
                   <Ghost key={i} />
                 ))}
-                <BlockLoading />
+                <BlockLoading label={paused ? 'Загрузка данных…' : undefined} />
               </section>
             ))}
           </div>
@@ -87,7 +93,7 @@ export function DashboardSkeleton({ tab, status }) {
           {[1, 2, 3, 4, 5, 6].map((i) => (
             <Ghost key={i} />
           ))}
-          <BlockLoading />
+          <BlockLoading label={paused ? 'Загрузка данных…' : undefined} />
         </section>
       )}
     </div>

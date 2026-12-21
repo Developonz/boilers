@@ -5,6 +5,7 @@ Logical manifests keep historical runtime member checksums unchanged.
 """
 
 import hashlib
+from functools import lru_cache
 import io
 import json
 import os
@@ -81,7 +82,21 @@ def load(folder=None):
 '''
 
 
-def compact_export(folder, runtime_dir=None, *, bundle=None):
+@lru_cache(maxsize=3)
+def _runtime_archive(items):
+    """Compress identical verified code once across all monthly versions."""
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for name, content in items:
+            entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(entry, content)
+    return stream.getvalue()
+
+
+def compact_export(folder, runtime_dir=None, *, bundle=None, virtual=False):
     """Compact a private staging folder; caller atomically publishes it later."""
     folder = Path(folder).resolve()
     bundle = bundle or read_bundle(folder, {"config.json"}, capture=True)
@@ -94,6 +109,9 @@ def compact_export(folder, runtime_dir=None, *, bundle=None):
         required |= {"state.joblib", "model.py", "feature_schema.csv", "lib/risk/lifetime/portable.py"}
     else:
         required |= detector_files(config, bundle.manifest)
+    if virtual:
+        # The shared loader is generated below, not part of the source snapshot.
+        required.discard("model.py")
     missing = required - bundle.manifest.keys()
     if missing:
         raise ValueError("Неполный пакет модели: " + ", ".join(sorted(missing)))
@@ -102,15 +120,8 @@ def compact_export(folder, runtime_dir=None, *, bundle=None):
                    and Path(name).suffix in {".py", ".json"})
     if not names:
         raise ValueError("В пакете нет переносимого runtime: " + str(folder))
-    stream = io.BytesIO()
-    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for name in names:
-            entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            entry.create_system = 3
-            entry.external_attr = 0o100644 << 16
-            entry.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(entry, bundle.resources[name])
-    identity = _publish_archive(stream.getvalue(), runtime_dir or default_runtime_store(folder))
+    content = _runtime_archive(tuple((name, bundle.resources[name]) for name in names))
+    identity = _publish_archive(content, runtime_dir or default_runtime_store(folder))
     manifest = dict(bundle.manifest)
     reference = dict(format="boiler-shared-runtime-1", sha256=identity, files=names)
     (folder / "runtime_ref.json").write_text(json.dumps(reference, indent=2), encoding="utf-8")
@@ -118,8 +129,9 @@ def compact_export(folder, runtime_dir=None, *, bundle=None):
     (folder / "model.py").write_text(loader, encoding="utf-8")
     for name in ("runtime_ref.json", "bundle_loader.py", "model.py"):
         manifest[name] = file_digest(folder / name)
-    for name in names:
-        (folder / name).unlink(missing_ok=True)
+    if not virtual:
+        for name in names:
+            (folder / name).unlink(missing_ok=True)
     for name in ("lib", "runtime"):
         directory = folder / name
         if directory.is_dir():

@@ -27,12 +27,20 @@ def rolling_policy(rolling):
 
 
 def adaptive_direct_fold(meta, options, fold, rolling):
-    """Expand validation into the past; never inspect test outcomes to choose dates."""
+    """Find a past-only split; try both longer and shorter validation periods."""
     policy = rolling_policy(rolling)
     b = pd.Timestamp(fold["validation_end"])
     initial = pd.Timestamp(fold["train_end"])
     t = meta.index.get_level_values("time")
     past = meta.loc[t < b].copy()
+    known = pd.to_datetime(past.label_known_at).le(b)
+    available = past.eligible & past.label.notna() & known
+    positives = past.loc[available & past.label.eq(1)]
+    past_audit = dict(
+        past_positive_events=int(positives.label_group.nunique()),
+        past_positive_hours=len(positives),
+        past_background_hours=int((available & past.label.eq(0)).sum()),
+    )
     starts = [initial]
     if policy["adaptive_validation"]:
         limit = max(b - pd.Timedelta(days=policy["max_validation_days"]), t.min())
@@ -40,6 +48,27 @@ def adaptive_direct_fold(meta, options, fold, rolling):
         while left > limit:
             left = max(limit, left - pd.Timedelta(days=policy["validation_step_days"]))
             starts.append(left)
+        # A longer validation can consume the very events that train needs.
+        # Trying only earlier boundaries misses feasible shorter validations.
+        right_limit = b - pd.Timedelta(hours=options["window_hours"]) - pd.Timedelta("1h")
+        right = initial
+        while right < right_limit:
+            right = min(right_limit, right + pd.Timedelta(days=policy["validation_step_days"]))
+            starts.append(right)
+        gap = pd.Timedelta(hours=options["window_hours"])
+        times = positives.index.get_level_values("time")
+        groups = positives.assign(_time=times).groupby("label_group", sort=False)
+        candidates = list(groups["_time"].min()) + list(
+            pd.to_datetime(positives.label_known_at).unique()
+        )
+        for moment in candidates:
+            for candidate in (
+                pd.Timestamp(moment),
+                pd.Timestamp(moment) + gap + pd.Timedelta("1h"),
+            ):
+                if limit <= candidate <= right_limit:
+                    starts.append(candidate)
+        starts = list(dict.fromkeys(starts))
     best = None
     attempts = []
     for a in starts:
@@ -76,10 +105,16 @@ def adaptive_direct_fold(meta, options, fold, rolling):
             )
             attempt = dict(train_end=str(a), ready=ready, **audit)
             attempts.append(attempt)
-            if best is None or (audit["validation_events"], audit["validation_negative"]) > (
-                best["validation_events"],
-                best["validation_negative"],
-            ):
+            deficit = (
+                max(0, policy["min_train_events"] - audit["train_events"])
+                + max(0, policy["min_validation_events"] - audit["validation_events"])
+                + max(
+                    0,
+                    policy["min_validation_negative_groups"] - audit["validation_negative_groups"],
+                )
+            )
+            attempt["deficit"] = deficit
+            if best is None or deficit < best["deficit"]:
                 best = attempt
             if ready:
                 return {
@@ -87,8 +122,11 @@ def adaptive_direct_fold(meta, options, fold, rolling):
                     "nominal_train_end": str(initial),
                     "train_end": str(a),
                     **audit,
+                    **past_audit,
                     "validation_days_actual": float((b - a) / pd.Timedelta("1D")),
-                    "split_status": "ready" if a == initial else "validation_expanded",
+                    "split_status": "ready"
+                    if a == initial
+                    else ("validation_expanded" if a < initial else "validation_shortened"),
                     "split_attempts": len(attempts),
                     "split_reason": "",
                 }
@@ -97,11 +135,15 @@ def adaptive_direct_fold(meta, options, fold, rolling):
     chosen = best or {"train_end": str(initial)}
     return {
         **fold,
-        **{k: v for k, v in chosen.items() if k != "ready"},
+        **{k: v for k, v in chosen.items() if k not in ("ready", "deficit")},
+        **past_audit,
         "nominal_train_end": str(initial),
         "split_status": "insufficient_past_events",
         "split_attempts": len(attempts),
-        "split_reason": f"Нет прошлой выборки с train >= {policy['min_train_events']} авариями и validation >= {policy['min_validation_events']} авариями / {policy['min_validation_negative_groups']} группами фона. Тест не использовался; F-порог не подменяется на 0.5.",
+        "split_reason": f"К {b} доступно {past_audit['past_positive_events']} аварий с пригодными известными предаварийными часами. "
+        f"Лучшее разделение: train={chosen.get('train_events', 0)} аварий, validation={chosen.get('validation_events', 0)} аварий / {chosen.get('validation_negative_groups', 0)} групп фона. "
+        f"Требуется train >= {policy['min_train_events']}, validation >= {policy['min_validation_events']} / {policy['min_validation_negative_groups']}. "
+        "Проверены более длинная и короткая validation, границы событий; тест для подбора не использовался.",
     }
 
 

@@ -28,6 +28,8 @@ class UnitContext(TypedDict):
     declared_units: NotRequired[dict]
     original_roles: NotRequired[list]
     audit: NotRequired[pd.DataFrame]
+    zones: NotRequired[pd.DataFrame]
+    observed_cleaned: NotRequired[pd.DataFrame]
 
 
 class PreparedUnit(UnitContext):

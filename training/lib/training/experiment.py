@@ -95,6 +95,16 @@ class ExperimentRunner:
             else {u: contexts[u] for u in members}
         )
         self.selected = transfer_preparation(self.selected, spec, cfg)
+        self.training_contexts = self.selected
+        policy = cfg.get("zone_policy")
+        if policy and not policy.get("calibration") and policy["branch"] != "baseline":
+            from ..preprocessing.zones import training_view
+
+            self.training_contexts = dict(self.selected)
+            for unit in spec["sources"]:
+                self.training_contexts[unit] = training_view(
+                    self.selected[unit], policy, cfg["step"]
+                )
         self.first = pd.Timestamp(cfg["first_test"])
         source_end = (max if spec["scenario"] == "pooled" else min)(
             (self.selected[u]["frame"].index[-1] for u in spec["sources"])
@@ -141,6 +151,11 @@ class ExperimentRunner:
         train_month = self.session.services.train_month
         with progress.stage(tag + " · проверка сохранённого состояния"):
             token, state_token = signatures(self.selected, cutoff, cfg, spec)
+        if cfg.get("zone_policy", {}).get("calibration"):
+            from .zone_calibration import calibrated_month
+
+            with progress.stage(tag + " · калибровка по зонам без обучения"):
+                return calibrated_month(self, cutoff, token, state_token)
         path = self.dest / "checkpoints" / f"{cutoff:%Y-%m-%d}.joblib"
         checkpoint = TrainingCache(path)
         restored = False
@@ -175,7 +190,7 @@ class ExperimentRunner:
                                 tag + " · новая калибровка порогов без обучения регрессора"
                             ):
                                 refreshed, recalibration = train_month(
-                                    self.selected,
+                                    self.training_contexts,
                                     spec,
                                     cutoff,
                                     cfg,
@@ -219,7 +234,7 @@ class ExperimentRunner:
             )
             with recovery:
                 new_state, audit = train_month(
-                    self.selected, spec, cutoff, cfg, self.state, progress
+                    self.training_contexts, spec, cutoff, cfg, self.state, progress
                 )
             if new_state is not None:
                 self.state = new_state
@@ -412,6 +427,7 @@ class ExperimentRunner:
                 )
 
     def finish(self):
+        self.training_contexts = None
         session, spec = self.session, self.spec
         write_update_reports(self.dest, self.audit_rows)
         if self.state is None:
@@ -443,6 +459,7 @@ class ExperimentRunner:
             session.report.safely("finish", self.name, spec, session.progress)
 
     def fail(self, exc):
+        self.training_contexts = None
         self.failed = True
         name = experiment_name(self.spec)
         error = type(exc).__name__ + ": " + str(exc)

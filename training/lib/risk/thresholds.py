@@ -9,6 +9,26 @@ from .alarms import direct_alarm_evaluate
 def direct_threshold(y, scores, options):
     from sklearn.metrics import precision_recall_curve
 
+    if not len(y):
+        columns = [
+            "threshold",
+            "precision",
+            "recall",
+            "f05",
+            "f1",
+            "f2",
+            "allowed",
+            "selection_valid",
+            "tp",
+            "fp",
+            "fn",
+            "tn",
+        ]
+        return (
+            np.inf,
+            pd.DataFrame(columns=columns, dtype=float),
+            "validation_empty: порог не подобран",
+        )
     p, r, thresholds = precision_recall_curve(y, scores)
     table = pd.DataFrame(dict(threshold=thresholds, precision=p[:-1], recall=r[:-1]))
     for beta, name in ((0.5, "f05"), (1, "f1"), (2, "f2")):

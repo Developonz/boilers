@@ -16,6 +16,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
 from catboost import CatBoost
+from lib.reporting.conditions import diagnostics_for_model
 from lib.config import experiments
 from lib.inference.runtime import Model
 from lib.models import (
@@ -258,9 +259,9 @@ class RelatedCorrectionTests(unittest.TestCase):
                 self.assertTrue((folder / "К-1/prequential_predictions.parquet").is_file())
                 if variant == "related":
                     self.assertIsInstance(loaded.state["model"], RelatedCorrectionModel)
-                    self.assertTrue((export / "target_availability.csv").is_file())
-                    self.assertTrue((export / "related_inputs.json").is_file())
-                    self.assertFalse(pd.read_csv(export / "feature_importance.csv").empty)
+                    self.assertTrue((diagnostics_for_model(export) / "target_availability.csv").is_file())
+                    self.assertTrue((diagnostics_for_model(export) / "related_inputs.json").is_file())
+                    self.assertFalse(pd.read_csv(folder / "feature_importance.csv").empty)
                 frame = contexts["К-1"]["frame"]
                 scored = loaded.score(frame)
                 self.assertTrue(len(scored.hourly) > 0)

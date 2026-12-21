@@ -45,7 +45,7 @@ export default function ExpertReview({ detail, tppId, boilerId, onSaved }) {
   const mounted = useRef(true);
   const review = detail.expertReview;
   const observation =
-    detail.observations?.find((item) => String(item.f_id) === binding) ||
+    detail.observations?.find((item) => String(item.equipment_id) === binding) ||
     detail.observations?.[0];
   useEffect(() => {
     let active = true;
@@ -91,7 +91,7 @@ export default function ExpertReview({ detail, tppId, boilerId, onSaved }) {
         body: JSON.stringify({
           tpp_id: tppId,
           boiler_id: boilerId,
-          f_id: target.f_id,
+          equipment_id: target.equipment_id,
           observation_id: target.observation_id,
           decision: nextDecision,
           problem_type: nextProblem,
@@ -148,9 +148,9 @@ export default function ExpertReview({ detail, tppId, boilerId, onSaved }) {
             ? "Датчик возвращён в мониторинг"
             : TYPES[review.problem_type] || review.problem_type}
           {review.problem_type === "equipment_fault" &&
-          detail.observations?.find((item) => item.f_id === review.f_id)
+          detail.observations?.find((item) => item.equipment_id === review.equipment_id)
             ?.equipment_name
-            ? ` · ${detail.observations.find((item) => item.f_id === review.f_id).equipment_name}`
+            ? ` · ${detail.observations.find((item) => item.equipment_id === review.equipment_id).equipment_name}`
             : ""}
           {" · "}
           {new Date(review.created_at).toLocaleString("ru-RU")}
@@ -247,12 +247,12 @@ export default function ExpertReview({ detail, tppId, boilerId, onSaved }) {
               Проверяемое оборудование
               <select
                 aria-label="Проверяемое оборудование"
-                value={String(observation.f_id)}
+                value={String(observation.equipment_id)}
                 onChange={(event) => setBinding(event.target.value)}
                 disabled={saving}
               >
                 {detail.observations.map((item) => (
-                  <option key={item.f_id} value={item.f_id}>
+                  <option key={item.equipment_id} value={item.equipment_id}>
                     {item.equipment_name || item.equipment_id || "Без привязки"}
                   </option>
                 ))}

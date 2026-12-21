@@ -17,7 +17,7 @@ class NormalHistorySelector:
         stop = as_of - pd.Timedelta(days=cfg["admission_delay_days"])
         required = [c for c, r in context["roles"].items() if r in ("load", "condition", "state")]
         enough_inputs = (
-            context["cleaned"][required].notna().mean(axis=1).ge(cfg["minimum_coverage"])
+            context.get("observed_cleaned", context["cleaned"])[required].notna().mean(axis=1).ge(cfg["minimum_coverage"])
         )
         ok = context["eligible"] & (ix < stop) & frame["Состояние"].eq("Работа") & enough_inputs
         if "journal_comparison" in cfg or "detector_policy" in cfg:

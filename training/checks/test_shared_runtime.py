@@ -130,7 +130,7 @@ class SharedRuntimeTests(unittest.TestCase):
 
     def test_dashboard_loads_both_shared_regressor_methods(self):
         sys.path.insert(0, str(ROOT.parent / "backend"))
-        from k2_model import load_model
+        from regression.artifacts import load_model
 
         for package in self.exports:
             expected = load_detector(package).score(self.raw)

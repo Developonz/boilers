@@ -163,7 +163,12 @@ class MonthDataPlanner:
         for u in spec["sources"]:
             c = contexts[u]
             f, y = dataset(c, spec["variant"], spec["horizon"], cfg, method=spec["method"])
-            mask = healthy(c, cutoff, cfg) & y.notna().mean(axis=1).ge(cfg["minimum_coverage"])
+            observed = c.get("observed_cleaned")
+            availability = y if observed is None else observed[y.columns]
+            enough = availability.notna().mean(axis=1).ge(cfg["minimum_coverage"])
+            mask = healthy(c, cutoff, cfg) & enough
+            if observed is not None:
+                mask &= y.notna().any(axis=1)
             past = c["frame"].index < pd.Timestamp(cutoff)
             required = [
                 name for name, role in c["roles"].items() if role in ("load", "condition", "state")
@@ -171,11 +176,7 @@ class MonthDataPlanner:
             admission[u] = dict(
                 source_past_rows=int(past.sum()),
                 operating_rows=int((past & c["eligible"]).sum()),
-                enough_target_rows=int(
-                    (
-                        past & c["eligible"] & y.notna().mean(axis=1).ge(cfg["minimum_coverage"])
-                    ).sum()
-                ),
+                enough_target_rows=int((past & c["eligible"] & enough).sum()),
                 missing_input_rows=int(
                     (
                         past

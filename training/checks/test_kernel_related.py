@@ -13,6 +13,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
+from lib.reporting.conditions import diagnostics_for_model
 from lib.config import experiments, load
 from lib.inference.runtime import Model
 from lib.models import RelatedKernelModel, snapshot_model
@@ -138,7 +139,7 @@ class KernelRelatedTests(unittest.TestCase):
             for directory in (Path(cfg["output"]) / "experiments").glob("*/К-1/model"):
                 model = Model(directory)
                 metadata = json.loads(
-                    (directory / "sensor_inputs.json").read_text(encoding="utf-8")
+                    (diagnostics_for_model(directory) / "sensor_inputs.json").read_text(encoding="utf-8")
                 )
                 self.assertEqual(metadata["mode"], "all")
                 self.assertFalse(metadata["exclude_self"])

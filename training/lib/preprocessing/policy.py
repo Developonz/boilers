@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from ..events.journal import ANOMALY, STATE, anomalies, crop_source, options
+from ..events.journal import ANOMALY, STATE, anomalies, crop_source, event_mask_column, event_journal_background, options
 
 
 @dataclass(frozen=True)
@@ -45,6 +45,9 @@ class SourcePreparationPolicy:
                     raise ValueError("New dataset requires " + STATE + " and " + ANOMALY)
                 mapped = pd.concat([mapped, grid[[STATE, ANOMALY]]], axis=1)
                 anomalies(mapped)
+            elif policy["use_event_journal"]:
+                mapped = pd.concat([mapped, grid[[event_mask_column(grid)]]], axis=1)
+                event_journal_background(mapped)
             reference = pd.Timestamp(cfg["first_test"])
             if policy["allow_small_samples"]:
                 load_name = next((c for c, r in channel_roles.items() if r == "load"))

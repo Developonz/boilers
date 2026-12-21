@@ -1,0 +1,4 @@
+networks:
+  default:
+    external: true
+    name: ${CATALOG_NETWORK:-digital-toir_storage}

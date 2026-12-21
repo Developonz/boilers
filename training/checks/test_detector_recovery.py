@@ -15,6 +15,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
 import lib.reporting.detector_reports as DR
+from lib.reporting.conditions import diagnostics_for_model
 from lib.config import load
 from lib.models import MultiTargetModel, RelatedModel, snapshot_model
 from lib.preprocessing.catalog import load_sources
@@ -113,7 +114,7 @@ class DetectorRecoveryTests(unittest.TestCase):
             )
             related = next((Path(cfg["output"]) / "experiments").glob("*__related__0"))
             self.assertTrue((related / "related_inputs.csv").is_file())
-            self.assertTrue((related / "К-1/model/related_inputs.json").is_file())
+            self.assertTrue((diagnostics_for_model(related / "К-1/model") / "related_inputs.json").is_file())
             self.assertTrue((related / "status.json").is_file())
             self.assertEqual((result["status"].status == "failed").sum(), 1)
 

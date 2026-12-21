@@ -58,11 +58,12 @@ def physical_files(folder):
     archive, shared = runtime_reference(root, manifest)
     files = [root / "manifest.json"]
     for name in manifest:
+        if name in shared:
+            continue
         path = (root / name).resolve()
         if not path.is_relative_to(root):
             raise ValueError("Invalid export path: " + name)
-        if name not in shared:
-            files.append(path)
+        files.append(path)
     if archive:
         files.append(archive)
     return files
@@ -113,9 +114,12 @@ def read_bundle(folder, required=(), *, capture=False):
     for name, checksum in manifest.items():
         if not isinstance(name, str) or not isinstance(checksum, str):
             raise ValueError("Invalid export manifest entry")
-        path = (root / name).resolve()
-        if not path.is_relative_to(root) or (name not in shared and not path.is_file()):
-            raise ValueError("Invalid export path: " + name)
+        # Shared names have already passed runtime_reference validation.
+        # They are ZIP members only, never filesystem paths.
+        if name not in shared:
+            path = (root / name).resolve()
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError("Invalid export path: " + name)
         if name in shared or (capture and path.suffix in (".py", ".json")):
             content = archived[name] if name in shared else path.read_bytes()
             digest = hashlib.sha256(content).hexdigest()
@@ -144,7 +148,7 @@ def detector_files(config, manifest):
         "sensors.csv",
         "scaler.json",
     }
-    if config.get("aakr_contract") == 1:
+    if not config.get("inference_only") and config.get("aakr_contract") == 1:
         required.update({"aakr.json", "aakr_memory.csv", "aakr_bandwidth.csv"})
     if config.get("condition_monitor_contract") in (1, 2):
         required.add("condition_monitor.json")

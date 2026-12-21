@@ -124,7 +124,7 @@ class DirectRiskClassifier:
     def prepare(self, features, meta, schema, contexts=None, cfg=None, readiness=None):
         options = self.options
         masks, partitions, boundaries = direct_split(meta, options)
-        if readiness:
+        if readiness and not options["deployment_only"]:
             tr = partitions.loc[partitions.partition.eq("train")].iloc[0]
             va = partitions.loc[partitions.partition.eq("validation")].iloc[0]
             if (
@@ -172,7 +172,8 @@ class DirectRiskClassifier:
             json.dumps(
                 dict(
                     contract=5,
-                    options=options,
+                    # Preserve identities of existing evaluation checkpoints.
+                    options={k: v for k, v in options.items() if k != "deployment_only" or v},
                     boundaries=boundaries,
                     preparation=frozen_preparation,
                     alarm_step=(cfg or {}).get("step", "1h"),
@@ -243,22 +244,29 @@ class DirectRiskClassifier:
             cat_features=categorical,
             weight=weights,
         )
-        validation_pool = Pool(
-            direct_native(validation, columns, categorical),
-            meta.loc[masks["validation"], "label"].astype(int),
-            cat_features=categorical,
+        validation_pool = (
+            Pool(
+                direct_native(validation, columns, categorical),
+                meta.loc[masks["validation"], "label"].astype(int),
+                cat_features=categorical,
+            )
+            if not validation.empty
+            else None
         )
         with numerical_threads(options["threads"]):
-            model.fit(
-                train_pool,
-                eval_set=validation_pool,
-                use_best_model=True,
-                early_stopping_rounds=int(options["early_stopping_rounds"]),
-                verbose=verbose,
-            )
-        validation_scores = model.predict_proba(validation_pool, thread_count=options["threads"])[
-            :, 1
-        ]
+            fit_options = dict(verbose=verbose)
+            if validation_pool is not None:
+                fit_options.update(
+                    eval_set=validation_pool,
+                    use_best_model=True,
+                    early_stopping_rounds=int(options["early_stopping_rounds"]),
+                )
+            model.fit(train_pool, **fit_options)
+        validation_scores = (
+            model.predict_proba(validation_pool, thread_count=options["threads"])[:, 1]
+            if validation_pool is not None
+            else np.array([])
+        )
         model.save_model(str(folder / "classifier.cbm"))
         package = dict(
             model=model,
@@ -275,6 +283,7 @@ class DirectRiskClassifier:
             if options["balance_train"]
             else "uncalibrated_natural_training",
             available_at=boundaries["validation_end"],
+            training_purpose="deployment_only" if options["deployment_only"] else "evaluation",
             training_rows=len(positions),
             train_prevalence=float(meta.loc[masks["train"], "label"].mean()),
             split_summary=partitions,
@@ -326,15 +335,20 @@ class DirectRiskClassifier:
             )
         )
         vp = meta.loc[vquery].copy()
-        vp["score"] = model.predict_proba(
-            Pool(
-                direct_native(features.loc[vquery], columns, categorical), cat_features=categorical
-            ),
-            thread_count=options["threads"],
-        )[:, 1]
+        vp["score"] = (
+            model.predict_proba(
+                Pool(
+                    direct_native(features.loc[vquery], columns, categorical),
+                    cat_features=categorical,
+                ),
+                thread_count=options["threads"],
+            )[:, 1]
+            if vquery.any()
+            else np.array([])
+        )
         package["validation_predictions"] = vp
         package["alarm_step"] = (cfg or {}).get("step", "1h")
-        if options["alarm_selection"] and contexts is not None:
+        if options["alarm_selection"] and contexts is not None and not vp.empty:
             package["alarm_thresholds"], package["alarm_search"] = direct_alarm_thresholds(
                 vp,
                 contexts,
@@ -345,6 +359,8 @@ class DirectRiskClassifier:
                 boundaries["validation_end"],
             )
         package["thresholds"], _ = direct_thresholds(package)
+        if options["deployment_only"]:
+            package.update(threshold=0.5, threshold_status="fixed_05_no_independent_validation")
         return package
 
     def _publish(self, package, folder, experiment):
@@ -369,6 +385,8 @@ class DirectRiskClassifier:
 
         with profiler.measure("Прогнозы классификатора", "prediction"):
             inference = meta.eligible & (times >= pd.Timestamp(boundaries["validation_end"]))
+            if options["deployment_only"]:
+                inference &= False
             if options["test_end"]:
                 inference &= times < pd.Timestamp(options["test_end"])
             test_scores = (

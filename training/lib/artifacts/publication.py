@@ -64,8 +64,15 @@ def publish_export(source, destination, *, consume_source=False):
         raise ValueError("Export destination must be a regular child directory")
     if consume_source and (source.parent != parent or source == destination.resolve()):
         raise ValueError("A consumed staging directory must be a sibling of its destination")
-    temporary = parent / ("." + destination.name + ".publishing-" + uuid.uuid4().hex)
-    backup = parent / ("." + destination.name + ".previous-" + uuid.uuid4().hex)
+    # Keep temporary paths within the space already used by .export-XXXXXXXX
+    # on deeply nested Windows deployments. Preserve rollback on the same volume.
+    if len(str(parent).encode("utf-16-le")) // 2 > 170:
+        token = uuid.uuid4().hex[:12]
+        temporary = parent / (".p-" + token)
+        backup = parent / (".b-" + token)
+    else:
+        temporary = parent / ("." + destination.name + ".publishing-" + uuid.uuid4().hex)
+        backup = parent / ("." + destination.name + ".previous-" + uuid.uuid4().hex)
 
     def remove_owned(path):
         if path.parent.resolve() != parent or path.is_symlink():

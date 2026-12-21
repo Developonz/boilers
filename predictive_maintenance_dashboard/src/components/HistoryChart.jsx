@@ -1,15 +1,55 @@
-import React, { useId, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useState } from "react";
 import { PanelHeader } from "./PlantNavigation";
+import { getApiUrl } from "../lib/api-url";
+import { fetchCalculation } from "../lib/calculations";
 
 const hasValue = (point) =>
   point?.value !== null &&
   point?.value !== undefined &&
   Number.isFinite(Number(point.value));
+const emptyPoints = [];
+const timeFormat = new Intl.DateTimeFormat("ru-RU", {
+  day: "2-digit",
+  month: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+});
 
-function HistoryChart({ points = [] }) {
+function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId, at, calculationId }) {
   const [hours, setHours] = useState(72);
   const [hover, setHover] = useState(null);
+  const [history, setHistory] = useState(null);
   const id = useId().replace(/:/g, "");
+  const key = tppId && kaId && at ? JSON.stringify([tppId, kaId, at, calculationId]) : null;
+  const needsHistory = historyPending ?? (saved.length < 168 || saved.some((point) => !hasValue(point)));
+  const result = needsHistory && history?.key === key ? history : null;
+  useEffect(() => {
+    if (!key || !needsHistory || result?.points) return;
+    const controller = new AbortController();
+    const base = getApiUrl();
+    const query = new URLSearchParams({ tpp_id: tppId, ka_id: kaId, at });
+    fetchCalculation(`${base}/api/health-series?${query}`, {
+      base,
+      signal: controller.signal,
+      errorMessage: async (response) => {
+        const body = await response.json().catch(() => ({}));
+        return body.detail || "Не удалось рассчитать историю КТС";
+      },
+    })
+      .then(({ healthSeries }) => {
+        if (!controller.signal.aborted) setHistory({ key, points: healthSeries });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setHistory({ key, error: error.message });
+      });
+    return () => controller.abort();
+  }, [key, needsHistory, tppId, kaId, at, result?.points]);
+  const points = useMemo(() => {
+    if (!result?.points) return saved;
+    const merged = new Map(saved.map((point) => [point.time, point]));
+    for (const point of result.points) merged.set(point.time, point);
+    return [...merged.values()].sort((a, b) => a.time.localeCompare(b.time));
+  }, [saved, result]);
   const data = useMemo(() => {
     const end = points.length
       ? new Date(points[points.length - 1].time).getTime()
@@ -54,13 +94,7 @@ function HistoryChart({ points = [] }) {
         `${line(indices)} L${x(indices[indices.length - 1])},${y(0)} L${x(indices[0])},${y(0)}Z`,
     )
     .join(" ");
-  const formatTime = (time) =>
-    new Intl.DateTimeFormat("ru-RU", {
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(new Date(time));
+  const formatTime = (time) => timeFormat.format(new Date(time));
   const active = hover !== null ? data[hover] : null;
   return (
     <section className="panel history-panel">
@@ -85,6 +119,10 @@ function HistoryChart({ points = [] }) {
           ))}
         </div>
       </PanelHeader>
+      {key && needsHistory && !result && (
+        <p className="chart-caption" role="status">Загружаем историю КТС до выбранного часа…</p>
+      )}
+      {result?.error && <p className="chart-caption">{result.error}</p>}
       {shorterHistory && (
         <p className="chart-caption">
           Доступная история короче выбранного периода: показано {data.length} из {hours} часовых точек.

@@ -89,6 +89,10 @@ def _data_chunks(contexts, cutoff, cfg, spec):
         context = contexts[unit]
         past = context["frame"].loc[lambda d: d.index < cutoff]
         yield unit.encode()
+        if cfg.get("zone_policy"):
+            labels = context["zones"].reindex(past.index)
+            yield json.dumps(list(labels.columns)).encode()
+            yield pd.util.hash_pandas_object(labels, index=True).to_numpy().tobytes()
         yield pd.util.hash_pandas_object(past, index=True).to_numpy().tobytes()
         for key in ("roles", "aliases", "declared_units"):
             yield json.dumps(context[key], sort_keys=True).encode()

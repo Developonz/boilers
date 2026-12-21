@@ -1,3 +1,0 @@
-﻿branch,unit,start,end,first_test,features,targets,initial_hours,journal_work_hours,anomaly_buffer_hours,normal_hours,excluded_incomplete_vectors,train,calibration,first_normal_at,earliest_test_at,ready,excluded_empty_sensors
-old,К-1,2025-07-01,2025-11-19 15:00:00,2025-10-01,4,3,2208,,0,1798,0,1124,648,2025-07-01 02:00:00,2025-08-01 02:00:00,True,empty_contact
-journal,К-1,2025-07-01,2025-11-19 15:00:00,2025-10-01,4,3,2208,2184.0,22,1776,0,1113,637,2025-07-01 02:00:00,2025-08-01 02:00:00,True,empty_contact

@@ -103,16 +103,16 @@ class CompositeLoadTests(unittest.TestCase):
             self.assertNotIn(context["load"], missing)
             pd.testing.assert_frame_equal(features, expected_features)
             sys.path.insert(0, str(ROOT.parent / "backend"))
-            from k2_model import K2Service
-            from steam_load import steam_load
-            from window_acceleration import install_window_acceleration
+            from regression.service import RegressorService
+            from telemetry.steam_load import steam_load
+            from telemetry.causal_cleaning import install_window_acceleration
 
             with patch.dict(WindowModel.features.__globals__, {}):
                 self.assertTrue(install_window_acceleration(SimpleNamespace(features=WindowModel.features)))
                 fast_features, _, _ = WindowModel.features(portable, physical, "К-1", at)
                 pd.testing.assert_frame_equal(features, fast_features)
 
-            service = K2Service(Path(temporary), str(source), str(model_folder), "mean::instant", None,
+            service = RegressorService(Path(temporary), str(source), str(model_folder), "mean::instant", None,
                                 24, .5, 3, (1, 2, 3))
             lm = service.model()
             frame, _, _ = service.data()

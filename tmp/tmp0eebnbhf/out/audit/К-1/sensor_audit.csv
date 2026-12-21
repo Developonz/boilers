@@ -1,5 +1,0 @@
-﻿unit,original,role,key,declared_key,units,source,status
-К-1,load,load,load,load,т/ч,load,matched
-К-1,temperature,target,temperature,temperature,C,temperature,matched
-К-1,pressure,target,pressure,pressure,МПа,pressure,matched
-К-1,mechanism,state,mechanism,mechanism,,mechanism,matched

@@ -210,7 +210,18 @@ def _normalize_values(cfg):
         raise ValueError("first_test must be a valid local timestamp without timezone")
     cfg["alarm_budgets"] = [float(b) for b in cfg["alarm_budgets"]]
     cfg["alarm_budget"] = float(cfg["alarm_budget"])
-    unknown = set(cfg) - set(DEFAULTS) - {"journal_comparison", "detector_policy"}
+    if "zone_policy" in cfg:
+        zone = cfg["zone_policy"]
+        if (
+            not isinstance(zone, dict)
+            or zone.get("branch") not in ("baseline", "sensor", "hour")
+            or not isinstance(zone.get("exclude_yellow"), bool)
+            or zone.get("contract") != 1
+            or not isinstance(zone.get("sha256"), str)
+            or len(zone["sha256"]) != 64
+        ):
+            raise ValueError("Invalid zone_policy. Use ZoneComparison.prepare().")
+    unknown = set(cfg) - set(DEFAULTS) - {"journal_comparison", "detector_policy", "zone_policy"}
     if unknown:
         raise ValueError(f"Unknown configuration keys: {sorted(unknown)}")
     if "journal_comparison" in cfg or "detector_policy" in cfg:

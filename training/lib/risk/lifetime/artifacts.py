@@ -8,8 +8,9 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from ...artifacts.bundles import file_digest, read_bundle
+from ...artifacts.bundles import read_bundle
 from ...artifacts.publication import _file_operation, publish_export
+from ...artifacts.runtime_sources import finalize_runtime, runtime_sources
 from ...config import lifetime_options
 from ...paths import PACKAGE_ROOT
 from .regressor import source_id, source_spec, uses_regressor
@@ -61,20 +62,19 @@ def ensure_export(package, directory):
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / "model"
     digest = hashlib.sha256(package["fingerprint"].encode())
-    for source in sorted(PACKAGE_ROOT.rglob("*.py")):
-        digest.update(source.read_bytes())
+    sources = runtime_sources(lifetime=True)
+    for name, content in sorted(sources.items()):
+        digest.update(name.encode())
+        digest.update(hashlib.sha256(content).digest())
     token = digest.hexdigest()
     if not export_ready(target, token):
         with TemporaryDirectory(prefix=".lifetime-", dir=directory) as temp:
             # A sibling staging folder can be renamed atomically. Copying it to
             # another UUID folder lengthened the user's Windows path to 261 chars.
             folder = Path(temp)
-            atomic_dump(package, folder / "state.joblib")
-            for suffix in ("*.py", "*.json"):
-                for source in PACKAGE_ROOT.rglob(suffix):
-                    destination = folder / "lib" / source.relative_to(PACKAGE_ROOT)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_bytes(source.read_bytes())
+            # Selection and validation tables remain in trained.joblib.
+            payload = {k: v for k, v in package.items() if k not in {"feature_selection", "tuning"}}
+            atomic_dump(payload, folder / "state.joblib")
             config = dict(
                 version=VERSION,
                 fingerprint=token,
@@ -92,11 +92,7 @@ def ensure_export(package, directory):
                 regressor_source=source_metadata,
                 regressor_sources=package.get("regressor_sources", {}),
                 source_id=package.get("source_id", source_id(options)),
-                runtime_files=sorted(
-                    p.relative_to(folder).as_posix()
-                    for p in (folder / "lib").rglob("*")
-                    if p.suffix in {".py", ".json"}
-                ),
+                runtime_files=sorted(sources),
             )
             (folder / "config.json").write_text(
                 json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -114,37 +110,13 @@ def ensure_export(package, directory):
                 "threadpoolctl",
             )
             (folder / "requirements.txt").write_text(
-                "\n".join(name + "==" + importlib.metadata.version(name) for name in libraries)
+                "\n".join(
+                    name + "==" + importlib.metadata.version(name) for name in libraries
+                )
                 + "\n",
                 encoding="utf-8",
             )
-            (folder / "model.py").write_text(
-                """from pathlib import Path
-import importlib.util
-
-def load(folder=None):
-    root = Path(folder or Path(__file__).parent).resolve()
-    spec = importlib.util.spec_from_file_location("_lifetime_bundle", root/"lib/artifacts/bundles.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    bundle = module.read_bundle(root, {"config.json", "state.joblib"}, capture=True)
-    import json
-    config = json.loads(bundle.resources["config.json"])
-    if not set(config["runtime_files"]).issubset(bundle.manifest):
-        raise ValueError("Incomplete time-to-failure runtime")
-    return module.load_runtime(bundle, "lib", ".risk.lifetime.portable")
-""",
-                encoding="utf-8",
-            )
-            manifest = {
-                p.relative_to(folder).as_posix(): file_digest(p)
-                for p in folder.rglob("*")
-                if p.is_file()
-            }
-            (folder / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-            from ...artifacts.shared_runtime import compact_export
-
-            compact_export(folder)
+            finalize_runtime(folder, sources)
             if not export_ready(folder, token):
                 raise ValueError("Не удалось проверить полный пакет времени до аварии")
             publish_export(folder, target, consume_source=True)
@@ -179,11 +151,17 @@ def saved_lifetime_exports(root):
     for checkpoint in sorted(root.rglob("trained.joblib")):
         try:
             marker = checkpoint.parent / "deployment.json"
-            info = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
+            info = (
+                json.loads(marker.read_text(encoding="utf-8"))
+                if marker.exists()
+                else {}
+            )
             target = checkpoint.parent / "model"
             if not info or not export_ready(target, info.get("export_fingerprint")):
                 info = ensure_export(load_artifact(checkpoint), checkpoint.parent)
-            info.update(model_dir=str(target.resolve()), folder=str(checkpoint.parent.resolve()))
+            info.update(
+                model_dir=str(target.resolve()), folder=str(checkpoint.parent.resolve())
+            )
             units = info.pop("units")
             info["units"] = json.dumps(units, ensure_ascii=False)
             rows.extend(dict(**info, unit=unit) for unit in units)
@@ -207,7 +185,10 @@ def save_registry(root, rows):
     frame = pd.DataFrame(rows)
     for filename, part in (
         ("lifetime_models.csv", frame),
-        ("models.csv", frame.loc[~frame.model.eq("CompetingRisk")] if len(frame) else frame),
+        (
+            "models.csv",
+            frame.loc[~frame.model.eq("CompetingRisk")] if len(frame) else frame,
+        ),
         (
             "classifier_models.csv",
             frame.loc[frame.model.eq("CompetingRisk")] if len(frame) else frame,

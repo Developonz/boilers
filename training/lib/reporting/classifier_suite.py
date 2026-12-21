@@ -178,11 +178,29 @@ def _render_direct_suite(index, contexts, root, report_folds="none"):
                     index.loc[i, "folder"] = str(candidate)
                     break
     good = index.loc[index.status.eq("complete")].copy() if "status" in index else pd.DataFrame()
+    deployment_path = root / "deployment_models.csv"
+    if deployment_path.is_file():
+        try:
+            deployment = pd.read_csv(deployment_path)
+        except pd.errors.EmptyDataError:
+            deployment = pd.DataFrame()
+        if "status" in deployment and deployment.status.eq("deployment_only").any():
+            display(
+                HTML(
+                    direct_table_html(
+                        "Модели для дашборда без независимого теста · порог 0.5",
+                        deployment.loc[deployment.status.eq("deployment_only")],
+                        opened=True,
+                    )
+                )
+            )
     if good.empty:
         display(
             HTML(
                 direct_table_html(
-                    "Нет готовых моделей: причины каждого пропуска", index, opened=True
+                    "Нет независимых тестовых результатов: причины пропуска проверок",
+                    index,
+                    opened=True,
                 )
             )
         )

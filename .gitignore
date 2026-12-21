@@ -1,8 +1,15 @@
 __pycache__/
 *.py[cod]
+.env
+.ruff_cache/
+/.venv/
 training/runs/
 training/saved_model_checks/
 catboost_info/
 node_modules/
-dashboard/predictive_maintenance_dashboard/dist/
+/predictive_maintenance_dashboard/dist/
 tests/
+!/backend/tests/
+
+/backend/data.env
+/backend/ml.env

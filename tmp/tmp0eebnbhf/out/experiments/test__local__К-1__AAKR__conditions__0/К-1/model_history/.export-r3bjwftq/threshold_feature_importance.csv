@@ -1,9 +1,0 @@
-﻿view,threshold_method,feature,importance,status,problem
-max::instant,quantile,load,100.00000000000001,available,
-max::instant,conformal,load,100.00000000000001,available,
-mean::instant,quantile,load,100.0,available,
-mean::instant,conformal,load,100.0,available,
-fraction::instant,quantile,load,100.0,available,
-fraction::instant,conformal,load,100.0,available,
-top5::instant,quantile,load,100.0,available,
-top5::instant,conformal,load,100.0,available,

@@ -2,11 +2,11 @@
 """
 Configuration for Keycloak authentication.
 """
-import os
-from typing import List, Optional
+from typing import List
+
+from dotenv import load_dotenv
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from dotenv import load_dotenv
 
 load_dotenv()
 
@@ -30,7 +30,7 @@ class AuthSettings(BaseSettings):
         description="Keycloak client ID"
     )
     KEYCLOAK_CLIENT_SECRET: str = Field(
-        default="uXCjG2kNdWCLxL0uzJa6WFbx43lbjzaC",
+        default="",
         description="Keycloak client secret"
     )
     

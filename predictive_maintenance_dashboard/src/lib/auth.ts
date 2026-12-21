@@ -145,8 +145,10 @@ async function performTokenRefresh(): Promise<boolean> {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh_token: refreshToken }),
+      signal: AbortSignal.timeout?.(15000),
     });
 
+    if (getRefreshToken() !== refreshToken) return !!getAccessToken();
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) clearTokens();
       console.warn('[auth] refresh failed:', response.status);
@@ -154,6 +156,7 @@ async function performTokenRefresh(): Promise<boolean> {
     }
 
     const data = await response.json();
+    if (getRefreshToken() !== refreshToken) return !!getAccessToken();
     if (data.access_token) {
       setTokens(data.access_token, data.refresh_token || refreshToken);
       console.log('[auth] token refreshed successfully');
@@ -275,7 +278,9 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
   const response = await send(original);
   if (response.status !== 401 || options.signal?.aborted) return response;
   // A concurrent request may already have rotated both tokens.
-  if ((getAccessToken() && getAccessToken() !== original) || await refreshAccessToken()) {
+  const refreshed = (getAccessToken() && getAccessToken() !== original) || await refreshAccessToken();
+  if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  if (refreshed) {
     return send(getAccessToken());
   }
   if (!getRefreshToken() && typeof window !== 'undefined') {

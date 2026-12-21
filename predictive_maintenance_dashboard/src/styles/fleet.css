@@ -1,0 +1,44 @@
+/* Fleet tables use real API values and the same operating mode colours. */
+.fleet-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 13px;
+  margin-bottom: 17px;
+}
+.fleet-metrics > article {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  padding: 15px 17px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.fleet-metrics > article > span {
+  color: var(--muted);
+  font-size: 11px;
+}
+.fleet-metrics > article > strong {
+  font-size: 30px;
+  line-height: 1.25;
+  font-weight: 600;
+}
+.fleet-metrics strong > small {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+}
+.fleet-metrics > article > small {
+  color: var(--subtle);
+  font-size: 10px;
+}
+.has-risk {
+  color: var(--red);
+}
+.no-risk {
+  color: var(--green);
+}
+.unknown-risk {
+  color: var(--muted);
+}
+

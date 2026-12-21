@@ -1,9 +1,0 @@
-{
-  "contract": 1,
-  "fingerprint": "de7277a394984dda13f2c599ef46ba257927006ec29edc99c7ec98dca65a77b2",
-  "type": "PredictionValuesChange",
-  "meaning": "global model reliance, not direction or cause of a specific anomaly",
-  "previous_version": null,
-  "weights_token": "342e8aa6c3c145b8bc4c059d1f016d9d",
-  "aggregation": "equal mean across available target models; constant/untrained targets excluded"
-}

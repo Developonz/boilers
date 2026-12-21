@@ -1,14 +1,22 @@
 # -*- coding: utf-8 -*-
 """Keycloak HTTP client for OAuth2/OIDC operations."""
 import logging
-from typing import Dict, Any, Optional
+from contextlib import asynccontextmanager
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+from typing import Any, Dict, Optional
 
 import httpx
+from fastapi import Request
 
 from .config import auth_settings
-from .exceptions import TokenExchangeError, UserInfoError, TokenRefreshError
+from .exceptions import TokenExchangeError, TokenRefreshError, UserInfoError
 
 logger = logging.getLogger(__name__)
+
+
+class _StatelessCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie, request):
+        return False
 
 
 class KeycloakClient:
@@ -27,9 +35,28 @@ class KeycloakClient:
         self.client_id = client_id or auth_settings.KEYCLOAK_CLIENT_ID
         self.client_secret = client_secret or auth_settings.KEYCLOAK_CLIENT_SECRET
         self.timeout = timeout
+        self._http = None
         self._token_url = f"{self.server_url}/realms/{self.realm}/protocol/openid-connect/token"
         self._userinfo_url = f"{self.server_url}/realms/{self.realm}/protocol/openid-connect/userinfo"
         self._logout_url = f"{self.server_url}/realms/{self.realm}/protocol/openid-connect/logout"
+
+    @asynccontextmanager
+    async def session(self):
+        async with httpx.AsyncClient(verify=True, timeout=self.timeout,
+                                     cookies=CookieJar(policy=_StatelessCookies())) as client:
+            self._http = client
+            try:
+                yield self
+            finally:
+                self._http = None
+
+    @asynccontextmanager
+    async def _connection(self):
+        if self._http is not None:
+            yield self._http
+        else:
+            async with httpx.AsyncClient(verify=True, timeout=self.timeout) as client:
+                yield client
 
     async def exchange_code_for_token(
         self,
@@ -50,7 +77,7 @@ class KeycloakClient:
             data["code_verifier"] = code_verifier
 
         try:
-            async with httpx.AsyncClient(verify=True, timeout=self.timeout) as client:
+            async with self._connection() as client:
                 response = await client.post(
                     self._token_url,
                     data=data,
@@ -73,7 +100,7 @@ class KeycloakClient:
             data["client_secret"] = self.client_secret
 
         try:
-            async with httpx.AsyncClient(verify=True, timeout=self.timeout) as client:
+            async with self._connection() as client:
                 response = await client.post(
                     self._token_url,
                     data=data,
@@ -89,7 +116,7 @@ class KeycloakClient:
     async def get_user_info(self, access_token: str) -> Dict[str, Any]:
         """Get user information from Keycloak."""
         try:
-            async with httpx.AsyncClient(verify=True, timeout=self.timeout) as client:
+            async with self._connection() as client:
                 response = await client.get(
                     self._userinfo_url,
                     headers={"Authorization": f"Bearer {access_token}"},
@@ -123,7 +150,7 @@ class KeycloakClient:
             data["client_secret"] = self.client_secret
 
         try:
-            async with httpx.AsyncClient(verify=True, timeout=self.timeout) as client:
+            async with self._connection() as client:
                 response = await client.post(
                     self._logout_url,
                     data=data,
@@ -137,8 +164,12 @@ class KeycloakClient:
 _keycloak_client: KeycloakClient | None = None
 
 
-def get_keycloak_client() -> KeycloakClient:
-    """Get Keycloak client singleton."""
+def get_keycloak_client(request: Request = None) -> KeycloakClient:
+    """Use the connection pool on the serving event loop."""
+    if request is not None:
+        client = getattr(request.app.state, "keycloak", None)
+        if client is not None:
+            return client
     global _keycloak_client
     if _keycloak_client is None:
         _keycloak_client = KeycloakClient()

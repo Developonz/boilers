@@ -370,7 +370,9 @@ class DirectExperimentsTests(unittest.TestCase):
             self.assertEqual(set(exported.variant), {"numeric", "full"})
             for item in exported.itertuples():
                 self.assertTrue((Path(item.model_dir) / "classifier.cbm").is_file())
-                self.assertTrue((Path(item.model_dir) / "runtime/inference.py").is_file())
+                from lib.artifacts.bundles import read_bundle
+
+                read_bundle(item.model_dir, {"runtime/inference.py"})
             self.assertTrue(metrics.loc[metrics.fold.eq("fold_01"), "positive"].eq(0).all())
             self.assertIn("alarm_budget_recall", set(metrics.decision))
             self.assertIn("best_macro_f1", set(metrics.decision))

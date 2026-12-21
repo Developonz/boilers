@@ -430,6 +430,9 @@ class DetectorNotebookReport:
                 parts.append(
                     "<p>Модель для дашборда: <code>" + escape(str(model.resolve())) + "</code></p>"
                 )
+                from .conditions import model_diagnostics
+
+                model = model_diagnostics(directory)
                 if (model / "aakr.json").exists():
                     settings = json.loads((model / "aakr.json").read_text(encoding="utf-8"))
                     parts.append(

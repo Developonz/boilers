@@ -13,6 +13,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "checks")]
+from lib.reporting.conditions import diagnostics_for_model
 from lib.config import load
 from lib.models.aakr_memory import memory_table, select_memory
 from lib.models.aakr_policy import options
@@ -579,8 +580,8 @@ class AAKRPolicyTests(unittest.TestCase):
             self.assertEqual(len(registry), 16)
             for row in registry.itertuples():
                 path = Path(row.model_dir)
-                self.assertTrue((path / "aakr.json").is_file())
-                self.assertTrue((path / "aakr_memory.csv").is_file())
+                self.assertTrue((diagnostics_for_model(path) / "aakr.json").is_file())
+                self.assertTrue((diagnostics_for_model(path) / "aakr_memory.csv").is_file())
                 exported = json.loads((path / "config.json").read_text(encoding="utf-8"))
                 self.assertEqual(exported["aakr_contract"], 1)
                 loaded = load_detector(path)
@@ -589,7 +590,7 @@ class AAKRPolicyTests(unittest.TestCase):
                     period_start="2024-04-01",
                 )
                 self.assertTrue(scored.hourly.notna().any().any())
-                metadata = json.loads((path / "aakr.json").read_text(encoding="utf-8"))
+                metadata = json.loads((diagnostics_for_model(path) / "aakr.json").read_text(encoding="utf-8"))
                 self.assertLessEqual(metadata["memory_rows"], 50)
                 self.assertTrue(any(c[1] == "aakr_supported" for c in scored.hourly))
 

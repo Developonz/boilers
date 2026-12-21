@@ -56,6 +56,52 @@ def paired_sources(root):
 
 
 class JournalTests(unittest.TestCase):
+    def test_operating_log_masks_are_used_for_training_and_evaluation(self):
+        from lib.events.registry import empty_registry
+        from lib.preprocessing.history import healthy
+        from lib.preprocessing.policy import SourcePreparationPolicy
+
+        ix = pd.date_range("2026-01-01", periods=7, freq="h")
+        grid = pd.DataFrame({
+            "Состояние": "Работа",
+            "load": 100.0,
+            "Event_Coverage": [0, 1, 2, 2, 2, 2, None],
+            "Event_FlagStrict": [0, 0, 1, 0, 0, None, 0],
+            "Event_Flag": [0, 0, 1, 1, 0, 0, 0],
+        }, index=ix)
+        cfg = {
+            "first_test": "2026-02-01",
+            "detector_policy": {"use_event_journal": True},
+            "admission_delay_days": 0,
+            "minimum_coverage": 1,
+        }
+        mapped = grid[["Состояние", "load"]]
+        selected = SourcePreparationPolicy(cfg).apply(
+            mapped, grid, {"load": "load"}, {}, {}, []
+        )
+        self.assertEqual(selected.roles, {"load": "load"})
+        self.assertNotIn("Event_Flag", selected.frame)
+        context = {
+            "frame": selected.frame,
+            "cleaned": selected.frame,
+            "roles": selected.roles,
+            "eligible": pd.Series(True, index=ix),
+            "events": empty_registry(),
+        }
+        self.assertEqual(list(np.flatnonzero(healthy(context, ix[4], cfg))), [0, 1, 3])
+        self.assertEqual(list(np.flatnonzero(background_mask(context, cfg))), [0, 1, 3, 4, 5, 6])
+
+        fallback = grid.drop(columns="Event_FlagStrict").assign(
+            Event_MaskStrict=[0, 0, 1, 0, 2, None, 0]
+        )
+        self.assertEqual(list(np.flatnonzero(background_mask({"frame": fallback}, cfg))), [0, 1, 3, 5, 6])
+        pd.testing.assert_series_equal(
+            background_mask({"frame": fallback.drop(columns="Event_Coverage")}, cfg),
+            background_mask({"frame": fallback}, cfg),
+        )
+        with self.assertRaisesRegex(ValueError, "Event_FlagStrict"):
+            background_mask({"frame": fallback.drop(columns="Event_MaskStrict")}, cfg)
+
     def test_anomaly_tolerance_inclusive_five_hours_applies_only_to_second(self):
         import lib.reporting.detector_reports as DR
         from lib.events.registry import empty_registry

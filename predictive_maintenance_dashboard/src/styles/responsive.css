@@ -1,0 +1,397 @@
+/* Dense workstation view and usable narrow layouts. */
+@media (max-width: 1200px) {
+  .app-topbar {
+    gap: 22px;
+  }
+  .update-meta {
+    display: none;
+  }
+  .category-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .analysis-grid {
+    grid-template-columns: minmax(0, 1.4fr) minmax(310px, 1fr);
+  }
+  .is-big {
+    padding: 0 14px;
+  }
+  .is-big > strong {
+    font-size: 17px;
+  }
+  .is-big > span:first-child {
+    font-size: 10px;
+  }
+  .boiler-tile {
+    width: 135px;
+    min-width: 135px;
+  }
+}
+@media (max-width: 900px) {
+  .overview-primary {
+    grid-template-columns: 1fr;
+  }
+  .app-topbar {
+    gap: 20px;
+    padding: 0 16px;
+  }
+  .app-brand strong {
+    font-size: 10px;
+  }
+  .app-brand small {
+    font-size: 9px;
+  }
+  .topbar-meta {
+    gap: 10px;
+  }
+  .scope-tabs {
+    gap: 15px;
+  }
+  .workspace {
+    padding: 0 15px;
+  }
+  .snapshot-label {
+    display: none;
+  }
+  .analysis-grid {
+    grid-template-columns: 1fr;
+  }
+  .category-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .equipment-status-strip {
+    grid-template-columns: 1fr 1fr;
+    row-gap: 18px;
+  }
+  .is-big:nth-child(3) {
+    border-left: 0;
+  }
+  .fleet-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .modal-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .modal-overlay {
+    padding: 18px 12px;
+  }
+}
+@media (max-width: 650px) {
+  .overview-primary {
+    gap: 12px;
+  }
+  .attention-item {
+    padding: 12px;
+    gap: 9px;
+  }
+  .attention-description strong {
+    font-size: 11px;
+  }
+  .attention-description small {
+    font-size: 9px;
+  }
+  .attention-reading strong {
+    font-size: 15px;
+  }
+  .attention-reading small {
+    font-size: 9px;
+  }
+  .app-topbar {
+    flex-wrap: wrap;
+    min-height: 100px;
+    padding: 12px 14px 0;
+    gap: 10px;
+  }
+  .app-brand {
+    flex: 1;
+  }
+  .topbar-meta {
+    margin-left: auto;
+  }
+  .scope-tabs {
+    order: 3;
+    width: 100%;
+    min-height: 33px;
+  }
+  .demo-badge {
+    font-size: 8px;
+    padding: 3px 5px;
+  }
+  .workspace {
+    padding: 0 10px;
+  }
+  .control-bar {
+    flex-wrap: wrap;
+    gap: 7px;
+    padding: 13px 0 11px;
+  }
+  .asof-filter {
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .date-input-wrap {
+    height: 34px;
+  }
+  .date-input-wrap input {
+    width: 169px;
+    font-size: 11px;
+  }
+  .latest-button {
+    padding: 6px 7px;
+  }
+  .hour-step button {
+    width: 26px;
+  }
+  .refresh-button {
+    margin-left: auto;
+  }
+  .station-tabs .nav-label {
+    display: none;
+  }
+  .station-tabs button {
+    padding: 7px 13px;
+    font-size: 11px;
+  }
+  .boiler-strip {
+    gap: 6px;
+    padding: 6px;
+    min-height: 102px;
+  }
+  .boiler-tile {
+    min-width: 125px;
+    width: 125px;
+    min-height: 88px;
+    padding: 7px 8px;
+  }
+  .page-heading {
+    padding: 17px 0 13px;
+    gap: 10px;
+  }
+  h1 {
+    font-size: 19px;
+  }
+  .breadcrumb {
+    font-size: 9px;
+  }
+  .model-accuracy {
+    font-size: 9px;
+    padding-left: 12px;
+  }
+  .model-accuracy strong {
+    font-size: 11px;
+  }
+  .equipment-status-strip {
+    padding: 13px 0;
+  }
+  .is-big {
+    padding: 0 12px;
+    gap: 5px;
+  }
+  .is-big > strong {
+    font-size: 15px;
+  }
+  .is-big > span:first-child {
+    font-size: 9px;
+  }
+  .is-big > small {
+    font-size: 9px;
+  }
+  .worst-status button strong {
+    font-size: 17px;
+  }
+  .worst-status button small {
+    font-size: 9px;
+  }
+  .unit-tabs {
+    gap: 21px;
+    margin-bottom: 12px;
+    min-height: 46px;
+  }
+  .unit-tabs button {
+    font-size: 11px;
+  }
+  .tab-context {
+    display: none;
+  }
+  .panel-header {
+    padding: 11px 13px;
+  }
+  .panel-header h2 {
+    font-size: 12px;
+  }
+  .panel-subtitle {
+    font-size: 9px;
+  }
+  .overview-content,
+  .analysis-grid {
+    gap: 12px;
+  }
+  .category-grid {
+    padding: 10px;
+    gap: 6px;
+  }
+  .category-card {
+    padding: 9px;
+  }
+  .category-card-title {
+    font-size: 9px;
+  }
+  .category-card-note {
+    font-size: 7px;
+  }
+  .category-card-value {
+    font-size: 20px;
+  }
+  .quick-trends {
+    gap: 5px;
+  }
+  .trend-summary-item {
+    padding: 8px 7px;
+    gap: 5px;
+    font-size: 9px;
+  }
+  .trend-summary-item .icon {
+    width: 14px;
+  }
+  .trend-summary-item strong {
+    font-size: 12px;
+  }
+  .chart-legend {
+    font-size: 8px;
+    gap: 8px;
+    padding-left: 3px;
+  }
+  .chart-axis-label {
+    font-size: 11px;
+  }
+  .toolbar,
+  .alerts-toolbar {
+    padding: 12px;
+    gap: 8px;
+  }
+  .search-field {
+    min-width: 100%;
+  }
+  .select-field {
+    flex: 1;
+    min-width: 125px;
+  }
+  .select-field select {
+    max-width: 100%;
+    width: 100%;
+  }
+  .parameters-panel > .quick-trends {
+    margin-left: 12px;
+    margin-right: 12px;
+  }
+  .sensor-grid {
+    padding: 0 12px 12px;
+    grid-template-columns: 1fr;
+  }
+  .fleet-metrics {
+    gap: 9px;
+  }
+  .fleet-metrics > article {
+    padding: 12px;
+  }
+  .fleet-metrics > article > strong {
+    font-size: 25px;
+  }
+  .fleet-metrics > article > span {
+    font-size: 10px;
+  }
+  .alert-banner {
+    flex-wrap: wrap;
+  }
+  .alert-banner button {
+    margin-left: 27px;
+  }
+  .alert-banner > div {
+    flex: 1;
+  }
+  .alert-item {
+    padding: 12px;
+    gap: 9px;
+  }
+  .alert-item-header,
+  .alert-head {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .alert-open {
+    margin-left: 0;
+  }
+  .modal-overlay {
+    padding: 10px;
+  }
+  .modal-header {
+    padding: 17px;
+  }
+  .modal-header h2 {
+    font-size: 16px;
+  }
+  .modal-body {
+    padding: 16px;
+  }
+  .stat-item {
+    padding: 10px;
+  }
+  .stat-value {
+    font-size: 15px;
+  }
+  .modal-stats {
+    gap: 7px;
+  }
+  .modal-block {
+    padding: 11px;
+  }
+  .distribution-row {
+    grid-template-columns: 100px 1fr 65px;
+    font-size: 10px;
+  }
+  .dashboard-footer {
+    gap: 7px;
+    font-size: 9px;
+    padding-bottom: 18px;
+  }
+  .dashboard-footer > span {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .footer-divider {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    scroll-behavior: auto !important;
+    transition: none !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+@media (min-width: 1400px) {
+  .control-bar {
+    padding-right: calc(100% - 700px);
+  }
+  .station-tabs {
+    position: absolute;
+    right: 22px;
+    top: 34px;
+    width: calc(100% - 750px);
+    margin: 0;
+    justify-content: flex-end;
+    gap: 2px;
+  }
+  .station-tabs button {
+    padding-left: 15px;
+    padding-right: 15px;
+  }
+  .station-tabs .nav-label {
+    display: none;
+  }
+  .snapshot-label {
+    display: none;
+  }
+}
+

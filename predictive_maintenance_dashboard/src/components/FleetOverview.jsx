@@ -115,7 +115,7 @@ export default function FleetOverview({
               <div className="fleet-boilers">
                 {units.map((unit) => {
                   const classifier = unit.classifier;
-                  const pending = ["queued", "running"].includes(
+                  const pending = !unit.dataAvailable && ["queued", "running"].includes(
                     unit.calculationStatus,
                   );
                   const assessed =
@@ -165,7 +165,7 @@ export default function FleetOverview({
                           >
                             {assessed
                               ? classifier.risk
-                                ? "Есть риск аварии"
+                                ? "Есть риск останова"
                                 : "Риск не выявлен"
                             : unit.calculationStatus === "failed"
                               ? "Ошибка расчёта"

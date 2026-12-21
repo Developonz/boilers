@@ -102,12 +102,13 @@ class Model:
         interpreter = self.folder / "interpreter.joblib"
         risk_heads = sorted(self.folder.glob("risk_*h.joblib"))
         need_features = interpreter.exists() or bool(risk_heads)
-        views, matrices, errors, features, med, spread = score_context(
+        views, matrices, errors, features, med, spread, y = score_context(
             self.state,
             context,
             self.spec,
             self.config,
             return_expected=True,
+            return_actual=True,
             with_features=need_features,
         )
         hourly, shares, episodes = ({}, {}, [])
@@ -142,23 +143,7 @@ class Model:
                         "первое превышение": e.start,
                     }
                 )
-        from ..preprocessing.datasets import dataset
-
-        f, y = dataset(
-            context,
-            self.spec["variant"],
-            self.spec["horizon"],
-            self.config,
-            method=self.spec["method"],
-        )
         monitor = self.state.get("condition_monitor")
-        if monitor is not None and monitor.heads:
-            from ..preprocessing.condition_inputs import target_values
-
-            y = pd.concat(
-                [y] + [target_values(context, [s], h.horizon) for s, h in monitor.heads.items()],
-                axis=1,
-            )
         if need_features:
             from ..risk.residual_dataset import alarm_features
 

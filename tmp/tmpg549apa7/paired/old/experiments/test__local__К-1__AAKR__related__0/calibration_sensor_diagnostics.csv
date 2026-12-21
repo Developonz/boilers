@@ -1,4 +1,0 @@
-﻿month,unit,sensor,observed,median_absolute_error,median_spread,constant_baseline_error,skill_vs_constant,status
-2025-10-01 00:00:00,К-1,temperature,648,1.2474140475593174,12.26076422080332,8.683731251906522,0.8563504545024414,constant_or_predictable
-2025-10-01 00:00:00,К-1,pressure,648,0.22045897363311617,2.040534022025687,1.4268255151887228,0.8454898855632277,constant_or_predictable
-2025-10-01 00:00:00,К-1,constant_contact,648,0.0,1.0,0.0,,constant_or_predictable

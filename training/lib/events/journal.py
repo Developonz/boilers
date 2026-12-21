@@ -7,6 +7,27 @@ STATE = "Ж_Состояние"
 ANOMALY = "Ж_аномалия"
 
 
+EVENT_STRICT = "Event_FlagStrict"
+EVENT_STRICT_MASK = "Event_MaskStrict"
+
+
+def event_mask_column(frame):
+    if EVENT_STRICT in frame:
+        return EVENT_STRICT
+    if EVENT_STRICT_MASK in frame:
+        return EVENT_STRICT_MASK
+    raise ValueError("Event journal dataset is missing " + EVENT_STRICT + " or " + EVENT_STRICT_MASK)
+
+
+def event_journal_background(frame):
+    name = event_mask_column(frame)
+    values = pd.to_numeric(frame[name], errors="coerce")
+    allowed = (0, 1) if name == EVENT_STRICT else (0, 1, 2)
+    if (frame[name].notna() & ~values.isin(allowed)).any():
+        raise ValueError(f"{name} must contain {allowed} or missing values")
+    return ~values.gt(0).fillna(False)
+
+
 def options(cfg):
     if "journal_comparison" in cfg and "detector_policy" in cfg:
         raise ValueError("Use journal_comparison or detector_policy, not both")
@@ -18,6 +39,7 @@ def options(cfg):
         "start",
         "stop",
         "use_journal",
+        "use_event_journal",
         "anomaly_buffer_hours",
         "drop_empty_initial",
         "allow_small_samples",
@@ -29,6 +51,7 @@ def options(cfg):
         start="2025-07-01" if "journal_comparison" in cfg else None,
         stop=None,
         use_journal=False,
+        use_event_journal=False,
         anomaly_buffer_hours=5.0,
         drop_empty_initial=True,
         allow_small_samples=False,
@@ -48,9 +71,11 @@ def options(cfg):
         cfg["first_test"]
     ):
         raise ValueError("The paired source period contains no test hours")
-    for key in ("use_journal", "drop_empty_initial", "allow_small_samples"):
+    for key in ("use_journal", "use_event_journal", "drop_empty_initial", "allow_small_samples"):
         if not isinstance(result[key], bool):
             raise ValueError("Training policy " + key + " must be bool")
+    if result["use_journal"] and result["use_event_journal"]:
+        raise ValueError("Choose either use_journal or use_event_journal")
     hours = result["anomaly_buffer_hours"]
     if (
         isinstance(hours, bool)
@@ -109,6 +134,10 @@ def anomaly_window(frame, hours=5.0, as_of=None):
 def training_masks(frame, cfg, as_of):
     """Only annotations at timestamps strictly before the current fit can be used."""
     policy = options(cfg)
+    if policy is not None and policy["use_event_journal"]:
+        return event_journal_background(frame) & (frame.index < pd.Timestamp(as_of)), pd.Series(
+            False, index=frame.index
+        )
     if policy is None or not policy["use_journal"]:
         return (pd.Series(True, index=frame.index), pd.Series(False, index=frame.index))
     if STATE not in frame:
@@ -120,6 +149,8 @@ def background_mask(context, cfg):
     frame = context["frame"]
     background = frame["Состояние"].eq("Работа")
     policy = options(cfg)
+    if policy is not None and policy["use_event_journal"]:
+        return background & event_journal_background(frame)
     if policy is not None and policy["use_journal"] and (ANOMALY in frame):
         background &= ~anomaly_window(frame, policy["anomaly_buffer_hours"])
     return background

@@ -13,7 +13,9 @@ from ..models import operating_support
 from ..preprocessing.datasets import dataset
 
 
-def score_context(state, context, spec, cfg, return_expected=False, with_features=True):
+def score_context(state, context, spec, cfg, return_expected=False, with_features=True, *, return_actual=False):
+    if return_actual and not return_expected:
+        raise ValueError("return_actual requires return_expected")
     f, y = dataset(context, spec["variant"], spec["horizon"], cfg, method=spec["method"])
     options = (
         {"diagnostic_start": context.get("diagnostic_start")}
@@ -23,6 +25,7 @@ def score_context(state, context, spec, cfg, return_expected=False, with_feature
     from ..models.conditions import expected_with_conditions
 
     med, spread, y = expected_with_conditions(state, context, f, y, **options)
+    expected = (med, spread, y) if return_actual else (med, spread)
     support_data = med.attrs.pop("aakr_support", None)
     support = pd.DataFrame(support_data, index=med.index) if support_data is not None else None
     inputs = [c for c, r in context["roles"].items() if r in ("load", "condition", "state")]
@@ -77,7 +80,7 @@ def score_context(state, context, spec, cfg, return_expected=False, with_feature
             d["model_fitted_at"] = state["audit"].get("model_fitted_at", state["cutoff"])
     if not with_features:
         base = (views, matrices, e, None)
-        return base + (med, spread) if return_expected else base
+        return base + expected if return_expected else base
     from ..risk.residual_features import episode_features
 
     interpretation_features = episode_features(
@@ -106,7 +109,7 @@ def score_context(state, context, spec, cfg, return_expected=False, with_feature
         - pd.Timestamp(state["audit"].get("calibration_last_time", state["audit"]["mature_end"]))
     ).total_seconds() / 86400
     base = (views, matrices, e, interpretation_features)
-    return base + (med, spread) if return_expected else base
+    return base + expected if return_expected else base
 
 
 def scoring_context(context, spec, cfg, start, end):

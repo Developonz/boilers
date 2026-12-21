@@ -63,14 +63,16 @@ export function BoilerStrip({ units, selected, onSelect, loading }) {
             <strong>{unit.name}</strong>
             <span>{unit.description?.split(" ")[0] || "Котлоагрегат"}</span>
           </span>
-          {["queued", "running"].includes(unit.calculationStatus) ? (
+          {["queued", "running", "loading"].includes(unit.calculationStatus) && !unit.operatingState ? (
             <span className="boiler-pending loading-block">
               <span className="skeleton-line" />
               <span className="skeleton-line" />
               <BlockLoading
                 compact
                 label={
-                  unit.calculationStatus === "running" ? "Расчёт…" : "В очереди"
+                  { queued: "В очереди", running: "Расчёт…", loading: "Получаем данные…" }[
+                    unit.calculationStatus
+                  ]
                 }
               />
             </span>
@@ -80,9 +82,11 @@ export function BoilerStrip({ units, selected, onSelect, loading }) {
                 <i />
                 <span
                   className="boiler-mode-text"
-                  title={operatingStateLabel(unit)}
+                  title={unit.dataError || operatingStateLabel(unit)}
                 >
-                  {operatingStateLabel(unit)}
+                  {unit.calculationStatus === "failed" && !unit.operatingState
+                    ? "Данные не загрузились"
+                    : operatingStateLabel(unit)}
                 </span>
               </span>
               <span className="boiler-value">

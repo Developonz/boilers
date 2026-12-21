@@ -18,7 +18,7 @@ export default function LoginPage() {
 
   return (
     <AuthScreen
-      title="Цифровой двойник"
+      title="Предиктивная аналитика"
       message="Перенаправление в систему авторизации…"
     />
   );

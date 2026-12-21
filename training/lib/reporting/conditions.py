@@ -8,6 +8,22 @@ import pandas as pd
 from .html import details, table
 
 
+def model_diagnostics(directory):
+    """Return sidecar reports for the exact published month or legacy in-package reports."""
+    return diagnostics_for_model(Path(directory) / "model")
+
+
+def diagnostics_for_model(model):
+    model = Path(model)
+    config = model / "config.json"
+    if config.is_file():
+        info = json.loads(config.read_text(encoding="utf-8"))
+        if info.get("inference_only"):
+            root = model.parent.parent if model.parent.name == "model_history" else model.parent
+            return root / "diagnostics" / pd.Timestamp(info["available_at"]).strftime("%Y-%m")
+    return model
+
+
 def condition_report(item, cfg, context, start=None, end=None):
     directory = Path(item["directory"])
     metadata = directory / "model" / "condition_monitor.json"

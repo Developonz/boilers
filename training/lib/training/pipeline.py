@@ -132,6 +132,8 @@ class TrainingPipeline:
                     "Используются уже подготовленные данные; источники и правила проверены"
                 )
             else:
+                if cfg.get("zone_policy"):
+                    raise ValueError("Изменились данные сравнения зон. Повторите подготовку.")
                 contexts, _ = load_sources(cfg, root / "audit")
             for context in contexts.values():
                 context_features(context, cfg)

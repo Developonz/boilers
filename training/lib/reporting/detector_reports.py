@@ -426,7 +426,9 @@ def render_detector_results(cfg, contexts, options=None):
                     "Важность признаков модели порога (ненулевые)",
                 ),
             ]:
-                report = read_csv(model_dir / filename)
+                from .conditions import model_diagnostics
+
+                report = read_csv(model_diagnostics(directory) / filename)
                 if len(report):
                     part += table(label, report)
         else:

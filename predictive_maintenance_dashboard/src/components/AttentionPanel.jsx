@@ -51,9 +51,6 @@ export default function AttentionPanel({
                 >
                   ×{formatValue(p.riskScore, 2)}
                 </strong>
-                <small>
-                  {formatValue(p.current, 2)} {p.unit}
-                </small>
               </span>
               <Icon name="chevron" size={15} />
             </button>

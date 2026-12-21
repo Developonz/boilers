@@ -35,7 +35,20 @@ def direct_split(meta, options):
         .min()
         .sort_values()
     )
-    if options["train_end"]:
+    if options["deployment_only"]:
+        # No test is claimed: all outcomes must already be known at publication.
+        b = (
+            pd.Timestamp(options["validation_end"])
+            if options["validation_end"]
+            else (pd.to_datetime(meta.source_end).max())
+        )
+        a = b
+        known = pd.to_datetime(meta.label_known_at)
+        train = meta.eligible & meta.label.notna() & (t < b) & known.le(b)
+        empty = pd.Series(False, index=meta.index)
+        masks = dict(train=train, validation=empty.copy(), test=empty.copy())
+        method = "deployment_all_known_outcomes"
+    elif options["train_end"]:
         a, b = (pd.Timestamp(options["train_end"]), pd.Timestamp(options["validation_end"]))
         if a >= b:
             raise ValueError("train_end должен быть раньше validation_end.")
@@ -91,10 +104,12 @@ def direct_split(meta, options):
         raise ValueError(
             "В обучении отсутствует один из классов:\n" + summary.to_string(index=False)
         )
-    if not masks["validation"].any():
+    if not masks["validation"].any() and not options["deployment_only"]:
         raise ValueError("Нет известных исходов в validation.")
-    if not options["allow_single_class_evaluation"] and any(
-        (meta.loc[mask, "label"].nunique() != 2 for mask in masks.values())
+    if (
+        not options["deployment_only"]
+        and not options["allow_single_class_evaluation"]
+        and any((meta.loc[mask, "label"].nunique() != 2 for mask in masks.values()))
     ):
         raise ValueError(
             "В одном из заданных периодов нет обоих классов:\n" + summary.to_string(index=False)

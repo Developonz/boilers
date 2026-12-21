@@ -11,6 +11,7 @@ CONTRACT = 1
 DEFAULTS = dict(
     enabled=True,
     use_journal=False,
+    use_event_journal=False,
     allow_small_samples=True,
     minimum_history_months=1,
     start=None,
@@ -37,6 +38,8 @@ def detector_config(cfg, profile=None):
     effective["detector_policy"] = {
         k: v for k, v in profile.items() if k not in ("enabled", "threshold_methods")
     }
+    if not profile["use_event_journal"]:
+        effective["detector_policy"].pop("use_event_journal")
     if profile["allow_small_samples"]:
         effective.update(min_train_rows=1, calibration_rows=1, min_sensor_rows=1, validate_rows=1)
     effective["history_policy"] = {**effective["history_policy"], "bootstrap": False}

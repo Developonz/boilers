@@ -163,6 +163,7 @@ def _export_token(package):
         "threshold_status",
         "thresholds",
         "score_status",
+        "training_purpose",
         "experiment",
         "validation_selection",
         "feature_contract",
@@ -414,8 +415,6 @@ def export_classifier(package, contexts, cfg, folder, fingerprint=None):
         (runtime / name).write_text(content, encoding="utf-8")
     package["model"].save_model(str(folder / "classifier.cbm"))
     package["schema"].to_csv(folder / "feature_schema.csv", index=False, encoding="utf-8-sig")
-    if "metrics" in package:
-        package["metrics"].to_csv(folder / "metrics.csv", index=False, encoding="utf-8-sig")
     config = dict(
         runtime_files=sorted(p.relative_to(folder).as_posix() for p in runtime.rglob("*.py")),
         version="direct-risk-1",
@@ -431,6 +430,7 @@ def export_classifier(package, contexts, cfg, folder, fingerprint=None):
         threshold_status=package.get("threshold_status"),
         thresholds=package.get("thresholds", {}),
         score_status=package["score_status"],
+        training_purpose=package.get("training_purpose", "evaluation"),
         experiment=package.get("experiment", {}),
         model_fingerprint=package.get("fingerprint"),
         weights_revision=package.get("weights_revision"),
@@ -468,12 +468,37 @@ def export_direct_suite(
     output = Path(output or root / "dashboard_export")
     rows = []
     name = "validation_choices.csv" if variant == "AUTO" else "experiment_index.csv"
-    index = pd.read_csv(root / name)
+    try:
+        index = pd.read_csv(root / name)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        index = pd.DataFrame(
+            columns=["status", "method", "horizon_hours", "variant", "folder", "validation_end"]
+        )
     if "status" in index:
         index = index.loc[index.status.eq("complete")]
     index = index.loc[index.method.eq(method) & index.horizon_hours.isin(horizons)]
     if variant != "AUTO":
         index = index.loc[index.variant.eq(variant)]
+    fallback_path = root / "deployment_models.csv"
+    if fallback_path.is_file():
+        try:
+            fallback = pd.read_csv(fallback_path)
+        except pd.errors.EmptyDataError:
+            fallback = pd.DataFrame()
+        if "status" in fallback:
+            fallback = fallback.loc[
+                fallback.status.eq("deployment_only")
+                & fallback.method.eq(method)
+                & fallback.horizon_hours.isin(horizons)
+            ]
+            if variant != "AUTO":
+                fallback = fallback.loc[fallback.variant.eq(variant)]
+            if not index.empty:
+                covered = set(zip(index["name"], index.horizon_hours))
+                fallback = fallback.loc[
+                    [pair not in covered for pair in zip(fallback["name"], fallback.horizon_hours)]
+                ]
+            index = pd.concat([index, fallback], ignore_index=True)
     if index.empty:
         raise ValueError("Нет выбранных обученных моделей для экспорта: " + name)
     for item in index.sort_values("validation_end").itertuples():

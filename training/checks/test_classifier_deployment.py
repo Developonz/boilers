@@ -26,7 +26,7 @@ from test_direct_risk import context
 ClassifierService = None
 if os.environ.get("BOILER_TEST_BACKEND"):
     sys.path.insert(0, os.environ["BOILER_TEST_BACKEND"])
-    from classifier_service import ClassifierService
+    from risk.classifier import ClassifierService
 
 
 class PreparationCompatibilityTests(unittest.TestCase):
@@ -152,6 +152,41 @@ class ClassifierDeploymentTests(unittest.TestCase):
             tail.iloc[:1], full.loc[[at]], check_names=False, check_freq=False, atol=2e-5, rtol=2e-5
         )
         self.assertGreater(float(tail.iloc[0]["cat::state::held_hours"]), 24)
+
+    @unittest.skipUnless(ClassifierService, "Set BOILER_TEST_BACKEND for server integration")
+    def test_dashboard_reuses_native_preparation_without_changing_hourly_features(self):
+        from risk.preparation import classifier_source
+        from risk.artifacts import load_classifier as server_load
+
+        self.assertTrue((self.export / "runtime_ref.json").exists())
+        model = server_load(self.export)
+        self.assertTrue(hasattr(model, "_dashboard_preparation_hits"))
+        raw = pd.read_parquet(self.data)
+        raw.loc[3202:3206, "load"] = 0.0
+        raw.loc[3208, "КА-1 Температура"] = np.nan
+        raw = raw.drop(3204)
+        initial_hits = model._dashboard_preparation_hits
+        for i in (3200, 3201, 3202, 3205, 3207, 3208, 3209, 3210, 3201):
+            at = raw.at[i, "TimeValue"]
+            start = at - pd.Timedelta(hours=2)
+            expected = model.features(raw, "К-1", at, start)
+            scores = model.predict(raw, "К-1", at, start)
+            with classifier_source((str(self.data), "original")):
+                actual = model.features(raw, "К-1", at, start)
+                accelerated = model.predict(raw, "К-1", at, start)
+            for a, b in zip(actual[:2], expected[:2]):
+                pd.testing.assert_frame_equal(a, b, check_exact=True)
+            self.assertEqual(actual[2], expected[2])
+            pd.testing.assert_frame_equal(scores[0], accelerated[0], check_exact=True)
+            self.assertEqual(scores[1], accelerated[1])
+        self.assertEqual(model._dashboard_preparation_hits - initial_hits, 17)
+
+        raw.at[3201, "КА-1 Температура"] += 30
+        at = raw.at[3201, "TimeValue"]
+        expected = model.features(raw, "К-1", at)[0]
+        with classifier_source((str(self.data), "corrected")):
+            actual = model.features(raw, "К-1", at)[0]
+        pd.testing.assert_frame_equal(actual, expected, check_exact=True)
 
     @unittest.skipUnless(ClassifierService, "Set BOILER_TEST_BACKEND for server integration")
     def test_server_configured_threshold_and_historical_guard(self):

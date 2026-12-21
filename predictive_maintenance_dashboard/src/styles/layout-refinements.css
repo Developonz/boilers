@@ -1,0 +1,184 @@
+/* Distribution rows keep names, intervals and counts readable at any width. */
+.risk-distribution {
+  padding: 17px 16px 8px;
+}
+.risk-stack {
+  display: flex;
+  width: 100%;
+  height: 7px;
+  gap: 2px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--line);
+  margin-bottom: 13px;
+}
+.stack-a {
+  background: var(--red);
+}
+.stack-b {
+  background: #ecad51;
+}
+.stack-v {
+  background: var(--amber);
+}
+.stack-g {
+  background: var(--green);
+}
+.stack-n {
+  background: var(--subtle);
+}
+.risk-bars {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+.risk-bar {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) 90px 38px;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 9px 5px;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  text-align: left;
+}
+.risk-bar:last-child {
+  border-bottom: 0;
+}
+.risk-bar:hover,
+.risk-bar.is-active {
+  background: var(--raised);
+}
+.risk-level {
+  width: 23px;
+  height: 25px;
+  display: grid;
+  place-items: center;
+  border-radius: 3px;
+  font-size: 11px;
+}
+.risk-name {
+  font-size: 12px;
+}
+.risk-range {
+  color: var(--muted);
+  text-align: right;
+  font-size: 11px;
+}
+.risk-bar > strong {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  font-size: 19px;
+  font-weight: 600;
+}
+.worst-sensor-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* A station is one compact row of boiler summaries. */
+.fleet-metrics > article {
+  padding: 12px 15px;
+  gap: 5px;
+}
+.fleet-metrics > article > strong {
+  font-size: 25px;
+}
+.fleet-stations {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.fleet-station-row {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.fleet-station-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+}
+.fleet-station-title button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font-size: 14px;
+  font-weight: 650;
+}
+.fleet-station-title button:hover {
+  color: var(--cyan);
+}
+.fleet-station-title > span {
+  font-size: 10px;
+  color: var(--muted);
+}
+.fleet-boilers {
+  display: grid;
+  grid-template-columns: repeat(var(--fleet-unit-columns, 3), minmax(0, 1fr));
+  align-items: stretch;
+  gap: 6px;
+}
+.fleet-boiler {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--raised);
+  text-align: left;
+  min-width: 0;
+}
+.fleet-boiler:hover {
+  border-color: var(--cyan);
+  background: var(--hover);
+}
+.fleet-boiler-name {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+  font-size: 12px;
+  font-weight: 650;
+}
+.fleet-boiler-score {
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+  font-size: 14px;
+}
+.fleet-boiler-score > small {
+  font-size: 8px;
+  color: var(--muted);
+  font-weight: 400;
+}
+.fleet-boiler > .operating-state {
+  font-size: 9px;
+  min-height: 14px;
+}
+.fleet-boiler .operating-mode-dot {
+  width: 5px;
+  height: 5px;
+  min-width: 5px;
+}
+.fleet-boiler-risk {
+  margin-top: auto;
+  font-size: 9px;
+}
+
+.rejected-parameters {
+  margin: 14px 15px 15px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
