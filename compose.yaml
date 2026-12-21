@@ -2,36 +2,19 @@ name: digital-toir
 
 x-postgres-client: &postgres-client
   POSTGRES_ENABLED: "true"
-  POSTGRES_HOST: postgres
-  POSTGRES_PORT: "5432"
+  POSTGRES_HOST: ${POSTGRES_HOST:-host.docker.internal}
+  POSTGRES_PORT: "${POSTGRES_PORT:-5432}"
   POSTGRES_DB: ${POSTGRES_DB:-monitoring}
   POSTGRES_USER: ${POSTGRES_USER:-monitoring}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
 
-services:
-  postgres:
-    networks: [storage]
-    container_name: digital_toir_predict
-    build:
-      context: .
-      dockerfile: postgres/Dockerfile
-      args:
-        POSTGRES_BASE_IMAGE: ${POSTGRES_BASE_IMAGE:-postgres:16}
-    image: cd-postgres:16
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-monitoring}
-      POSTGRES_USER: ${POSTGRES_USER:-monitoring}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
-      interval: 10s
-      timeout: 5s
-      retries: 8
-    restart: unless-stopped
+x-db-access: &db-access
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
 
+services:
   data-service:
+    <<: *db-access
     networks: [storage]
     container_name: data-prepare-toir
     build:
@@ -65,9 +48,6 @@ services:
     volumes:
       - ${MONITORING_DATA_DIR:-./data}:/app/data:ro
       - ${MONITORING_MODELS_DIR:-./models}:/app/models:ro
-    depends_on:
-      postgres:
-        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8002/health', timeout=4)"]
       interval: 10s
@@ -77,6 +57,7 @@ services:
     restart: unless-stopped
 
   ml-service:
+    <<: *db-access
     networks: [storage]
     container_name: predict-toir
     build:
@@ -115,6 +96,7 @@ services:
     restart: unless-stopped
 
   backend:
+    <<: *db-access
     networks: [storage, web]
     container_name: backend-toir
     build:
@@ -171,6 +153,3 @@ networks:
 
 volumes:
   training-state:
-  postgres-data:
-    external: true
-    name: ${POSTGRES_VOLUME:-pgdata}

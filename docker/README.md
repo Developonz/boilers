@@ -2,7 +2,6 @@
 
 | Сервис Compose | Имя контейнера | Dockerfile | Задача |
 | --- | --- | --- | --- |
-| postgres | digital_toir_predict | postgres/Dockerfile | Справочники, телеметрия, расчёты и экспертные проверки |
 | backend | backend-toir | backend/api/Dockerfile | FastAPI, Keycloak, экспорт и экспертные решения |
 | frontend | dashboard-toir | frontend/Dockerfile | Собранный React и передача запросов API через Node |
 | ml-service | predict-toir | backend/ml_service/Dockerfile | Инференс, фоновая очередь и месячное обучение |
@@ -12,21 +11,30 @@
 
 ## Отдельное развёртывание сервисов
 
-Для сборки нужны compose.yaml, .dockerignore, backend, postgres и frontend. Репозиторий обучения, его датасеты и ноутбуки не требуются. На сервере сохраните существующие .env, backend/data.env, backend/ml.env, каталоги моделей и данных и том PostgreSQL. При новой установке создайте .env из .env.compose.example и укажите пути к моделям и данным.
+Для основной сборки нужны compose.yaml, .dockerignore, backend и frontend. Репозиторий обучения, его датасеты и ноутбуки не требуются. На сервере сохраните существующие .env, backend/data.env, backend/ml.env, каталоги моделей и данных и том PostgreSQL. При новой установке создайте .env из .env.compose.example и укажите пути к моделям и данным.
 
 В backend/shared находятся общие модули, включая доступ к БД и миграции. Агрегация OPC находится в backend/data_service, обработка ремонтов для обучения в backend/ml_service/data_tools. backend/ml_service/lib содержит отдельную копию библиотеки для ежемесячного обучения. Изменения в репозитории обучения не попадают в сервисы автоматически. При обновлении версии библиотеки синхронизируйте исходники и JSON-ресурсы, затем проверьте импорты и совместимость пакетов моделей. Пустой MONTHLY_TRAIN_CONFIG отключает планировщик.
 
-## Запуск без КХД на существующей базе
+## Действующий PostgreSQL на том же сервере
 
-Оставьте `KHD_ENABLED=false` и `MONTHLY_TRAIN_CONFIG=` в корневом .env. В backend/data.env оставьте `TELEMETRY_IMPORT_ENABLED=false`, если не нужен фоновый импорт Parquet. При наличии заполненного каталога, локальной истории и установленных моделей можно запустить все пять сервисов.
+По умолчанию Compose запускает четыре сервиса приложения. Контейнер digital_toir_predict остаётся под прежним управлением. Новый проект не объявляет его том. Запускайте команды из нового каталога, оставьте прежний проект и настройки БД на месте. Если у базы собственный Compose, используйте для приложения другое имя проекта.
+
+Проверьте опубликованный порт и сети без изменения контейнера.
 
 ~~~sh
-docker compose config -q
-docker compose up -d --build --wait
-docker compose ps
+docker port digital_toir_predict 5432/tcp
+docker inspect digital_toir_predict --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}'
 ~~~
 
-При обновлении используйте чистый каталог исходников, сохранив прежние COMPOSE_PROJECT_NAME, POSTGRES_VOLUME, настройки, пути к моделям и данным. В новой структуре прежние файлы backend/ml_service.py и backend/data_service.py заменены пакетами. Запускайте Compose из корня. У всех образов общий контекст сборки.
+**Через опубликованный порт.** Если вывод содержит 0.0.0.0:5432, в .env достаточно POSTGRES_HOST=host.docker.internal и POSTGRES_PORT=5432. Для другого порта подставьте число справа. Для публикации на конкретном доступном IP хоста задайте его в POSTGRES_HOST. Не указывайте 127.0.0.1 внутри контейнеров приложения.
+
+**По имени контейнера.** Если порт не опубликован или доступен только на 127.0.0.1, используйте существующую пользовательскую Docker-сеть PostgreSQL. В .env укажите POSTGRES_HOST=digital_toir_predict и POSTGRES_PORT=5432. В compose.yaml добавьте сеть db-access в список networks у data-service, ml-service и backend, сохранив их прежние сети. В корневом разделе networks рядом со storage и web объявите эту сеть с фактическим именем из docker inspect.
+
+~~~yaml
+  db-access:
+    external: true
+    name: имя_сети_БД
+~~~
 
 ## Подготовка сервера
 
@@ -40,12 +48,12 @@ chmod 600 .env
 
 Заполните корневой .env перед запуском.
 
-- Укажите POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_SCHEMA и POSTGRES_VOLUME. Для действующего тома нужны существующие учётные данные. Смена переменных в файле пароль базы не меняет.
+- Перенесите из прежнего бэкенда POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD и POSTGRES_SCHEMA. Укажите прежние пути MONITORING_DATA_DIR и MONITORING_MODELS_DIR.
 - Задайте отдельный случайный ML_INTERNAL_TOKEN, например результат openssl rand -hex 32. Один токен получат шлюз и ML.
 - Выпустите новый секрет клиента Keycloak взамен ранее записанного в коде. Задайте KEYCLOAK_CLIENT_SECRET, проверьте KEYCLOAK_SERVER_URL, KEYCLOAK_REALM, KEYCLOAK_CLIENT_ID. PUBLIC_URL укажите без завершающего слеша, например https://monitor.example.org. В Keycloak разрешите точный redirect URI https://monitor.example.org/auth/callback для своего домена.
 - Если HTTPS завершает обратный прокси на том же хосте, задайте FRONTEND_BIND=127.0.0.1 и направьте весь домен на http://127.0.0.1:8000. По умолчанию порт открыт на всех интерфейсах. Сеть web связывает фронтенд со шлюзом, сеть storage соединяет внутренние сервисы. Порты БД, ML и сервиса данных наружу не публикуются.
 - Укажите MONITORING_DATA_DIR и MONITORING_MODELS_DIR. Обеспечьте чтение каталогов из контейнера data-service (UID 65532). Внутри контейнеров файлы доступны по путям /app/data и /app/models. ML нужна запись в каталог моделей для публикации версий.
-- Для первого запуска оставьте KHD_ENABLED=false. В необязательном backend/data.env по примеру backend/data.env.example задаются миграции и автоматический импорт Parquet. По умолчанию миграции включены, автоимпорт файлов выключен.
+- Для первого запуска оставьте KHD_ENABLED=false и MONTHLY_TRAIN_CONFIG пустым. В необязательном backend/data.env по примеру backend/data.env.example задаются миграции и автоматический импорт Parquet. По умолчанию миграции включены, автоимпорт файлов выключен.
 
 **При обновлении** Compose больше не передаёт backend/.env контейнерам. Перенесите настройки Keycloak в корневой .env, параметры ML (например REPAIRS_FILE, MODEL_HISTORY_DAYS, POSTGRES_BULK_WORKERS) в отдельный backend/ml.env. В него копируйте только нужные параметры ML. Старый backend/.env отслеживается Git, секреты туда не записывайте. Если стек уже работал, сохраните прежнее имя проекта через COMPOSE_PROJECT_NAME в .env, чтобы сохранить привязку к training-state. Для новой установки по умолчанию используется digital-toir.
 
@@ -54,26 +62,21 @@ docker compose config -q
 docker compose build
 ~~~
 
-Проверка с -q не выводит развёрнутые значения секретов. Дальше выберите один сценарий.
+Проверка с -q не выводит развёрнутые значения секретов.
 
-## Перенос существующей базы
-
-1. Сделайте резервную копию БД и моделей. Сверьте имя тома, основную версию PostgreSQL и POSTGRES_BASE_IMAGE с прежним сервером. Для postgres:16 используется каталог /var/lib/postgresql/data. При несовместимой версии восстанавливайте дамп в новую БД.
-2. Проверьте том через docker volume inspect pgdata, подставив фактическое имя. Остановите старый экземпляр PostgreSQL перед подключением его тома. Если это отдельная установка с занятым именем, переименуйте остановленный контейнер командой docker rename digital_toir_predict digital_toir_predict-old.
-3. Выполните docker compose up -d --wait. Сервис данных применит миграции. Проверьте список котлов, последнюю дату телеметрии и доступность прежних результатов.
-
-## Установка с нуля
-
-Создайте внешний том только для новой базы. Замените pgdata на значение POSTGRES_VOLUME. До запуска ML подготовьте data/boilers.json с путями внутри контейнера, часовые Parquet, файл связей и соответствующие пакеты моделей. Подробный формат приведён в [MONITORING_IMPORT.md](../backend/docs/MONITORING_IMPORT.md). Пустой каталог котлов не позволит ML запуститься.
+## Запуск на существующей базе
 
 ~~~sh
-docker volume create pgdata
-docker compose up -d --wait postgres data-service
-docker compose exec data-service python -m data_service.import_monitoring_data \
-  --root /app --init-schema --import-fleet /app/data/boilers.json
-docker compose exec data-service python -m data_service.import_monitoring_data \
-  --root /app --links /app/data/Связи_элементов_OPC_mapping.csv
-docker compose up -d --wait
+docker compose config --services
+docker compose run --rm --no-deps data-service python -m data_service.check_database
+~~~
+
+В списке должны быть только data-service, ml-service, backend и frontend. Проверка читает каталог станций, котлов и датчиков без миграций и фоновых задач. Если получены неожиданные данные, проверьте имя базы и схему до запуска.
+
+Перед переходом сделайте резервную копию базы. Остановите прежнее приложение, если оно использует тот же порт или выполняет фоновые расчёты. Оставьте PostgreSQL запущенным. При штатном старте data-service применяет недостающие миграции, включая 013 на базе версии 012. Приложение может записывать результаты расчётов даже при выключенной КХД.
+
+~~~sh
+docker compose up -d --build --wait
 ~~~
 
 ## Проверка и обслуживание
@@ -85,7 +88,7 @@ docker compose exec -T data-service python -c "from urllib.request import urlope
 docker compose logs --tail=100 data-service ml-service backend
 ~~~
 
-При другом порте скорректируйте URL. Ожидаются пять healthy-контейнеров и число boilers в ответе API. Затем войдите через Keycloak, откройте котёл и проверьте расчёт на известном часе. Лёгкая проверка API не загружает модели. Для штатной остановки используйте docker compose stop, для запуска docker compose up -d --wait. Перед обновлением сохраните БД, models и training-state. После замены исходников выполните docker compose config -q и docker compose up -d --build --wait. При откате с несовместимыми миграциями восстановите согласованные версии БД, кода и моделей из копии.
+При другом порте скорректируйте URL. Ожидаются четыре healthy-контейнера и число boilers в ответе API. Затем войдите через Keycloak, откройте котёл и проверьте расчёт на известном часе. Лёгкая проверка API не загружает модели. Для штатной остановки используйте docker compose stop, для запуска docker compose up -d --wait. Перед обновлением сохраните БД, models и training-state. После замены исходников выполните docker compose config -q и docker compose up -d --build --wait. При откате с несовместимыми миграциями восстановите согласованные версии БД, кода и моделей из копии.
 
 ## Почасовое обновление из КХД
 

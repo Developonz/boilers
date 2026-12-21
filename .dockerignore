@@ -1,6 +1,4 @@
 **
-!postgres/
-!postgres/Dockerfile
 !backend/
 !backend/**
 !frontend/
