@@ -66,15 +66,35 @@ class TestDiscreteSources(TestCase):
         for n in range(1, 9):
             query, params = self.request(source, n)
             join = query[
-                query.index("LEFT JOIN") : query.rindex("ORDER BY i.code")
+                query.index("LEFT JOIN") : query.index("WHERE v.")
             ].replace("%s", "?")
             result = db.execute(
                 "SELECT d.description FROM i CROSS JOIN v "
                 + join
                 + " ORDER BY v.currvalue",
-                params[-1:],
+                params[1:2],
             ).fetchall()
             self.assertEqual(result, [(str(n if n % 2 else n - 1),), (None,)])
+
+    def test_retry_preserves_seed_and_drops_partial_results(self):
+        source = self.source(table="")
+        start = pd.Timestamp("2026-01-01", tz="UTC")
+        sensors = {"42": {"id": 42, "signal_type": "numeric"}}
+        self.settings.carry_hours = 3
+
+        def read(query, codes, source_id, left, right):
+            if query is source.previous:
+                yield ("42", start - wh.HOUR, 10, None)
+            elif right - left > wh.HOUR:
+                yield ("42", start, 99, None)
+                raise wh.psycopg.errors.QueryCanceled()
+            elif left == start + wh.HOUR:
+                yield ("42", left, 20, None)
+
+        with patch.object(source, "_read", read), self.assertLogs(wh.logger, level="WARNING"):
+            rows = list(source.aggregate(sensors, start, start + 5 * wh.HOUR, self.settings))
+        self.assertEqual([(r[1], r[2]) for r in rows],
+                         [(start + n * wh.HOUR, v) for n, v in enumerate([10, 20, 20, 20], 1)])
 
     def test_invalid_source(self):
         source = self.source()
@@ -103,10 +123,11 @@ class TestDiscreteSources(TestCase):
                 self.assertEqual(query.as_string().count("%s"), len(params))
             self.assertIn('v."SourceSystemId"=i.opc_source', source.latest.as_string())
             query, params = self.request(source, 1)
-            self.assertEqual(query.count('v."SourceSystemId"=i.opc_source'), 2)
+            self.assertIn('v."SourceSystemId"=i.opc_source', query)
+            self.assertIn('v."SourceSystemId"=i.opc_source', source.previous.as_string())
             self.assertEqual(params[0], "15")
             if table:
-                self.assertEqual(params[-1], "15")
+                self.assertEqual(params[2], "15")
             self.db.execute.return_value.fetchall.return_value = [
                 ("42", "a"),
                 ("42", "b"),

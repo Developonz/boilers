@@ -5,7 +5,7 @@ import logging
 import os
 import threading
 from dataclasses import dataclass, field
-from itertools import groupby
+from itertools import chain, groupby
 from operator import itemgetter
 from zoneinfo import ZoneInfo
 
@@ -93,7 +93,8 @@ class WarehouseSettings:
                 "user": user, "password": os.getenv("KHD_PASSWORD", ""),
                 "dbname": os.getenv("KHD_DB", "dw"), "sslmode": os.getenv("KHD_SSLMODE", "prefer"),
                 "connect_timeout": 10, "application_name": "data-prepare-toir",
-                "options": "-c default_transaction_read_only=on -c statement_timeout=120000",
+                "options": ("-c default_transaction_read_only=on "
+                            f"-c statement_timeout={bounded('STATEMENT_TIMEOUT_SECONDS', 300, 10, 3600) * 1000}"),
             },
             schema=os.getenv("KHD_SCHEMA", "dw_gen"), timezone=timezone,
             station=os.getenv("KHD_STATION_ID") or None,
@@ -180,26 +181,20 @@ class OpcWarehouse:
         """).format(matched=matched, values=values, source_match=source_match, at=at, code=value_code, status=status)
         self.probe = self.latest + sql.SQL(" LIMIT 1")
         self.last_available = self.latest + sql.SQL(" ORDER BY 1 DESC LIMIT 1")
-        # Read the two bounded time ranges for the whole boiler instead of
-        # rescanning each partition for every channel.
-        self.measurements = sql.SQL("""
-            WITH channels AS ({matched}), readings AS (
-                (SELECT DISTINCT ON (i.code) i.code AS channel, v.{at}, v.{value}{raw_text}
-                 FROM channels i JOIN {values} v ON v.{code}=i.code{source_match}
-                 WHERE v.{status}=%s AND v.{at} >= %s AND v.{at} < %s
-                 ORDER BY i.code, v.{at} DESC)
-                UNION ALL
-                SELECT i.code AS channel, v.{at}, v.{value}{raw_text}
-                FROM channels i JOIN {values} v ON v.{code}=i.code{source_match}
-                WHERE v.{status}=%s AND v.{at} >= %s AND v.{at} < %s
-            )
-            SELECT i.code::text, v.{at}, v.{value}, {text}
-            FROM channels i JOIN readings v ON v.channel=i.code
+        # Restrict both reads to a small time window. Carry-in needs only
+        # the newest sample per channel, ordered backwards within the window.
+        readings = sql.SQL("""
+            SELECT {distinct} i.code::text, v.{at}, v.{value}, {text}
+            FROM ({matched}) i JOIN {values} v ON v.{code}=i.code{source_match}
             {decode}
-            ORDER BY i.code::text, v.{at}
-        """).format(matched=matched, values=values, source_match=source_match, at=at, value=value, text=text,
-                    raw_text=sql.SQL(", v.{}").format(text_column) if text_column else sql.SQL(""),
-                    code=value_code, status=status, decode=decode)
+            WHERE v.{status}=%s AND v.{at} >= %s AND v.{at} < %s
+            ORDER BY i.code, v.{at} {direction}
+        """)
+        fields = {"matched": matched, "values": values, "source_match": source_match, "at": at,
+                      "value": value, "text": text, "code": value_code, "decode": decode, "status": status}
+        self.measurements = readings.format(distinct=sql.SQL(""), direction=sql.SQL("ASC"), **fields)
+        self.previous = readings.format(distinct=sql.SQL("DISTINCT ON (i.code)"), direction=sql.SQL("DESC"), **fields)
+        self.read_window = 3 * HOUR
 
     def code_params(self, codes, source_id):
         if self.scoped:
@@ -244,37 +239,87 @@ class OpcWarehouse:
                     return row[0]
         return None
 
-    def aggregate(self, sensors, start, end, settings):
-        source_id = sensor_source(sensors.values()) if self.scoped or self.use_dictionary else None
-        source_params = (source_id,) if self.use_dictionary else ()
-        before = start - settings.carry_hours * HOUR
-        hours = pd.date_range(start, end, freq="h")[1:]
-        edges = np.arange(len(hours) + 1) * 3600
-        begin, finish = start.to_pydatetime(), end.to_pydatetime()
+    def _read(self, query, codes, source_id, start, end):
+        dictionary = (source_id,) if self.use_dictionary else ()
+        params = (*self.code_params(list(codes), source_id), *dictionary, STATUS_GOOD,
+                  start.to_pydatetime(), end.to_pydatetime())
         with self.connection.transaction(), self.connection.cursor(name="khd_opc_values") as cursor:
             cursor.itersize = 4000
-            cursor.execute(self.measurements, (
-                *self.code_params(list(sensors), source_id), STATUS_GOOD, before.to_pydatetime(), begin, STATUS_GOOD, begin, finish, *source_params,
-            ))
-            for code, rows in groupby(cursor, key=itemgetter(0)):
-                sensor = sensors[code]
-                raw = pd.DataFrame((row[1:] for row in rows), columns=["t", "v", "txt"])
-                raw["t"] = pd.to_datetime(raw["t"])
-                if raw["t"].dt.tz is None:
-                    raw["t"] = raw["t"].dt.tz_localize(settings.timezone)
-                raw["t"] = raw["t"].dt.tz_convert("UTC")
-                raw["v"] = pd.to_numeric(raw["v"], errors="coerce").astype(float)
-                raw.loc[~np.isfinite(raw["v"]), "v"] = np.nan
-                numeric = sensor["signal_type"] == "numeric"
-                raw = raw.drop_duplicates()
-                if raw["t"].duplicated().any():
-                    raise ValueError(f"КХД: конфликтующие значения OPC {code} на одной отметке времени")
-                values = hourly_values(raw, "num" if numeric else "txt", edges, start,
-                                       max_age_seconds=settings.carry_hours * 3600)
-                for hour, value in zip(hours, values):
-                    if pd.notna(value):
-                        yield (sensor["id"], hour.to_pydatetime(), float(value) if numeric else None,
-                               None if numeric else str(value))
+            cursor.execute(query, params)
+            yield from cursor
+
+    def _previous(self, start, end, codes, source_id):
+        return {row[0]: row[1:] for row in self._read(self.previous, codes, source_id, start, end)}
+
+    def _reduce_window(self, start, end, operation, *args):
+        try:
+            return operation(start, end, *args)
+        except psycopg.errors.QueryCanceled:
+            if end - start <= HOUR:
+                logger.error("КХД: отменён запрос даже за один час %s – %s", start, end)
+                raise
+            self.read_window = HOUR
+            logger.warning("КХД: запрос %s – %s отменён, повторяю по одному часу", start, end)
+            return None
+
+    def aggregate(self, sensors, start, end, settings):
+        source_id = sensor_source(sensors.values()) if self.scoped or self.use_dictionary else None
+        before = start - settings.carry_hours * HOUR
+        previous = {}
+        right = start
+        while right > before and (missing := sensors.keys() - previous.keys()):
+            left = max(before, right - self.read_window)
+            logger.info("КХД: предыдущие значения %s – %s, осталось кодов %s", left, right, len(missing))
+            found = self._reduce_window(left, right, self._previous, missing, source_id)
+            if found is not None:
+                previous.update(found)
+                right = left
+
+        while start < end:
+            finish = min(end, start + self.read_window)
+            logger.info("КХД: чтение показаний %s – %s", start, finish)
+            result = self._reduce_window(start, finish, self._window, sensors, source_id, previous, settings)
+            if result is not None:
+                previous, rows = result
+                yield from rows
+                start = finish
+
+    def _window(self, start, end, sensors, source_id, previous, settings):
+        # Discard partial output and carry state together if FETCH times out.
+        hours = pd.date_range(start, end, freq="h")[1:]
+        edges = np.arange(len(hours) + 1) * 3600
+        pending = previous.copy()
+        latest, output = {}, []
+        readings = self._read(self.measurements, sensors, source_id, start, end)
+        for code, rows in groupby(readings, key=itemgetter(0)):
+            seed = [pending.pop(code)] if code in pending else []
+            samples = list(chain(seed, (row[1:] for row in rows)))
+            latest[code] = samples[-1]
+            output.extend(self._hourly(code, sensors[code], samples, hours, edges, start, settings))
+        for code, sample in pending.items():
+            output.extend(self._hourly(code, sensors[code], [sample], hours, edges, start, settings))
+        latest.update(pending)
+        return latest, output
+
+    @staticmethod
+    def _hourly(code, sensor, samples, hours, edges, start, settings):
+        raw = pd.DataFrame(samples, columns=["t", "v", "txt"])
+        raw["t"] = pd.to_datetime(raw["t"])
+        if raw["t"].dt.tz is None:
+            raw["t"] = raw["t"].dt.tz_localize(settings.timezone)
+        raw["t"] = raw["t"].dt.tz_convert("UTC")
+        raw["v"] = pd.to_numeric(raw["v"], errors="coerce").astype(float)
+        raw.loc[~np.isfinite(raw["v"]), "v"] = np.nan
+        numeric = sensor["signal_type"] == "numeric"
+        raw = raw.drop_duplicates()
+        if raw["t"].duplicated().any():
+            raise ValueError(f"КХД: конфликтующие значения OPC {code} на одной отметке времени")
+        values = hourly_values(raw, "num" if numeric else "txt", edges, start,
+                               max_age_seconds=settings.carry_hours * 3600)
+        for hour, value in zip(hours, values):
+            if pd.notna(value):
+                yield (sensor["id"], hour.to_pydatetime(), float(value) if numeric else None,
+                       None if numeric else str(value))
 
 
 def warehouse_sensors(store, station):
@@ -323,9 +368,10 @@ def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop
             break
         end = min(through, begin + settings.batch_hours * HOUR)
         logger.info("КХД: котёл %s, загрузка %s – %s", boiler_id, begin, end)
+        rows = list(source.aggregate(sensors, begin, end, settings))
         with conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_number("monitoring/import"),))
-            count = write_hours(conn, source, sensors, boiler_id, begin, end, settings)
+            count = write_hours(conn, rows, sensors, boiler_id, begin, end)
             conn.execute("""
                 INSERT INTO warehouse_sync_checkpoints(boiler_id,start_at,through_at)
                 VALUES (%s,%s,%s) ON CONFLICT(boiler_id) DO UPDATE SET
@@ -338,7 +384,7 @@ def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop
     return (first, begin, rows_added) if begin > first else None
 
 
-def write_hours(conn, source, sensors, boiler_id, begin, end, settings):
+def write_hours(conn, rows, sensors, boiler_id, begin, end):
     conn.execute("""
         CREATE TEMP TABLE khd_values (sensor_id bigint, timestamp timestamptz,
             value_numeric double precision, value_text text, PRIMARY KEY (sensor_id,timestamp))
@@ -346,7 +392,7 @@ def write_hours(conn, source, sensors, boiler_id, begin, end, settings):
     """)
     with conn.cursor().copy("COPY khd_values FROM STDIN") as copy:
         count = 0
-        for row in source.aggregate(sensors, begin, end, settings):
+        for row in rows:
             copy.write_row(row)
             count += 1
     changed = conn.execute("""
