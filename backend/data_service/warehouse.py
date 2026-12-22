@@ -5,6 +5,7 @@ import logging
 import os
 import sqlite3
 import threading
+from bisect import bisect_right
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -75,6 +76,7 @@ class WarehouseSettings:
     batches: int
     carry_hours: int
     discrete_table: str
+    bulk_hours: int = 168
     repair_gaps: bool = False
     gap_cursor: dict = field(default_factory=dict, repr=False, compare=False)
 
@@ -112,6 +114,7 @@ class WarehouseSettings:
             lag=bounded("LAG_MINUTES", 10, 0, 59),
             overlap=overlap, batch_hours=batch_hours, batches=batches,
             carry_hours=bounded("MAX_CARRY_HOURS", 24, 1, 720),
+            bulk_hours=bounded("BULK_HOURS", 168, 1, 168),
             repair_gaps=_enabled("KHD_GAP_REPAIR_ENABLED"),
             discrete_table=os.getenv("KHD_DISCRETE_TABLE", "").strip(),
         )
@@ -277,6 +280,10 @@ class OpcWarehouse:
             cursor.itersize = 10000
             cursor.execute(query, params)
             for count, (code, at, value, text) in enumerate(cursor, 1):
+                if count == 1:
+                    logger.info("КХД: первая порция получена через %.1f с", monotonic() - started)
+                elif count % 1_000_000 == 0:
+                    logger.info("КХД: прочитано %d строк за %.1f с", count, monotonic() - started)
                 code = str(code)
                 if self.use_dictionary:
                     text = labels.get((self.discrete_codes.get((scope, code)), value))
@@ -331,14 +338,89 @@ class OpcWarehouse:
         if not require_samples:
             self.carry[cache_key] = (end, previous)
 
-    def _window(self, start, end, sensors, source_id, previous, settings, require_samples):
+    def _stage(self, db, sensors, scope, boundaries, settings, stop):
+        # Order on local disk by three-hour calculation window, channel and time.
+        # One cursor covers all batches, including the initial carry-in period.
+        start, end = boundaries[0], boundaries[-1]
+        aware = [t.to_pydatetime() for t in boundaries]
+        naive = [t.tz_convert(settings.timezone).replace(tzinfo=None).to_pydatetime() for t in boundaries]
+        previous = {}
+        db.execute("PRAGMA temp_store=FILE")
+        db.execute("CREATE TABLE raw_data(block INTEGER, code TEXT, at TEXT, value TEXT, label TEXT)")
+
+        def samples():
+            before = start - settings.carry_hours * HOUR
+            for code, at, value, label in self._read(self.measurements, sensors, scope, before, end):
+                if stop.is_set():
+                    return
+                block = bisect_right(aware if at.tzinfo else naive, at) - 1
+                stamp = at.astimezone(UTC) if at.tzinfo else at
+                if block < 0:
+                    if code not in previous or stamp > previous[code][0]:
+                        previous[code] = (stamp, value, label)
+                    continue
+                yield block, code, stamp.isoformat(), None if value is None else str(value), label
+
+        db.executemany("INSERT INTO raw_data VALUES (?,?,?,?,?)", samples())
+        return previous
+
+    def batches(self, sensors, start, through, settings, stop):
+        end = min(through, start + settings.batches * settings.batch_hours * HOUR)
+        span = settings.bulk_hours * HOUR
+        scope = sensor_source(sensors.values()) if self.scoped or self.use_dictionary else None
+        while start < end and not stop.is_set():
+            finish = min(end, start + span)
+            if finish - start <= self.read_window:
+                finish = min(finish, start + settings.batch_hours * HOUR)
+                yield finish, list(self.aggregate(sensors, start, finish, settings))
+                start = finish
+                continue
+            boundaries = [start]
+            commits = set()
+            while boundaries[-1] < finish:
+                batch_end = min(finish, boundaries[-1] + settings.batch_hours * HOUR)
+                commits.add(batch_end)
+                while boundaries[-1] < batch_end:
+                    boundaries.append(min(batch_end, boundaries[-1] + self.read_window))
+            logger.info("КХД: массовая загрузка %s – %s, кодов %d", start, finish, len(sensors))
+            with closing(sqlite3.connect("")) as db:
+                try:
+                    previous = self._stage(db, sensors, scope, boundaries, settings, stop)
+                except psycopg.errors.QueryCanceled:
+                    span = max(self.read_window, (finish - start) // (2 * HOUR) * HOUR)
+                    logger.warning("КХД: таймаут массовой загрузки, повтор с интервалом %s", span)
+                    continue
+                if stop.is_set():
+                    return
+                ordered = db.execute("SELECT * FROM raw_data ORDER BY block, code, at")
+                groups = groupby(ordered, key=itemgetter(0))
+                block, group = next(groups, (None, ()))
+                output = []
+                for index, right in enumerate(boundaries[1:]):
+                    if stop.is_set():
+                        return
+                    readings = ((c, datetime.fromisoformat(t), v, label)
+                                for _, c, t, v, label in group) if block == index else ()
+                    previous, rows, _ = self._window(
+                        boundaries[index], right, sensors, scope, previous, settings, False, readings
+                    )
+                    if block == index:
+                        block, group = next(groups, (None, ()))
+                    output.extend(rows)
+                    if right in commits:
+                        yield right, output
+                        output = []
+            start = finish
+
+    def _window(self, start, end, sensors, source_id, previous, settings, require_samples, ordered=None):
         # Discard partial output and carry state together if FETCH times out.
         hours = pd.date_range(start, end, freq="h")[1:]
         edges = np.arange(len(hours) + 1) * 3600
         pending = previous.copy()
         latest, output, observed = {}, [], set()
-        readings = self._read(self.measurements, sensors, source_id, start, end)
-        for code, rows in groupby(local_order(readings), key=itemgetter(0)):
+        if ordered is None:
+            ordered = local_order(self._read(self.measurements, sensors, source_id, start, end))
+        for code, rows in groupby(ordered, key=itemgetter(0)):
             seed = [pending.pop(code)] if code in pending else []
             samples = list(chain(seed, (row[1:] for row in rows)))
             latest[code] = samples[-1]
@@ -415,12 +497,10 @@ def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop
     conn.commit()
     first = begin
     rows_added = 0
-    for _ in range(settings.batches):
-        if stop.is_set() or begin >= through:
+    logger.info("КХД: котёл %s, начало загрузки с %s", boiler_id, begin)
+    for end, rows in source.batches(sensors, begin, through, settings, stop):
+        if stop.is_set():
             break
-        end = min(through, begin + settings.batch_hours * HOUR)
-        logger.info("КХД: котёл %s, загрузка %s – %s", boiler_id, begin, end)
-        rows = list(source.aggregate(sensors, begin, end, settings))
         with conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_number("monitoring/import"),))
             count = write_hours(conn, rows, sensors, boiler_id, begin, end)

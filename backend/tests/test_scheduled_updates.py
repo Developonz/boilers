@@ -71,6 +71,11 @@ class WarehouseIntegrationTest(unittest.TestCase):
                 sensors = {"42": {"id": boiler, "boiler_name": f"КА-{boiler}", "signal_type": "categorical"}}
                 rows = list(source.aggregate(sensors, start, start + pd.Timedelta(hours=1), options))
                 self.assertEqual([row[3] for row in rows], [label])
+                bulk = list(source.batches(sensors, start, start + pd.Timedelta(days=2),
+                                           replace(options, batches=2), threading.Event()))
+                self.assertEqual(len(bulk), 2)
+                self.assertEqual(bulk[0][1][0], rows[0])
+                self.assertEqual(len(bulk[0][1]), 24)
 
     def test_weighted_hour_quality_state_and_checkpoint(self):
         suffix = uuid4().hex[:16]

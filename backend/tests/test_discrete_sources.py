@@ -1,6 +1,7 @@
 """Check local OPC joins, ordering and source isolation."""
 
 import os
+import threading
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -94,6 +95,39 @@ class TestDiscreteSources(TestCase):
         self.assertEqual([(r[1], r[2]) for r in rows],
                          [(start + n * wh.HOUR, v) for n, v in enumerate([10, 20, 20, 20], 1)])
 
+    def test_bulk_matches_small_windows_and_retries_without_duplicates(self):
+        source = self.source(table="")
+        start = pd.Timestamp("2026-01-01", tz="UTC")
+        end = start + 48 * wh.HOUR
+        sensors = {"42": {"id": 42, "signal_type": "numeric"},
+                   "43": {"id": 43, "signal_type": "categorical"}}
+        self.settings.bulk_hours = 168
+        self.settings.batch_hours = 24
+        self.settings.batches = 7
+        samples = [("42", start + n * wh.HOUR, n, None) for n in (45, 24, 10, 3, -1, -3)]
+        samples.extend([("43", start + n * wh.HOUR, n, str(n)) for n in (40, 6, 0)])
+
+        def read(query, codes, scope, left, right):
+            yield from (r for r in samples if r[0] in codes and left <= r[1] < right)
+
+        with patch.object(source, "_read", side_effect=read) as calls:
+            expected = sorted(source.aggregate(sensors, start, end, self.settings))
+            calls.reset_mock()
+            batches = list(source.batches(sensors, start, end, self.settings, threading.Event()))
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual([b[0] for b in batches], [start + 24 * wh.HOUR, end])
+            self.assertEqual(sorted(row for _, rows in batches for row in rows), expected)
+
+        def timeout(query, codes, scope, left, right):
+            if right - left > 48 * wh.HOUR:
+                yield ("42", start, 999, None)
+                raise wh.psycopg.errors.QueryCanceled()
+            yield from read(query, codes, scope, left, right)
+
+        with patch.object(source, "_read", timeout), self.assertLogs(wh.logger, level="WARNING"):
+            retry = list(source.batches(sensors, start, end, self.settings, threading.Event()))
+            self.assertEqual(sorted(row for _, rows in retry for row in rows), expected)
+
     def test_invalid_source(self):
         source = self.source()
         with self.assertRaisesRegex(ValueError, "KHD_SOURCE_SYSTEM_ID_5_6"):
@@ -153,7 +187,6 @@ class TestDiscreteSources(TestCase):
             self.assertIn('v."timevalue" >= %s AND v."timevalue" < %s', query)
 
     def test_separate_watermarks_for_repeated_code(self):
-        import threading
 
         os.environ.update(KHD_SOURCE_SYSTEM_ID_1_2="15", KHD_SOURCE_SYSTEM_ID_3_4="17")
         target = pd.Timestamp("2026-01-01", tz="UTC")
