@@ -30,7 +30,18 @@ def field(names, *choices, optional=False):
         )
 
 
-def query(db):
+def discrete_source_id(boiler):
+    if boiler not in range(1, 9):
+        raise ValueError("Для diskret_status нужен номер котла от 1 до 8")
+    first = 1 + 2 * ((boiler - 1) // 2)
+    key = f"KHD_SOURCE_SYSTEM_ID_{first}_{first + 1}"
+    source_id = os.getenv(key, "").strip()
+    if not source_id:
+        raise ValueError(f"Для КА-{boiler} заполните {key} в .env")
+    return source_id
+
+
+def query(db, boiler=None):
     schema = env("SCHEMA", "dw_gen")
     items = sql.Identifier(schema, "item_opc")
     values = sql.Identifier(schema, "value_opc")
@@ -46,14 +57,21 @@ def query(db):
     if label:
         text = sql.SQL("v.{}::text").format(label)
     elif env("DISCRETE_TABLE"):
+        if boiler is None:
+            raise ValueError(
+                "Для diskret_status укажите --boiler и --code датчика этого котла"
+            )
+        source_id = discrete_source_id(boiler)
         table = sql.Identifier(schema, env("DISCRETE_TABLE"))
         d = columns(db, table)
-        extra = sql.SQL("LEFT JOIN {} d ON d.{}=i.{} AND d.{}=v.{}").format(
+        extra = sql.SQL("LEFT JOIN {} d ON d.{}=i.{} AND d.{}=v.{} AND d.{}={}").format(
             table,
             field(d, "koddiskret"),
             field(i, "koddiskret"),
             field(d, "statusval"),
             value,
+            field(d, "sourcesystemid"),
+            sql.Literal(source_id),
         )
         text = sql.SQL("d.{}::text").format(field(d, "description"))
     else:
@@ -117,7 +135,7 @@ def sample(db, statement, begin, end, zone, code):
 def run(db, args):
     zone = ZoneInfo(env("TIMEZONE", "Asia/Irkutsk"))
     db.execute("SELECT set_config('TimeZone', %s, true)", (zone.key,))
-    statement = query(db)
+    statement = query(db, args.boiler)
     lag = int(env("LAG_MINUTES", "10"))
     if not 0 <= lag <= 59:
         raise ValueError("KHD_LAG_MINUTES должен быть от 0 до 59")
@@ -155,7 +173,12 @@ def main():
     parser.add_argument(
         "--hours", type=int, default=1, help="Число закрытых часов (1–168)"
     )
+    parser.add_argument(
+        "--boiler", type=int, choices=range(1, 9), help="Номер котла для diskret_status"
+    )
     args = parser.parse_args()
+    if args.boiler and not args.code:
+        parser.error("Укажите --code датчика выбранного котла")
     if not 1 <= args.hours <= 168:
         parser.error("--hours от 1 до 168")
     try:

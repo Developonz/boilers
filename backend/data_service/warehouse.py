@@ -108,6 +108,17 @@ class WarehouseSettings:
         return utc_hour(now - pd.Timedelta(minutes=self.lag), self.timezone)
 
 
+def discrete_source_id(boiler):
+    if boiler not in range(1, 9):
+        raise ValueError("Для diskret_status нужен номер котла от 1 до 8")
+    first = 1 + 2 * ((boiler - 1) // 2)
+    key = f"KHD_SOURCE_SYSTEM_ID_{first}_{first + 1}"
+    source_id = os.getenv(key, "").strip()
+    if not source_id:
+        raise ValueError(f"Для КА-{boiler} заполните {key} в .env")
+    return source_id
+
+
 class OpcWarehouse:
     def __init__(self, connection, settings):
         self.connection = connection
@@ -125,14 +136,16 @@ class OpcWarehouse:
         text = sql.SQL("v.{}::text").format(text_column) if text_column else sql.SQL("NULL::text")
         decode = sql.SQL("")
         extra_item = sql.SQL("")
-        if settings.discrete_table and not text_column:
+        self.use_dictionary = bool(settings.discrete_table and not text_column)
+        if self.use_dictionary:
             dictionary = sql.Identifier(settings.schema, settings.discrete_table)
             names = column_names(connection, dictionary)
             extra_item = sql.SQL(", {} AS discrete_code").format(column(item_columns, "kod_diskret"))
             decode = sql.SQL(
-                "LEFT JOIN {dictionary} d ON d.{code}=i.discrete_code AND d.{state}=v.{value}"
+                "LEFT JOIN {dictionary} d ON d.{code}=i.discrete_code AND d.{state}=v.{value} AND d.{source}=%s"
             ).format(dictionary=dictionary, code=column(names, "kod_diskret"),
-                     state=column(names, "status_val"), value=value)
+                     state=column(names, "status_val"), value=value,
+                     source=column(names, "source_system_id"))
             text = sql.SQL("d.{}::text").format(column(names, "description"))
         name = sql.SQL("{}::text").format(item_name) if item_name else sql.SQL("NULL::text")
         self.codes = sql.SQL("SELECT {code}::text,{name} FROM {items} WHERE {code}::text=ANY(%s)").format(
@@ -179,6 +192,13 @@ class OpcWarehouse:
         ).fetchone()[0]
 
     def aggregate(self, sensors, start, end, settings):
+        source_params = ()
+        if self.use_dictionary:
+            units = {_unit(sensor["boiler_name"]) for sensor in sensors.values()}
+            if len(units) != 1 or None in units:
+                raise ValueError("Для diskret_status нужен один известный котёл на запрос")
+            boiler = int(units.pop().split("-")[1])
+            source_params = (discrete_source_id(boiler),)
         before = start - settings.carry_hours * HOUR
         hours = pd.date_range(start, end, freq="h")[1:]
         edges = np.arange(len(hours) + 1) * 3600
@@ -186,7 +206,7 @@ class OpcWarehouse:
         with self.connection.transaction(), self.connection.cursor(name="khd_opc_values") as cursor:
             cursor.itersize = 4000
             cursor.execute(self.measurements, (
-                list(sensors), STATUS_GOOD, before.to_pydatetime(), begin, STATUS_GOOD, begin, finish,
+                list(sensors), STATUS_GOOD, before.to_pydatetime(), begin, STATUS_GOOD, begin, finish, *source_params,
             ))
             for code, rows in groupby(cursor, key=itemgetter(0)):
                 sensor = sensors[code]

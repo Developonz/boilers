@@ -147,3 +147,19 @@ docker compose exec ml-service python -m ml_service.jobs.monthly_training --once
 ~~~
 
 Запись scheduled-пакетов требует свободного места на файловой системе models. Том training-state хранит контрольные точки, аудиты и данные для продолжения обучения после перезапуска.
+
+## Выбор источника дискретных состояний
+
+Заполните в .env реальные идентификаторы КХД для используемых пар котлов.
+
+~~~env
+KHD_DISCRETE_TABLE=diskret_status
+KHD_SOURCE_SYSTEM_ID_1_2=
+KHD_SOURCE_SYSTEM_ID_3_4=
+KHD_SOURCE_SYSTEM_ID_5_6=
+KHD_SOURCE_SYSTEM_ID_7_8=
+~~~
+
+При отсутствии текстовой колонки измерений таблица подключается по kod_diskret, status_val и source_system_id. Пустой ID для запрошенной пары вызывает ошибку. Если справочник отключён, эти поля не требуются.
+
+Номер извлекается из названия котла в локальной БД. После обновления выполните `docker compose up -d --build --no-deps data-service`.

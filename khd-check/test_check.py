@@ -14,7 +14,7 @@ def schema(*names):
 @patch.dict(os.environ, {}, clear=True)
 class TestCheck(TestCase):
     def setUp(self):
-        self.args = SimpleNamespace(code=["100"], hours=1)
+        self.args = SimpleNamespace(code=["100"], hours=1, boiler=None)
         self.db = MagicMock()
         self.codes = MagicMock()
         self.codes.fetchall.return_value = [(1,)]
@@ -59,6 +59,14 @@ class TestCheck(TestCase):
         self.db.execute.side_effect = [
             schema("kod_itemopc", "kod_diskret"),
             schema("kod_itemopc", "timestamp", "currstatus", "currvalue"),
-            schema("kod_diskret", "status_val", "description"),
+            schema("kod_diskret", "status_val", "description", "source_system_id"),
         ]
-        self.assertIn("diskret_status", check.query(self.db)[0].as_string())
+        os.environ["KHD_SOURCE_SYSTEM_ID_3_4"] = "17"
+        statement = check.query(self.db, 4)[0].as_string()
+        self.assertIn("diskret_status", statement)
+        self.assertIn("source_system_id", statement)
+        self.assertIn("'17'", statement)
+
+    def test_missing_pair(self):
+        with self.assertRaisesRegex(ValueError, "KHD_SOURCE_SYSTEM_ID_7_8"):
+            check.discrete_source_id(7)
