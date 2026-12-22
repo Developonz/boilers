@@ -77,6 +77,7 @@ class WarehouseTests(unittest.TestCase):
         with patch.object(wh, "warehouse_sensors", return_value=sensors), patch.object(
             wh.psycopg, "connect"
         ), patch.object(wh, "OpcWarehouse") as source, patch.object(wh, "sync_boiler") as batch:
+            source.return_value.scoped = False
             source.return_value.inventory.return_value = {"42": "signal"}
             for observed, last, expected in [
                 (None, None, False),

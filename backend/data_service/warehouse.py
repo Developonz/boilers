@@ -12,13 +12,13 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import psycopg
-from data_service.opc_hourly import STATUS_GOOD, hourly_values
 from psycopg import sql
 from shared.storage.database import PostgresStore
 from shared.storage.keys import lock_number
-
 from shared.telemetry.importer import publish_telemetry_revision
 from shared.telemetry.repair_states import _unit
+
+from data_service.opc_hourly import STATUS_GOOD, hourly_values
 
 logger = logging.getLogger(__name__)
 HOUR = pd.Timedelta(hours=1)
@@ -108,15 +108,22 @@ class WarehouseSettings:
         return utc_hour(now - pd.Timedelta(minutes=self.lag), self.timezone)
 
 
-def discrete_source_id(boiler):
+def source_system_id(boiler):
     if boiler not in range(1, 9):
-        raise ValueError("Для diskret_status нужен номер котла от 1 до 8")
+        raise ValueError("Для КХД нужен номер котла от 1 до 8")
     first = 1 + 2 * ((boiler - 1) // 2)
     key = f"KHD_SOURCE_SYSTEM_ID_{first}_{first + 1}"
     source_id = os.getenv(key, "").strip()
     if not source_id:
         raise ValueError(f"Для КА-{boiler} заполните {key} в .env")
     return source_id
+
+
+def sensor_source(sensors):
+    units = {_unit(sensor["boiler_name"]) for sensor in sensors}
+    if len(units) != 1 or None in units:
+        raise ValueError("Для запроса к КХД нужен один известный котёл")
+    return source_system_id(int(units.pop().split("-")[1]))
 
 
 class OpcWarehouse:
@@ -136,11 +143,22 @@ class OpcWarehouse:
         text = sql.SQL("v.{}::text").format(text_column) if text_column else sql.SQL("NULL::text")
         decode = sql.SQL("")
         extra_item = sql.SQL("")
+        item_source = column(item_columns, "source_system_id", optional=True)
+        value_source = column(value_columns, "source_system_id", optional=True)
+        if bool(item_source) != bool(value_source):
+            missing = "value_opc" if item_source else "item_opc"
+            raise ValueError(f"КХД: в {missing} нет source_system_id, нельзя безопасно связать OPC-коды")
+        self.scoped = item_source is not None
+        source_match = sql.SQL("")
+        if self.scoped:
+            items = sql.SQL("(SELECT * FROM {} WHERE {}=%s) AS scoped_items").format(items, item_source)
+            extra_item = sql.SQL(", {} AS opc_source").format(item_source)
+            source_match = sql.SQL(" AND v.{}=i.opc_source").format(value_source)
         self.use_dictionary = bool(settings.discrete_table and not text_column)
         if self.use_dictionary:
             dictionary = sql.Identifier(settings.schema, settings.discrete_table)
             names = column_names(connection, dictionary)
-            extra_item = sql.SQL(", {} AS discrete_code").format(column(item_columns, "kod_diskret"))
+            extra_item += sql.SQL(", {} AS discrete_code").format(column(item_columns, "kod_diskret"))
             decode = sql.SQL(
                 "LEFT JOIN {dictionary} d ON d.{code}=i.discrete_code AND d.{state}=v.{value} AND d.{source}=%s"
             ).format(dictionary=dictionary, code=column(names, "kod_diskret"),
@@ -157,48 +175,59 @@ class OpcWarehouse:
         self.latest = sql.SQL("""
             SELECT max(v.at) FROM ({matched}) i
             CROSS JOIN LATERAL (
-                SELECT v.{at} AS at FROM {values} v WHERE v.{code}=i.code
+                SELECT v.{at} AS at FROM {values} v WHERE v.{code}=i.code{source_match}
                   AND v.{status}=%s AND v.{at} < %s
                 ORDER BY v.{at} DESC LIMIT 1
             ) v
-        """).format(matched=matched, values=values, at=at, code=value_code, status=status)
+        """).format(matched=matched, values=values, source_match=source_match, at=at, code=value_code, status=status)
         self.measurements = sql.SQL("""
             SELECT i.code::text, v.{at}, v.{value}, {text}
             FROM ({matched}) i
             CROSS JOIN LATERAL (
-                (SELECT v.* FROM {values} v WHERE v.{code}=i.code AND v.{status}=%s
+                (SELECT v.* FROM {values} v WHERE v.{code}=i.code{source_match} AND v.{status}=%s
                     AND v.{at} >= %s AND v.{at} < %s ORDER BY v.{at} DESC LIMIT 1)
                 UNION ALL
-                SELECT v.* FROM {values} v WHERE v.{code}=i.code AND v.{status}=%s
+                SELECT v.* FROM {values} v WHERE v.{code}=i.code{source_match} AND v.{status}=%s
                     AND v.{at} >= %s AND v.{at} < %s
             ) v
             {decode}
             ORDER BY i.code::text, v.{at}
-        """).format(matched=matched, values=values, at=at, value=value, text=text, code=value_code,
+        """).format(matched=matched, values=values, source_match=source_match, at=at, value=value, text=text, code=value_code,
                     status=status, decode=decode)
 
-    def inventory(self, codes):
-        rows = self.connection.execute(self.codes, (codes,)).fetchall()
-        matched = dict(rows)
-        if len(rows) != len(matched):
-            raise ValueError("КХД: item_opc содержит повторяющиеся Kod_ItemOPC из выбранного справочника")
+    def code_params(self, codes, source_id):
+        if self.scoped:
+            if not source_id:
+                raise ValueError("КХД: не указан source_system_id")
+            return source_id, codes
+        return (codes,)
+
+    def inventory(self, codes, source_id=None):
+        rows = self.connection.execute(self.codes, self.code_params(codes, source_id)).fetchall()
+        matched = {}
+        duplicates = set()
+        for code, name in rows:
+            if code in matched:
+                duplicates.add(code)
+            matched[code] = name
+        if duplicates:
+            scope = f"source_system_id={source_id}" if self.scoped else "без source_system_id"
+            raise ValueError(
+                f"КХД: item_opc ({scope}), повторяются {len(duplicates)} OPC-кодов. "
+                f"Первые коды: {sorted(duplicates)[:10]}"
+            )
         return matched
 
-    def latest_hour(self, codes, through):
+    def latest_hour(self, codes, through, source_id=None):
         # A record on or after the right edge establishes that the previous hour
         # has arrived. The upper bound leaves room for this last record.
         return self.connection.execute(
-            self.latest, (codes, STATUS_GOOD, (through + HOUR).to_pydatetime()),
+            self.latest, (*self.code_params(codes, source_id), STATUS_GOOD, (through + HOUR).to_pydatetime()),
         ).fetchone()[0]
 
     def aggregate(self, sensors, start, end, settings):
-        source_params = ()
-        if self.use_dictionary:
-            units = {_unit(sensor["boiler_name"]) for sensor in sensors.values()}
-            if len(units) != 1 or None in units:
-                raise ValueError("Для diskret_status нужен один известный котёл на запрос")
-            boiler = int(units.pop().split("-")[1])
-            source_params = (discrete_source_id(boiler),)
+        source_id = sensor_source(sensors.values()) if self.scoped or self.use_dictionary else None
+        source_params = (source_id,) if self.use_dictionary else ()
         before = start - settings.carry_hours * HOUR
         hours = pd.date_range(start, end, freq="h")[1:]
         edges = np.arange(len(hours) + 1) * 3600
@@ -206,7 +235,7 @@ class OpcWarehouse:
         with self.connection.transaction(), self.connection.cursor(name="khd_opc_values") as cursor:
             cursor.itersize = 4000
             cursor.execute(self.measurements, (
-                list(sensors), STATUS_GOOD, before.to_pydatetime(), begin, STATUS_GOOD, begin, finish, *source_params,
+                *self.code_params(list(sensors), source_id), STATUS_GOOD, before.to_pydatetime(), begin, STATUS_GOOD, begin, finish, *source_params,
             ))
             for code, rows in groupby(cursor, key=itemgetter(0)):
                 sensor = sensors[code]
@@ -319,6 +348,29 @@ def write_hours(conn, source, sensors, boiler_id, begin, end, settings):
     return count
 
 
+def match_channels(source, group, scope):
+    by_code = {}
+    for sensors in group.values():
+        for sensor in sensors:
+            by_code.setdefault(sensor["kod_itemopc"], []).append(sensor)
+    inventory = source.inventory(list(by_code), scope)
+    if not inventory:
+        raise ValueError(f"КХД: источник {scope}, нет совпадающих Kod_ItemOPC")
+    assigned = {}
+    for code, name in inventory.items():
+        entries = by_code[code]
+        if len(entries) > 1:
+            unit = _unit(name)
+            entries = [s for s in entries if unit and _unit(s["boiler_name"]) == unit]
+            if len(entries) != 1:
+                raise ValueError(f"КХД: источник {scope}, неоднозначный Kod_ItemOPC {code}")
+        sensor = entries[0]
+        assigned.setdefault(sensor["boiler_id"], {})[code] = sensor
+    for boiler in group.keys() - assigned.keys():
+        logger.warning("КХД: источник %s, котёл %s без совпавших OPC-кодов", scope, boiler)
+    return assigned
+
+
 def sync_once(store, settings, through, stop) -> bool:
     """Return True only when all matched boilers have reached the requested hour."""
     boilers = warehouse_sensors(store, settings.station)
@@ -330,53 +382,45 @@ def sync_once(store, settings, through, stop) -> bool:
         local.commit()
         try:
             source = OpcWarehouse(remote, settings)
-            all_codes = [s["kod_itemopc"] for sensors in boilers.values() for s in sensors]
-            inventory = source.inventory(list(dict.fromkeys(all_codes)))
-            if not inventory:
-                raise ValueError("КХД: ни один Kod_ItemOPC из локального справочника не найден")
-            local_codes = {}
-            for sensor in (s for sensors in boilers.values() for s in sensors if s["kod_itemopc"] in inventory):
-                local_codes.setdefault(sensor["kod_itemopc"], []).append(sensor)
-            assigned = {}
-            for code, entries in local_codes.items():
-                if len(entries) > 1:
-                    unit = _unit(inventory[code])
-                    entries = [s for s in entries if unit and _unit(s["boiler_name"]) == unit]
-                    if len(entries) != 1:
-                        raise ValueError(f"КХД: неоднозначный Kod_ItemOPC {code}. Проверьте имя OPC и KHD_STATION_ID.")
-                sensor = entries[0]
-                assigned.setdefault(sensor["boiler_id"], {})[code] = sensor
-            observed = source.latest_hour(list(local_codes), through)
-            if observed is None:
-                logger.warning("КХД: по выбранным датчикам пока нет измерений хорошего качества")
-                return False
-            # The warehouse stream can keep arriving while a stopped boiler's
-            # channels remain unchanged. Synchronize all boilers to its bound.
-            available = utc_hour(observed, settings.timezone)
-            source_current = available >= through
-            caught_up = source_current
-            through = min(through, available)
+            groups = {}
+            for boiler, sensors in boilers.items():
+                scope = sensor_source(sensors) if source.scoped else None
+                groups.setdefault(scope, {})[boiler] = sensors
+
+            # Check all inventories before writing. Each feed advances independently.
+            plans = []
+            for scope, group in groups.items():
+                assigned = match_channels(source, group, scope)
+                codes = [code for channels in assigned.values() for code in channels]
+                observed = source.latest_hour(codes, through, scope)
+                plans.append((scope, assigned, observed))
+
+            caught_up = True
             errors = []
-            for boiler in boilers:
-                if stop.is_set():
-                    return False
-                matching = assigned.get(boiler)
-                if not matching:
-                    logger.warning("КХД: у котла %s нет совпавших OPC-кодов", boiler)
+            for scope, assigned, observed in plans:
+                if observed is None:
+                    logger.warning("КХД: источник %s пока без качественных измерений", scope)
+                    caught_up = False
                     continue
-                try:
-                    result = sync_boiler(
-                        local, source, matching, boiler, through, store, settings, stop,
-                        refresh=source_current,
-                    )
-                    if result:
-                        first, last, count = result
-                        caught_up = caught_up and last >= through
-                        logger.info("КХД: котёл %s, %s – %s, %s значений", boiler, first, last, count)
-                except Exception:
-                    local.rollback()
-                    logger.exception("КХД: ошибка загрузки котла %s", boiler)
-                    errors.append(boiler)
+                available = utc_hour(observed, settings.timezone)
+                source_current = available >= through
+                caught_up = caught_up and source_current
+                for boiler, matching in assigned.items():
+                    if stop.is_set():
+                        return False
+                    try:
+                        result = sync_boiler(
+                            local, source, matching, boiler, min(through, available), store, settings, stop,
+                            refresh=source_current,
+                        )
+                        if result:
+                            first, last, count = result
+                            caught_up = caught_up and last >= through
+                            logger.info("КХД: источник %s, котёл %s, %s – %s, %s значений", scope, boiler, first, last, count)
+                    except Exception:
+                        local.rollback()
+                        logger.exception("КХД: ошибка загрузки котла %s", boiler)
+                        errors.append(boiler)
             if errors:
                 raise RuntimeError(f"Синхронизация завершилась с ошибками у котлов: {errors}")
             return caught_up and not stop.is_set()

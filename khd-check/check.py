@@ -30,9 +30,9 @@ def field(names, *choices, optional=False):
         )
 
 
-def discrete_source_id(boiler):
+def source_system_id(boiler):
     if boiler not in range(1, 9):
-        raise ValueError("Для diskret_status нужен номер котла от 1 до 8")
+        raise ValueError("Для КХД нужен номер котла от 1 до 8")
     first = 1 + 2 * ((boiler - 1) // 2)
     key = f"KHD_SOURCE_SYSTEM_ID_{first}_{first + 1}"
     source_id = os.getenv(key, "").strip()
@@ -46,6 +46,19 @@ def query(db, boiler=None):
     items = sql.Identifier(schema, "item_opc")
     values = sql.Identifier(schema, "value_opc")
     i, v = columns(db, items), columns(db, values)
+    item_source = field(i, "sourcesystemid", optional=True)
+    value_source = field(v, "sourcesystemid", optional=True)
+    if bool(item_source) != bool(value_source):
+        missing = "value_opc" if item_source else "item_opc"
+        raise ValueError(f"В {missing} нет source_system_id. Проверьте ключ связи таблиц.")
+    if item_source:
+        if boiler is None:
+            raise ValueError("Укажите --boiler 1…8 для выбора источника КХД")
+        source_id = source_system_id(boiler)
+        print(f"КА-{boiler}, source_system_id={source_id}")
+        scoped = sql.SQL("(SELECT * FROM {} WHERE {}={})")
+        items = scoped.format(items, item_source, sql.Literal(source_id))
+        values = scoped.format(values, value_source, sql.Literal(source_id))
     item = field(i, "koditemopc")
     code = field(v, "koditemopc")
     at = field(v, "timevalue", "timestamp")
@@ -59,9 +72,9 @@ def query(db, boiler=None):
     elif env("DISCRETE_TABLE"):
         if boiler is None:
             raise ValueError(
-                "Для diskret_status укажите --boiler и --code датчика этого котла"
+                "Для diskret_status укажите --boiler"
             )
-        source_id = discrete_source_id(boiler)
+        source_id = source_system_id(boiler)
         table = sql.Identifier(schema, env("DISCRETE_TABLE"))
         d = columns(db, table)
         extra = sql.SQL("LEFT JOIN {} d ON d.{}=i.{} AND d.{}=v.{} AND d.{}={}").format(
@@ -106,7 +119,7 @@ def sample(db, statement, begin, end, zone, code):
     params = [begin.astimezone(zone), end.astimezone(zone)]
     if code:
         found = db.execute(
-            sql.SQL("SELECT 1 FROM {} WHERE {}::text=%s LIMIT 2").format(items, item),
+            sql.SQL("SELECT 1 FROM {} AS catalog WHERE {}::text=%s LIMIT 2").format(items, item),
             (code,),
         ).fetchall()
         if len(found) != 1:
@@ -174,11 +187,9 @@ def main():
         "--hours", type=int, default=1, help="Число закрытых часов (1–168)"
     )
     parser.add_argument(
-        "--boiler", type=int, choices=range(1, 9), help="Номер котла для diskret_status"
+        "--boiler", type=int, choices=range(1, 9), help="Номер котла для выбора источника КХД"
     )
     args = parser.parse_args()
-    if args.boiler and not args.code:
-        parser.error("Укажите --code датчика выбранного котла")
     if not 1 <= args.hours <= 168:
         parser.error("--hours от 1 до 168")
     try:

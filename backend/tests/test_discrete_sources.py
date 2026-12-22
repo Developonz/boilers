@@ -12,7 +12,7 @@ from data_service import warehouse as wh
 
 @patch.dict(os.environ, {}, clear=True)
 class TestDiscreteSources(TestCase):
-    def source(self, table="diskret_status", text=False):
+    def source(self, table="diskret_status", text=False, scoped=False):
         self.db = MagicMock()
         self.cursor = self.db.cursor.return_value.__enter__.return_value
         self.settings = SimpleNamespace(
@@ -28,6 +28,9 @@ class TestDiscreteSources(TestCase):
                 "sourcesystemid": "source_system_id",
             },
         ]
+        if scoped:
+            metadata[0]["sourcesystemid"] = "source_system_id"
+            metadata[1]["sourcesystemid"] = "SourceSystemId"
         if text:
             metadata[1]["currtext"] = "curr_text"
         with patch.object(wh, "column_names", side_effect=metadata):
@@ -85,3 +88,59 @@ class TestDiscreteSources(TestCase):
     def test_no_dictionary(self):
         for source in [self.source(table=""), self.source(text=True)]:
             self.assertNotIn("LEFT JOIN", source.measurements.as_string())
+
+    def test_all_queries_are_scoped(self):
+        os.environ["KHD_SOURCE_SYSTEM_ID_1_2"] = "15"
+        for table in ("diskret_status", ""):
+            source = self.source(table=table, scoped=True)
+            self.db.execute.return_value.fetchall.return_value = [("42", "КА-1")]
+            source.inventory(["42"], "15")
+            source.latest_hour(["42"], pd.Timestamp("2026-01-01", tz="UTC"), "15")
+            for call in self.db.execute.call_args_list[-2:]:
+                query, params = call.args
+                self.assertIn('WHERE "source_system_id"=%s', query.as_string())
+                self.assertEqual(params[:2], ("15", ["42"]))
+                self.assertEqual(query.as_string().count("%s"), len(params))
+            self.assertIn('v."SourceSystemId"=i.opc_source', source.latest.as_string())
+            query, params = self.request(source, 1)
+            self.assertEqual(query.count('v."SourceSystemId"=i.opc_source'), 2)
+            self.assertEqual(params[0], "15")
+            if table:
+                self.assertEqual(params[-1], "15")
+            self.db.execute.return_value.fetchall.return_value = [
+                ("42", "a"),
+                ("42", "b"),
+            ]
+            with self.assertRaisesRegex(ValueError, "source_system_id=15.*42"):
+                source.inventory(["42"], "15")
+
+    def test_separate_watermarks_for_repeated_code(self):
+        import threading
+
+        os.environ.update(KHD_SOURCE_SYSTEM_ID_1_2="15", KHD_SOURCE_SYSTEM_ID_3_4="17")
+        target = pd.Timestamp("2026-01-01", tz="UTC")
+        store, settings = MagicMock(), MagicMock()
+        settings.connection = {}
+        settings.timezone = "UTC"
+        sensors = {
+            n: [{"boiler_id": n, "boiler_name": f"КА-{n}", "kod_itemopc": "42"}]
+            for n in (1, 3)
+        }
+        with (
+            patch.object(wh, "warehouse_sensors", return_value=sensors),
+            patch.object(wh.psycopg, "connect"),
+            patch.object(wh, "OpcWarehouse") as factory,
+            patch.object(wh, "sync_boiler", return_value=None) as batch,
+        ):
+            src = factory.return_value
+            src.scoped = True
+            src.inventory.return_value = {"42": "signal"}
+            src.latest_hour.side_effect = [target, target - wh.HOUR]
+            self.assertFalse(wh.sync_once(store, settings, target, threading.Event()))
+            self.assertEqual(
+                [call.args[1] for call in src.inventory.call_args_list], ["15", "17"]
+            )
+            self.assertEqual(
+                [call.args[3:5] for call in batch.call_args_list],
+                [(1, target), (3, target - wh.HOUR)],
+            )

@@ -69,4 +69,16 @@ class TestCheck(TestCase):
 
     def test_missing_pair(self):
         with self.assertRaisesRegex(ValueError, "KHD_SOURCE_SYSTEM_ID_7_8"):
-            check.discrete_source_id(7)
+            check.source_system_id(7)
+
+    def test_scoped_channel(self):
+        os.environ["KHD_SOURCE_SYSTEM_ID_5_6"] = "37"
+        self.db.execute.side_effect = [
+            schema("Kod_ItemOPC", "source_system_id"),
+            schema(
+                "kod_itemopc", "timestamp", "currstatus", "currvalue", "SourceSystemId"
+            ),
+        ]
+        query, _, items = check.query(self.db, 6)
+        self.assertEqual(query.as_string().count("'37'"), 2)
+        self.assertIn("'37'", items.as_string())
