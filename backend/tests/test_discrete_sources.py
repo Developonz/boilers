@@ -1,7 +1,6 @@
-"""Verify actual JOIN clauses against a dictionary containing duplicate state codes."""
+"""Check local OPC joins, ordering and source isolation."""
 
 import os
-import sqlite3
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -47,34 +46,33 @@ class TestDiscreteSources(TestCase):
 
     def test_every_pair(self):
         source = self.source()
-        db = sqlite3.connect(":memory:")
-        self.addCleanup(db.close)
-        db.executescript("""
-            ATTACH DATABASE ':memory:' AS dw_gen;
-            CREATE TABLE dw_gen.diskret_status(kod_diskret INT, status_val INT, source_system_id INT, description TEXT);
-            CREATE TABLE i(discrete_code INT);
-            INSERT INTO i VALUES (77);
-            CREATE TABLE v(currvalue INT);
-            INSERT INTO v VALUES (1),(2);
-        """)
-        for first in (1, 3, 5, 7):
-            os.environ[f"KHD_SOURCE_SYSTEM_ID_{first}_{first + 1}"] = str(200 + first)
-            db.execute(
-                "INSERT INTO dw_gen.diskret_status VALUES (77,1,?,?)",
-                (200 + first, str(first)),
-            )
+        source.discrete_codes[None, "42"] = 77
+        at = pd.Timestamp("2026-01-01", tz="UTC")
         for n in range(1, 9):
-            query, params = self.request(source, n)
-            join = query[
-                query.index("LEFT JOIN") : query.index("WHERE v.")
-            ].replace("%s", "?")
-            result = db.execute(
-                "SELECT d.description FROM i CROSS JOIN v "
-                + join
-                + " ORDER BY v.currvalue",
-                params[1:2],
-            ).fetchall()
-            self.assertEqual(result, [(str(n if n % 2 else n - 1),), (None,)])
+            first = n if n % 2 else n - 1
+            scope = str(200 + first)
+            self.db.execute.return_value.__iter__.return_value = [(77, 1, str(first))]
+            self.cursor.__iter__.return_value = [(42, at, 1, None), (42, at, 2, None)]
+            rows = list(source._read(source.measurements, ["42"], scope, at, at + wh.HOUR))
+            self.assertEqual([r[3] for r in rows], [str(first), None])
+        self.assertEqual(len(source.labels), 4)
+        self.assertEqual(self.db.execute.call_count, 5)
+
+    def test_local_order_and_carry(self):
+        source = self.source(table="")
+        start = pd.Timestamp("2026-01-01", tz="UTC")
+        sensors = {"42": {"id": 42, "signal_type": "numeric"}}
+        rows = [("42", start + wh.HOUR / 2, 30, None), ("42", start, 10, None)]
+        for limit in (1, 10):
+            ordered = list(wh.local_order(rows, limit))
+            self.assertEqual([int(r[2]) for r in ordered], [10, 30])
+        with patch.object(source, "_read", side_effect=[[
+            ("42", start - wh.HOUR, 12, None), ("42", start - 2 * wh.HOUR, 3, None)
+        ], rows, []]) as read:
+            first = list(source.aggregate(sensors, start, start + wh.HOUR, self.settings))
+            second = list(source.aggregate(sensors, start + wh.HOUR, start + 2 * wh.HOUR, self.settings))
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual([first[0][2], second[0][2]], [20, 30])
 
     def test_retry_preserves_seed_and_drops_partial_results(self):
         source = self.source(table="")
@@ -83,7 +81,7 @@ class TestDiscreteSources(TestCase):
         self.settings.carry_hours = 3
 
         def read(query, codes, source_id, left, right):
-            if query is source.previous:
+            if right <= start:
                 yield ("42", start - wh.HOUR, 10, None)
             elif right - left > wh.HOUR:
                 yield ("42", start, 99, None)
@@ -113,24 +111,23 @@ class TestDiscreteSources(TestCase):
         os.environ["KHD_SOURCE_SYSTEM_ID_1_2"] = "15"
         for table in ("diskret_status", ""):
             source = self.source(table=table, scoped=True)
-            self.db.execute.return_value.fetchall.return_value = [("42", "КА-1")]
+            self.db.execute.return_value.fetchall.return_value = [("42", "КА-1", 77)]
             source.inventory(["42"], "15")
             source.latest_hour(["42"], pd.Timestamp("2026-01-01", tz="UTC"), "15")
             for call in self.db.execute.call_args_list[-2:]:
                 query, params = call.args
-                self.assertIn('WHERE "source_system_id"=%s', query.as_string())
                 self.assertEqual(params[:2], ("15", ["42"]))
                 self.assertEqual(query.as_string().count("%s"), len(params))
-            self.assertIn('v."SourceSystemId"=i.opc_source', source.latest.as_string())
+            self.assertIn('WHERE "source_system_id"=%s', source.codes.as_string())
             query, params = self.request(source, 1)
-            self.assertIn('v."SourceSystemId"=i.opc_source', query)
-            self.assertIn('v."SourceSystemId"=i.opc_source', source.previous.as_string())
+            for statement in (query, source.probe.as_string(), source.last_available.as_string()):
+                self.assertIn('v."SourceSystemId"=%s', statement)
+                for forbidden in ("JOIN", "ORDER BY", "DISTINCT", "item_opc", "diskret_status"):
+                    self.assertNotIn(forbidden, statement)
             self.assertEqual(params[0], "15")
-            if table:
-                self.assertEqual(params[2], "15")
             self.db.execute.return_value.fetchall.return_value = [
-                ("42", "a"),
-                ("42", "b"),
+                ("42", "a", 77),
+                ("42", "b", 77),
             ]
             with self.assertRaisesRegex(ValueError, "source_system_id=15.*42"):
                 source.inventory(["42"], "15")

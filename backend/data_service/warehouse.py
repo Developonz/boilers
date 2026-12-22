@@ -3,10 +3,14 @@
 import argparse
 import logging
 import os
+import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import dataclass, field
-from itertools import chain, groupby
+from datetime import UTC, datetime
+from itertools import chain, groupby, islice
 from operator import itemgetter
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -24,13 +28,17 @@ logger = logging.getLogger("uvicorn.error.warehouse")
 HOUR = pd.Timedelta(hours=1)
 
 
-def warehouse_enabled() -> bool:
-    flag = os.getenv("KHD_ENABLED", "false").strip().lower()
+def _enabled(key) -> bool:
+    flag = os.getenv(key, "false").strip().lower()
     if flag in {"true", "1"}:
         return True
     if flag in {"false", "0", ""}:
         return False
-    raise ValueError("KHD_ENABLED: true или false")
+    raise ValueError(f"{key}: true или false")
+
+
+def warehouse_enabled() -> bool:
+    return _enabled("KHD_ENABLED")
 
 
 def utc_hour(value, timezone):
@@ -67,6 +75,8 @@ class WarehouseSettings:
     batches: int
     carry_hours: int
     discrete_table: str
+    repair_gaps: bool = False
+    gap_cursor: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_env(cls, dashboard_timezone):
@@ -102,6 +112,7 @@ class WarehouseSettings:
             lag=bounded("LAG_MINUTES", 10, 0, 59),
             overlap=overlap, batch_hours=batch_hours, batches=batches,
             carry_hours=bounded("MAX_CARRY_HOURS", 24, 1, 720),
+            repair_gaps=_enabled("KHD_GAP_REPAIR_ENABLED"),
             discrete_table=os.getenv("KHD_DISCRETE_TABLE", "").strip(),
         )
 
@@ -127,6 +138,27 @@ def sensor_source(sensors):
     return source_system_id(int(units.pop().split("-")[1]))
 
 
+def local_order(readings, limit=100_000):
+    """Sort small windows in memory and spool larger ones to a private temporary DB."""
+    readings = iter(readings)
+    chunk = list(islice(readings, limit))
+    if len(chunk) < limit:
+        chunk.sort(key=itemgetter(0, 1))
+        yield from chunk
+        return
+    with closing(sqlite3.connect("")) as db:
+        db.execute("PRAGMA temp_store=FILE")
+        db.execute("CREATE TABLE samples(code TEXT, at TEXT, value TEXT, label TEXT)")
+        db.executemany("INSERT INTO samples VALUES (?,?,?,?)", (
+            (code, (at.astimezone(UTC) if at.tzinfo else at).isoformat(),
+             None if value is None else str(value), label)
+            for code, at, value, label in chain(chunk, readings)
+        ))
+        chunk.clear()
+        for code, at, value, label in db.execute("SELECT * FROM samples ORDER BY code, at"):
+            yield code, datetime.fromisoformat(at), value, label
+
+
 class OpcWarehouse:
     def __init__(self, connection, settings):
         self.connection = connection
@@ -142,59 +174,54 @@ class OpcWarehouse:
         value = column(value_columns, "curr_value")
         text_column = column(value_columns, "curr_text", "value_text", "txt", optional=True)
         text = sql.SQL("v.{}::text").format(text_column) if text_column else sql.SQL("NULL::text")
-        decode = sql.SQL("")
-        extra_item = sql.SQL("")
         item_source = column(item_columns, "source_system_id", optional=True)
         value_source = column(value_columns, "source_system_id", optional=True)
         if bool(item_source) != bool(value_source):
             missing = "value_opc" if item_source else "item_opc"
             raise ValueError(f"КХД: в {missing} нет source_system_id, нельзя безопасно связать OPC-коды")
         self.scoped = item_source is not None
-        source_match = sql.SQL("")
+        item_filter = value_filter = sql.SQL("")
         if self.scoped:
-            items = sql.SQL("(SELECT * FROM {} WHERE {}=%s) AS scoped_items").format(items, item_source)
-            extra_item = sql.SQL(", {} AS opc_source").format(item_source)
-            source_match = sql.SQL(" AND v.{}=i.opc_source").format(value_source)
+            item_filter = sql.SQL("{}=%s AND ").format(item_source)
+            value_filter = sql.SQL("v.{}=%s AND ").format(value_source)
         self.use_dictionary = bool(settings.discrete_table and not text_column)
+        self.discrete_codes = {}
+        self.labels = {}
+        self.carry = {}
+        discrete = sql.SQL("NULL")
         if self.use_dictionary:
             dictionary = sql.Identifier(settings.schema, settings.discrete_table)
             names = column_names(connection, dictionary)
-            extra_item += sql.SQL(", {} AS discrete_code").format(column(item_columns, "kod_diskret"))
-            decode = sql.SQL(
-                "LEFT JOIN {dictionary} d ON d.{code}=i.discrete_code AND d.{state}=v.{value} AND d.{source}=%s"
-            ).format(dictionary=dictionary, code=column(names, "kod_diskret"),
-                     state=column(names, "status_val"), value=value,
-                     source=column(names, "source_system_id"))
-            text = sql.SQL("d.{}::text").format(column(names, "description"))
+            discrete = column(item_columns, "kod_diskret")
+            self.dictionary = sql.SQL("SELECT {}, {}, {}::text FROM {} WHERE {}=%s").format(
+                column(names, "kod_diskret"), column(names, "status_val"), column(names, "description"),
+                dictionary, column(names, "source_system_id"))
         name = sql.SQL("{}::text").format(item_name) if item_name else sql.SQL("NULL::text")
-        self.codes = sql.SQL("SELECT {code}::text,{name} FROM {items} WHERE {code}::text=ANY(%s)").format(
-            code=item_code, items=items, name=name,
-        )
-        matched = sql.SQL(
-            "SELECT {code} AS code {extra} FROM {items} WHERE {code}::text=ANY(%s)"
-        ).format(code=item_code, extra=extra_item, items=items)
-        # Any good sample in the target hour proves that the right edge was reached.
-        self.latest = sql.SQL("""
-            SELECT v.{at} FROM ({matched}) i
-            JOIN {values} v ON v.{code}=i.code{source_match}
-            WHERE v.{status}=%s AND v.{at} >= %s AND v.{at} < %s
-        """).format(matched=matched, values=values, source_match=source_match, at=at, code=value_code, status=status)
-        self.probe = self.latest + sql.SQL(" LIMIT 1")
-        self.last_available = self.latest + sql.SQL(" ORDER BY 1 DESC LIMIT 1")
-        # Restrict both reads to a small time window. Carry-in needs only
-        # the newest sample per channel, ordered backwards within the window.
-        readings = sql.SQL("""
-            SELECT {distinct} i.code::text, v.{at}, v.{value}, {text}
-            FROM ({matched}) i JOIN {values} v ON v.{code}=i.code{source_match}
-            {decode}
-            WHERE v.{status}=%s AND v.{at} >= %s AND v.{at} < %s
-            ORDER BY i.code, v.{at} {direction}
-        """)
-        fields = {"matched": matched, "values": values, "source_match": source_match, "at": at,
-                      "value": value, "text": text, "code": value_code, "decode": decode, "status": status}
-        self.measurements = readings.format(distinct=sql.SQL(""), direction=sql.SQL("ASC"), **fields)
-        self.previous = readings.format(distinct=sql.SQL("DISTINCT ON (i.code)"), direction=sql.SQL("DESC"), **fields)
+        self.codes = sql.SQL("SELECT {}::text,{},{} FROM {} WHERE {}{}::text=ANY(%s)").format(
+            item_code, name, discrete, items, item_filter, item_code)
+        # String arrays use PostgreSQL's inferred element type, keeping the indexed column bare.
+        where = sql.SQL("""
+            FROM {} v WHERE {}v.{}=ANY(%s) AND v.{}=%s AND v.{} >= %s AND v.{} < %s
+        """).format(values, value_filter, value_code, status, at, at)
+        self.probe = sql.SQL("SELECT v.{} ").format(at) + where + sql.SQL(" LIMIT 1")
+        self.last_available = sql.SQL("SELECT max(v.{}) ").format(at) + where
+        self.measurements = sql.SQL("SELECT v.{}, v.{}, v.{}, {} ").format(value_code, at, value, text) + where
         self.read_window = 3 * HOUR
+
+    def _labels(self, source_id):
+        if not self.use_dictionary:
+            return {}
+        if source_id not in self.labels:
+            labels = {}
+            for code, state, label in self.connection.execute(self.dictionary, (source_id,)):
+                if code is None or state is None:
+                    continue
+                key = (code, state)
+                if key in labels and labels[key] != label:
+                    raise ValueError(f"КХД: источник {source_id}, конфликт подписей для {key}")
+                labels[key] = label
+            self.labels[source_id] = labels
+        return self.labels[source_id]
 
     def code_params(self, codes, source_id):
         if self.scoped:
@@ -207,7 +234,8 @@ class OpcWarehouse:
         rows = self.connection.execute(self.codes, self.code_params(codes, source_id)).fetchall()
         matched = {}
         duplicates = set()
-        for code, name in rows:
+        for code, name, discrete in rows:
+            self.discrete_codes[source_id, code] = discrete
             if code in matched:
                 duplicates.add(code)
             matched[code] = name
@@ -235,21 +263,32 @@ class OpcWarehouse:
                 row = self.connection.execute(
                     self.last_available, (*params, left.to_pydatetime(), right.to_pydatetime()),
                 ).fetchone()
-                if row:
+                if row and row[0] is not None:
                     return row[0]
         return None
 
     def _read(self, query, codes, source_id, start, end):
-        dictionary = (source_id,) if self.use_dictionary else ()
-        params = (*self.code_params(list(codes), source_id), *dictionary, STATUS_GOOD,
-                  start.to_pydatetime(), end.to_pydatetime())
+        labels = self._labels(source_id)
+        scope = source_id if self.scoped else None
+        params = (*self.code_params(list(codes), scope), STATUS_GOOD, start.to_pydatetime(), end.to_pydatetime())
+        started = monotonic()
+        count = 0
         with self.connection.transaction(), self.connection.cursor(name="khd_opc_values") as cursor:
-            cursor.itersize = 4000
+            cursor.itersize = 10000
             cursor.execute(query, params)
-            yield from cursor
+            for count, (code, at, value, text) in enumerate(cursor, 1):
+                code = str(code)
+                if self.use_dictionary:
+                    text = labels.get((self.discrete_codes.get((scope, code)), value))
+                yield code, at, value, text
+        logger.info("КХД: источник %s, получено строк %d за %.1f с", source_id, count, monotonic() - started)
 
     def _previous(self, start, end, codes, source_id):
-        return {row[0]: row[1:] for row in self._read(self.previous, codes, source_id, start, end)}
+        newest = {}
+        for code, at, value, text in self._read(self.measurements, codes, source_id, start, end):
+            if code not in newest or at > newest[code][0]:
+                newest[code] = (at, value, text)
+        return newest
 
     def _reduce_window(self, start, end, operation, *args):
         try:
@@ -262,13 +301,19 @@ class OpcWarehouse:
             logger.warning("КХД: запрос %s – %s отменён, повторяю по одному часу", start, end)
             return None
 
-    def aggregate(self, sensors, start, end, settings):
+    def aggregate(self, sensors, start, end, settings, *, require_samples=False):
         source_id = sensor_source(sensors.values()) if self.scoped or self.use_dictionary else None
         before = start - settings.carry_hours * HOUR
-        previous = {}
-        right = start
+        cache_key = (source_id, frozenset(sensors))
+        cached_end, previous = self.carry.get(cache_key, (None, {}))
+        if cached_end == start and not require_samples:
+            right = before
+        else:
+            previous = {}
+            right = start
         while right > before and (missing := sensors.keys() - previous.keys()):
-            left = max(before, right - self.read_window)
+            span = self.read_window if right == start or self.read_window == HOUR else 24 * HOUR
+            left = max(before, right - span)
             logger.info("КХД: предыдущие значения %s – %s, осталось кодов %s", left, right, len(missing))
             found = self._reduce_window(left, right, self._previous, missing, source_id)
             if found is not None:
@@ -278,28 +323,35 @@ class OpcWarehouse:
         while start < end:
             finish = min(end, start + self.read_window)
             logger.info("КХД: чтение показаний %s – %s", start, finish)
-            result = self._reduce_window(start, finish, self._window, sensors, source_id, previous, settings)
+            result = self._reduce_window(start, finish, self._window, sensors, source_id, previous, settings, require_samples)
             if result is not None:
-                previous, rows = result
-                yield from rows
+                previous, rows, observed = result
+                yield from (r for r in rows if not require_samples or r[1] in observed)
                 start = finish
+        if not require_samples:
+            self.carry[cache_key] = (end, previous)
 
-    def _window(self, start, end, sensors, source_id, previous, settings):
+    def _window(self, start, end, sensors, source_id, previous, settings, require_samples):
         # Discard partial output and carry state together if FETCH times out.
         hours = pd.date_range(start, end, freq="h")[1:]
         edges = np.arange(len(hours) + 1) * 3600
         pending = previous.copy()
-        latest, output = {}, []
+        latest, output, observed = {}, [], set()
         readings = self._read(self.measurements, sensors, source_id, start, end)
-        for code, rows in groupby(readings, key=itemgetter(0)):
+        for code, rows in groupby(local_order(readings), key=itemgetter(0)):
             seed = [pending.pop(code)] if code in pending else []
             samples = list(chain(seed, (row[1:] for row in rows)))
             latest[code] = samples[-1]
+            if require_samples and len(observed) < len(hours):
+                times = pd.DatetimeIndex([sample[0] for sample in samples[len(seed):]])
+                if times.tz is None:
+                    times = times.tz_localize(settings.timezone)
+                observed.update(times.tz_convert("UTC").floor("h").unique() + HOUR)
             output.extend(self._hourly(code, sensors[code], samples, hours, edges, start, settings))
         for code, sample in pending.items():
             output.extend(self._hourly(code, sensors[code], [sample], hours, edges, start, settings))
         latest.update(pending)
-        return latest, output
+        return latest, output, observed
 
     @staticmethod
     def _hourly(code, sensor, samples, hours, edges, start, settings):
@@ -421,6 +473,79 @@ def write_hours(conn, rows, sensors, boiler_id, begin, end):
     return count
 
 
+def gap_window(conn, boiler, sensors, through, settings):
+    """Scan backwards, including history before the first warehouse checkpoint."""
+    first = conn.execute("SELECT min(timestamp) AS at FROM telemetry_hours WHERE boiler_id=%s",
+                         (boiler,)).fetchone()["at"]
+    if first is None:
+        return None
+    first = pd.Timestamp(first)
+    last = through - max(1, settings.overlap) * HOUR
+    if first > last:
+        return None
+    right = min(last, settings.gap_cursor.get(boiler, last))
+    if right < first:
+        right = last
+    left = max(first, right - 743 * HOUR)
+    # Probe the composite primary key, stopping at the first non-empty channel.
+    gaps = conn.execute("""
+        SELECT h.at FROM generate_series(%s::timestamptz, %s::timestamptz, interval '-1 hour') h(at)
+        LEFT JOIN telemetry_hours t ON t.boiler_id=%s AND t.timestamp=h.at
+        WHERE t.timestamp IS NULL OR NOT EXISTS (
+            SELECT 1 FROM unnest(%s::bigint[]) s(id)
+            CROSS JOIN LATERAL (
+                SELECT 1 FROM sensor_measurements m
+                WHERE m.sensor_id=s.id AND m.timestamp=h.at LIMIT 1
+            ) hit
+        ) ORDER BY h.at DESC
+    """, (right, left, boiler, [s["id"] for s in sensors.values()])).fetchall()
+    if not gaps:
+        settings.gap_cursor[boiler] = left - HOUR
+        return None
+    end = pd.Timestamp(gaps[0]["at"])
+    begin = end - HOUR
+    for row in gaps[1:settings.batch_hours]:
+        if row["at"] != begin:
+            break
+        begin -= HOUR
+    settings.gap_cursor[boiler] = left - HOUR if gaps[-1]["at"] == begin + HOUR else begin
+    return begin, end
+
+
+def repair_gap(conn, source, boiler, sensors, through, settings):
+    window = gap_window(conn, boiler, sensors, through, settings)
+    conn.commit()
+    if not window:
+        return
+    begin, end = window
+    logger.info("КХД: котёл %s, пропуск в PostgreSQL (%s, %s]", boiler, begin, end)
+    rows = list(source.aggregate(sensors, begin, end, settings, require_samples=True))
+    if not rows:
+        logger.info("КХД: котёл %s, пропуск пока без данных", boiler)
+        return
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_number("monitoring/import"),))
+        conn.execute("""CREATE TEMP TABLE gap_values (LIKE sensor_measurements) ON COMMIT DROP""")
+        with conn.cursor().copy("COPY gap_values FROM STDIN") as copy:
+            for row in rows:
+                copy.write_row(row)
+        result = conn.execute("""
+            WITH hours AS (
+                INSERT INTO telemetry_hours(boiler_id,timestamp)
+                SELECT DISTINCT %s, timestamp FROM gap_values
+                ON CONFLICT DO NOTHING RETURNING timestamp
+            ), added AS (
+                INSERT INTO sensor_measurements SELECT * FROM gap_values
+                ON CONFLICT DO NOTHING RETURNING timestamp
+            )
+            SELECT LEAST((SELECT min(timestamp) FROM hours), min(timestamp)) AS first_changed,
+                   count(*) AS inserted FROM added
+        """, (boiler,)).fetchone()
+        if result["first_changed"] is not None:
+            publish_telemetry_revision(conn, boiler, result["first_changed"])
+    logger.info("КХД: котёл %s, догрузка пропуска, добавлено значений %s", boiler, result["inserted"])
+
+
 def match_channels(source, group, scope):
     by_code = {}
     for sensors in group.values():
@@ -507,6 +632,16 @@ def sync_once(store, settings, through, stop) -> bool:
                         errors.append(boiler)
             if errors:
                 raise RuntimeError(f"Синхронизация завершилась с ошибками у котлов: {errors}")
+            if caught_up and settings.repair_gaps:
+                for _, assigned in plans:
+                    for boiler, matching in assigned.items():
+                        if stop.is_set():
+                            return False
+                        try:
+                            repair_gap(local, source, boiler, matching, through, settings)
+                        except Exception:
+                            local.rollback()
+                            logger.exception("КХД: ошибка догрузки пропуска котла %s", boiler)
             return caught_up and not stop.is_set()
         finally:
             local.rollback()

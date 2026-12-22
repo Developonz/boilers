@@ -5,19 +5,19 @@ import os
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 import pandas as pd
 import psycopg
-from psycopg import sql
-
+from data_service.warehouse import OpcWarehouse, WarehouseSettings, sync_once
 from ml_service.jobs.monthly_inputs import RepairLabels, write_snapshot
-from shared.model_packages.scheduled import release_key, write_index
 from ml_service.regression.artifacts import deployed_regressor, regressor_candidates
+from psycopg import sql
+from shared.model_packages.scheduled import release_key, write_index
 from shared.storage.database import DatabaseSettings, PostgresStore
-from data_service.warehouse import WarehouseSettings, sync_once
 
 
 class ScheduledDeploymentTest(unittest.TestCase):
@@ -44,16 +44,44 @@ class ScheduledDeploymentTest(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("TEST_POSTGRES_PORT"), "TEST_POSTGRES_PORT required")
 class WarehouseIntegrationTest(unittest.TestCase):
+    def test_local_dictionary_isolated_by_source(self):
+        options = WarehouseSettings(
+            connection={}, schema="pg_temp", timezone="UTC", station=None, start=None, lag=10,
+            overlap=2, batch_hours=24, batches=1, carry_hours=24, discrete_table="diskret_status",
+        )
+        with psycopg.connect(
+            host=os.getenv("TEST_POSTGRES_HOST", "127.0.0.1"), port=int(os.environ["TEST_POSTGRES_PORT"]),
+            dbname=os.getenv("TEST_POSTGRES_DB", "postgres"), user=os.getenv("TEST_POSTGRES_USER", "postgres"),
+            password=os.getenv("TEST_POSTGRES_PASSWORD", ""), autocommit=True,
+        ) as db, patch.dict(os.environ, KHD_SOURCE_SYSTEM_ID_1_2="15", KHD_SOURCE_SYSTEM_ID_3_4="17"):
+            db.execute("""
+                CREATE TEMP TABLE item_opc(source_system_id int, kod_itemopc int, kod_diskret int);
+                CREATE TEMP TABLE diskret_status(source_system_id int, kod_diskret int, status_val int, description text);
+                CREATE TEMP TABLE value_opc(source_system_id int, kod_itemopc int, curr_status int,
+                                            time_value timestamptz, curr_value float8);
+                INSERT INTO item_opc VALUES (15,42,77),(17,42,77);
+                INSERT INTO diskret_status VALUES (15,77,1,'Вкл'),(17,77,1,'Стоп');
+                INSERT INTO value_opc VALUES (15,42,192,'2026-01-01 00:50Z',2),
+                    (15,42,192,'2026-01-01 00:00Z',1),(17,42,192,'2026-01-01 00:00Z',1);
+            """)
+            source = OpcWarehouse(db, options)
+            start = pd.Timestamp("2026-01-01T00:00Z")
+            for boiler, scope, label in [(1, "15", "Вкл"), (3, "17", "Стоп")]:
+                self.assertEqual(source.inventory(["42"], scope), {"42": None})
+                sensors = {"42": {"id": boiler, "boiler_name": f"КА-{boiler}", "signal_type": "categorical"}}
+                rows = list(source.aggregate(sensors, start, start + pd.Timedelta(hours=1), options))
+                self.assertEqual([row[3] for row in rows], [label])
+
     def test_weighted_hour_quality_state_and_checkpoint(self):
         suffix = uuid4().hex[:16]
         target, external = "test_target_" + suffix, "test_khd_" + suffix
-        connection = dict(
-            host=os.getenv("TEST_POSTGRES_HOST", "127.0.0.1"),
-            port=int(os.environ["TEST_POSTGRES_PORT"]),
-            dbname=os.getenv("TEST_POSTGRES_DB", "postgres"),
-            user=os.getenv("TEST_POSTGRES_USER", "postgres"),
-            password=os.getenv("TEST_POSTGRES_PASSWORD", ""),
-        )
+        connection = {
+            "host": os.getenv("TEST_POSTGRES_HOST", "127.0.0.1"),
+            "port": int(os.environ["TEST_POSTGRES_PORT"]),
+            "dbname": os.getenv("TEST_POSTGRES_DB", "postgres"),
+            "user": os.getenv("TEST_POSTGRES_USER", "postgres"),
+            "password": os.getenv("TEST_POSTGRES_PASSWORD", ""),
+        }
         store = PostgresStore(DatabaseSettings(enabled=True, schema=target, timezone="UTC", **connection))
         options = WarehouseSettings(
             connection=connection, schema=external, timezone="UTC", station=None,
@@ -120,6 +148,30 @@ class WarehouseIntegrationTest(unittest.TestCase):
                     self.assertEqual(frame["Состояние"].tolist(), ["Работа", "Работа"])
                     self.assertEqual(frame["МВ"].iloc[-1], "Вкл")
                     self.assertAlmostEqual(frame["Пар"].iloc[-1], 24.5)
+                # An empty timestamp, a missing timestamp and a carry-only hour before
+                # the initial checkpoint. A populated hour must stay untouched.
+                with store.connection() as conn:
+                    conn.execute("""INSERT INTO telemetry_hours(boiler_id,timestamp)
+                        VALUES (%s,'2026-11-06 05:00Z'),(%s,'2026-11-06 07:00Z')""", (boiler, boiler))
+                    conn.execute("""INSERT INTO sensor_measurements(sensor_id,timestamp,value_numeric)
+                        SELECT id,'2026-11-06 05:00Z',99 FROM sensors WHERE kod_itemopc='40'""")
+                admin.execute("""INSERT INTO value_opc VALUES
+                    (40,'2026-11-06 05:00',192,10,NULL),(40,'2026-11-06 06:00',192,20,NULL),
+                    (40,'2026-11-06 08:00',0,30,NULL)""")
+                repair = replace(options, repair_gaps=True)
+                sync_once(store, repair, through, stop)
+                with store.connection() as conn:
+                    rows = conn.execute("""SELECT value_numeric FROM sensor_measurements
+                        WHERE timestamp < '2026-11-06 10:00Z' ORDER BY timestamp""").fetchall()
+                    self.assertEqual([r["value_numeric"] for r in rows], [99, 10, 20])
+                    self.assertEqual(conn.execute("SELECT through_at FROM warehouse_sync_checkpoints").fetchone()["through_at"], through)
+                    self.assertEqual(conn.execute("SELECT revision FROM telemetry_revisions").fetchone()["revision"], 3)
+                admin.execute("INSERT INTO value_opc VALUES (40,'2026-11-06 07:00',192,42,NULL)")
+                sync_once(store, repair, through, stop)
+                with store.connection() as conn:
+                    row = conn.execute("""SELECT value_numeric FROM sensor_measurements
+                        WHERE timestamp='2026-11-06 08:00Z'""").fetchone()
+                    self.assertEqual(row["value_numeric"], 42)
             finally:
                 store.close()
                 for name in (target, external):

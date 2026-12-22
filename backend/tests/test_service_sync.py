@@ -73,6 +73,7 @@ class WarehouseTests(unittest.TestCase):
         store.connection.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = {
             "ok": True, "start_at": target - 2 * wh.HOUR, "through_at": target - 2 * wh.HOUR,
         }
+        settings.repair_gaps = False
         settings.connection = {}
         settings.timezone = "UTC"
         sensors = {1: [{"boiler_id": 1, "kod_itemopc": "42"}]}
