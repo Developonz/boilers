@@ -6,10 +6,9 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
-from fastapi.testclient import TestClient
-
 from data_service import app as data_service
 from data_service import warehouse as wh
+from fastapi.testclient import TestClient
 
 
 class WarehouseTests(unittest.TestCase):
@@ -71,6 +70,9 @@ class WarehouseTests(unittest.TestCase):
     def test_incomplete_batch_or_late_source_is_not_success(self):
         target = pd.Timestamp("2026-01-01T10:00:00Z")
         store, settings = MagicMock(), MagicMock()
+        store.connection.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = {
+            "ok": True, "start_at": target - 2 * wh.HOUR, "through_at": target - 2 * wh.HOUR,
+        }
         settings.connection = {}
         settings.timezone = "UTC"
         sensors = {1: [{"boiler_id": 1, "kod_itemopc": "42"}]}

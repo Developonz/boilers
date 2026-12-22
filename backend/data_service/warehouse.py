@@ -20,7 +20,7 @@ from shared.telemetry.repair_states import _unit
 
 from data_service.opc_hourly import STATUS_GOOD, hourly_values
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error.warehouse")
 HOUR = pd.Timedelta(hours=1)
 
 
@@ -172,28 +172,34 @@ class OpcWarehouse:
         matched = sql.SQL(
             "SELECT {code} AS code {extra} FROM {items} WHERE {code}::text=ANY(%s)"
         ).format(code=item_code, extra=extra_item, items=items)
+        # Any good sample in the target hour proves that the right edge was reached.
         self.latest = sql.SQL("""
-            SELECT max(v.at) FROM ({matched}) i
-            CROSS JOIN LATERAL (
-                SELECT v.{at} AS at FROM {values} v WHERE v.{code}=i.code{source_match}
-                  AND v.{status}=%s AND v.{at} < %s
-                ORDER BY v.{at} DESC LIMIT 1
-            ) v
+            SELECT v.{at} FROM ({matched}) i
+            JOIN {values} v ON v.{code}=i.code{source_match}
+            WHERE v.{status}=%s AND v.{at} >= %s AND v.{at} < %s
         """).format(matched=matched, values=values, source_match=source_match, at=at, code=value_code, status=status)
+        self.probe = self.latest + sql.SQL(" LIMIT 1")
+        self.last_available = self.latest + sql.SQL(" ORDER BY 1 DESC LIMIT 1")
+        # Read the two bounded time ranges for the whole boiler instead of
+        # rescanning each partition for every channel.
         self.measurements = sql.SQL("""
-            SELECT i.code::text, v.{at}, v.{value}, {text}
-            FROM ({matched}) i
-            CROSS JOIN LATERAL (
-                (SELECT v.* FROM {values} v WHERE v.{code}=i.code{source_match} AND v.{status}=%s
-                    AND v.{at} >= %s AND v.{at} < %s ORDER BY v.{at} DESC LIMIT 1)
+            WITH channels AS ({matched}), readings AS (
+                (SELECT DISTINCT ON (i.code) i.code AS channel, v.{at}, v.{value}{raw_text}
+                 FROM channels i JOIN {values} v ON v.{code}=i.code{source_match}
+                 WHERE v.{status}=%s AND v.{at} >= %s AND v.{at} < %s
+                 ORDER BY i.code, v.{at} DESC)
                 UNION ALL
-                SELECT v.* FROM {values} v WHERE v.{code}=i.code{source_match} AND v.{status}=%s
-                    AND v.{at} >= %s AND v.{at} < %s
-            ) v
+                SELECT i.code AS channel, v.{at}, v.{value}{raw_text}
+                FROM channels i JOIN {values} v ON v.{code}=i.code{source_match}
+                WHERE v.{status}=%s AND v.{at} >= %s AND v.{at} < %s
+            )
+            SELECT i.code::text, v.{at}, v.{value}, {text}
+            FROM channels i JOIN readings v ON v.channel=i.code
             {decode}
             ORDER BY i.code::text, v.{at}
-        """).format(matched=matched, values=values, source_match=source_match, at=at, value=value, text=text, code=value_code,
-                    status=status, decode=decode)
+        """).format(matched=matched, values=values, source_match=source_match, at=at, value=value, text=text,
+                    raw_text=sql.SQL(", v.{}").format(text_column) if text_column else sql.SQL(""),
+                    code=value_code, status=status, decode=decode)
 
     def code_params(self, codes, source_id):
         if self.scoped:
@@ -218,12 +224,25 @@ class OpcWarehouse:
             )
         return matched
 
-    def latest_hour(self, codes, through, source_id=None):
-        # A record on or after the right edge establishes that the previous hour
-        # has arrived. The upper bound leaves room for this last record.
-        return self.connection.execute(
-            self.latest, (*self.code_params(codes, source_id), STATUS_GOOD, (through + HOUR).to_pydatetime()),
-        ).fetchone()[0]
+    def latest_hour(self, codes, through, source_id=None, *, since=None):
+        params = (*self.code_params(codes, source_id), STATUS_GOOD)
+        row = self.connection.execute(
+            self.probe, (*params, through.to_pydatetime(), (through + HOUR).to_pydatetime()),
+        ).fetchone()
+        if row:
+            return row[0]
+        if since is None or since >= through:
+            return None
+        # Late feed. Never search older than the earliest outstanding checkpoint.
+        recent = max(since, through - 24 * HOUR)
+        for left, right in ((recent, through), (since, recent)):
+            if left < right:
+                row = self.connection.execute(
+                    self.last_available, (*params, left.to_pydatetime(), right.to_pydatetime()),
+                ).fetchone()
+                if row:
+                    return row[0]
+        return None
 
     def aggregate(self, sensors, start, end, settings):
         source_id = sensor_source(sensors.values()) if self.scoped or self.use_dictionary else None
@@ -272,7 +291,7 @@ def warehouse_sensors(store, station):
     return {key: list(group) for key, group in groupby(rows, key=lambda row: row["boiler_id"])}
 
 
-def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop, *, refresh=True):
+def sync_position(conn, boiler_id, store, settings):
     checkpoint = conn.execute("""
         SELECT start_at,through_at FROM warehouse_sync_checkpoints WHERE boiler_id=%s
     """, (boiler_id,)).fetchone()
@@ -286,6 +305,11 @@ def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop
         )
         if start is None:
             raise ValueError(f"КХД: для котла {boiler_id} без истории задайте KHD_START_AT")
+    return start, previous, bool(checkpoint)
+
+
+def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop, *, refresh=True, position=None):
+    start, previous, checkpoint = position or sync_position(conn, boiler_id, store, settings)
     # When the upstream feed stalls, poll its watermark without reloading
     # the same overlap for every boiler each minute.
     if through < previous or (through == previous and not refresh):
@@ -298,15 +322,18 @@ def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop
         if stop.is_set() or begin >= through:
             break
         end = min(through, begin + settings.batch_hours * HOUR)
+        logger.info("КХД: котёл %s, загрузка %s – %s", boiler_id, begin, end)
         with conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_number("monitoring/import"),))
-            rows_added += write_hours(conn, source, sensors, boiler_id, begin, end, settings)
+            count = write_hours(conn, source, sensors, boiler_id, begin, end, settings)
             conn.execute("""
                 INSERT INTO warehouse_sync_checkpoints(boiler_id,start_at,through_at)
                 VALUES (%s,%s,%s) ON CONFLICT(boiler_id) DO UPDATE SET
                 through_at=GREATEST(warehouse_sync_checkpoints.through_at,EXCLUDED.through_at),
                 updated_at=now()
             """, (boiler_id, start, end))
+        rows_added += count
+        logger.info("КХД: котёл %s, транзакция зафиксирована до %s, обработано значений %s", boiler_id, end, count)
         begin = end
     return (first, begin, rows_added) if begin > first else None
 
@@ -391,15 +418,26 @@ def sync_once(store, settings, through, stop) -> bool:
             plans = []
             for scope, group in groups.items():
                 assigned = match_channels(source, group, scope)
-                codes = [code for channels in assigned.values() for code in channels]
-                observed = source.latest_hour(codes, through, scope)
-                plans.append((scope, assigned, observed))
+                plans.append((scope, assigned))
 
             caught_up = True
             errors = []
-            for scope, assigned, observed in plans:
+            for scope, assigned in plans:
+                if stop.is_set():
+                    return False
+                codes = [code for channels in assigned.values() for code in channels]
+                positions = {b: sync_position(local, b, store, settings) for b in assigned}
+                since = min(position[1] for position in positions.values())
+                local.commit()
+                logger.info("КХД: источник %s, проверка доступности до %s, кодов %s", scope, through, len(codes))
+                try:
+                    observed = source.latest_hour(codes, through, scope, since=since)
+                except psycopg.errors.QueryCanceled:
+                    logger.exception("КХД: отменён запрос доступности источника %s, проверяю остальные", scope)
+                    errors.extend(assigned)
+                    continue
                 if observed is None:
-                    logger.warning("КХД: источник %s пока без качественных измерений", scope)
+                    logger.warning("КХД: источник %s, нет новых качественных измерений", scope)
                     caught_up = False
                     continue
                 available = utc_hour(observed, settings.timezone)
@@ -411,7 +449,7 @@ def sync_once(store, settings, through, stop) -> bool:
                     try:
                         result = sync_boiler(
                             local, source, matching, boiler, min(through, available), store, settings, stop,
-                            refresh=source_current,
+                            refresh=source_current, position=positions[boiler],
                         )
                         if result:
                             first, last, count = result

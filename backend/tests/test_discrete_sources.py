@@ -66,7 +66,7 @@ class TestDiscreteSources(TestCase):
         for n in range(1, 9):
             query, params = self.request(source, n)
             join = query[
-                query.index("LEFT JOIN") : query.index("ORDER BY i.code")
+                query.index("LEFT JOIN") : query.rindex("ORDER BY i.code")
             ].replace("%s", "?")
             result = db.execute(
                 "SELECT d.description FROM i CROSS JOIN v "
@@ -114,12 +114,35 @@ class TestDiscreteSources(TestCase):
             with self.assertRaisesRegex(ValueError, "source_system_id=15.*42"):
                 source.inventory(["42"], "15")
 
+    def test_probe_and_late_feed_stay_within_backlog(self):
+        source = self.source(scoped=True)
+        target = pd.Timestamp("2026-01-02T12:00Z")
+        since = target - 60 * wh.HOUR
+        fetch = self.db.execute.return_value.fetchone
+        fetch.side_effect = [(target,), None, None, (since + wh.HOUR,), None]
+        self.db.execute.reset_mock()
+        self.assertEqual(source.latest_hour(["42"], target, "15", since=since), target)
+        self.assertEqual(self.db.execute.call_count, 1)
+        self.assertEqual(source.latest_hour(["42"], target, "15", since=since), since + wh.HOUR)
+        self.assertIsNone(source.latest_hour(["42"], target, "15", since=target))
+        recent = target - 24 * wh.HOUR
+        probe = (target, target + wh.HOUR)
+        self.assertEqual([call.args[1][-2:] for call in self.db.execute.call_args_list],
+                         [probe, probe, (recent, target), (since, recent), probe])
+        for call in self.db.execute.call_args_list:
+            query = call.args[0].as_string()
+            self.assertNotIn("LATERAL", query)
+            self.assertIn('v."timevalue" >= %s AND v."timevalue" < %s', query)
+
     def test_separate_watermarks_for_repeated_code(self):
         import threading
 
         os.environ.update(KHD_SOURCE_SYSTEM_ID_1_2="15", KHD_SOURCE_SYSTEM_ID_3_4="17")
         target = pd.Timestamp("2026-01-01", tz="UTC")
         store, settings = MagicMock(), MagicMock()
+        store.connection.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = {
+            "ok": True, "start_at": target - 2 * wh.HOUR, "through_at": target - 2 * wh.HOUR,
+        }
         settings.connection = {}
         settings.timezone = "UTC"
         sensors = {
@@ -144,3 +167,9 @@ class TestDiscreteSources(TestCase):
                 [call.args[3:5] for call in batch.call_args_list],
                 [(1, target), (3, target - wh.HOUR)],
             )
+
+            batch.reset_mock()
+            src.latest_hour.side_effect = [wh.psycopg.errors.QueryCanceled(), target]
+            with self.assertLogs(wh.logger, level="ERROR"), self.assertRaises(RuntimeError):
+                wh.sync_once(store, settings, target, threading.Event())
+            self.assertEqual([call.args[3] for call in batch.call_args_list], [3])
