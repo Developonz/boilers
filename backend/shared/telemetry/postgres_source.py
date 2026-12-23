@@ -8,6 +8,8 @@ import httpx
 
 import pandas as pd
 
+from shared.storage.telemetry_versions import unchanged_through
+
 
 class PostgresTelemetry:
     def __init__(self, store, boiler_id, catalog):
@@ -36,6 +38,13 @@ class PostgresTelemetry:
         if value is None:
             raise ValueError(f"Нет импортированной телеметрии: {self.name}")
         return str(self), value["revision"], 0, 0
+
+    def matches_window(self, version, end):
+        if version[0] != str(self):
+            return False
+        cutoff = self.store.timestamp(end) if end is not None else None
+        with self.store.connection() as conn:
+            return unchanged_through(conn, self.boiler_id, version[1], cutoff)
 
     def columns(self):
         return "TimeValue", *self.catalog

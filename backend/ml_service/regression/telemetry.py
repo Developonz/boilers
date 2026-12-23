@@ -27,7 +27,7 @@ def resolve_hourly_path(base_dir: Path, configured: str) -> Path:
 
 
 def read_hourly(
-    path: Path, numeric_columns=None, columns=None, start=None, end=None
+    path: Path, numeric_columns=None, columns=None, start=None, end=None, *, source_version=None
 ) -> Tuple[pd.DataFrame, List[str], List[str]]:
     """Часовая таблица: время в индексе (сетка 1 ч), только сами датчики (без __min/__max/…, служебных и меток)."""
     from shared.telemetry.access import parquet_columns, read_telemetry
@@ -46,10 +46,10 @@ def read_hourly(
     from shared.telemetry.postgres_source import PostgresTelemetry
 
     if isinstance(path, PostgresTelemetry) and (start is not None or end is not None):
-        version = file_version(path)
+        version = source_version or file_version(path)
         with measure_stage("telemetry", excluding=("postgres",)):
             df = path.read(cols, start=start, end=end)
-        if file_version(path) != version:
+        if not path.matches_window(version, end):
             raise DataUnavailable("Телеметрия обновилась во время чтения. Повторите запрос.")
     else:
         df = read_telemetry(path, columns=cols).copy()

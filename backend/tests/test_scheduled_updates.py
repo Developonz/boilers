@@ -14,11 +14,13 @@ import pandas as pd
 import psycopg
 from data_service.audit_channels import audit
 from data_service.decode_states import repair
+from data_service.fill_channels import fill
 from data_service.repair_import import sync_repairs
 from data_service.score_report import report
 from data_service.warehouse import OpcWarehouse, WarehouseSettings, sync_once
 from ml_service.jobs.monthly_inputs import RepairLabels, write_snapshot
 from ml_service.regression.artifacts import deployed_regressor, regressor_candidates
+from ml_service.repair_report import report as repair_report
 from psycopg import sql
 from shared.model_packages.scheduled import release_key, write_index
 from shared.storage.database import DatabaseSettings, PostgresStore
@@ -84,6 +86,13 @@ class WarehouseIntegrationTest(unittest.TestCase):
                 self.assertEqual(lookup.lookup(station, boiler, at)["operatingState"], "cold_reserve")
                 self.assertEqual(lookup.lookup({}, boiler, at)["operatingStateSource"], "telemetry")
                 self.assertEqual(lookup.lookup(station, boiler, at + pd.Timedelta(days=2))["operatingStateSource"], "telemetry")
+                with store.connection() as conn:
+                    store._boiler(conn, ("1", "ka-5"))
+                    conn.execute("UPDATE stations SET name='Н-ИТЭЦ'")
+                with patch.dict(os.environ, {"KHD_REPAIRS_TABLE": "source"}), patch("builtins.print") as output:
+                    repair_report(store, "2026-01-04 06:00")
+                    self.assertIn("устарел", str(output.call_args))
+                    self.assertIn("02.01.2026 05:00", str(output.call_args))
                 labels = RepairLabels.from_store(store, "НИТЭЦ", at, 5)
                 self.assertEqual(list(labels.records[("нитэц", "К-5")]), ["1"])
                 with store.connection() as conn:
@@ -166,6 +175,105 @@ class WarehouseIntegrationTest(unittest.TestCase):
                         expected = ["Вкл", "Вкл"] if apply else ["1", "1.0"]
                         self.assertEqual([v["value_text"] for v in values[1:]], expected + ["Резерв", "9"])
                         self.assertEqual(conn.execute("SELECT count(*) AS n FROM telemetry_revision_changes").fetchone()["n"], int(apply))
+                with store.connection() as conn:
+                    conn.execute("INSERT INTO telemetry_hours VALUES (%s,'2026-01-01 03:00Z')", (boiler,))
+                for apply, count in [(False, 1), (True, 1), (True, 0)]:
+                    self.assertEqual(fill(store, options, 1, "2026-01-01 03:00", 3, ["43"], apply=apply), count)
+                with store.connection() as conn:
+                    values = conn.execute("SELECT value_numeric, value_text FROM sensor_measurements "
+                                          "WHERE timestamp='2026-01-01 03:00Z' ORDER BY value_numeric").fetchall()
+                    self.assertEqual([r["value_numeric"] for r in values], [9, None])
+                    self.assertEqual(values[1]["value_text"], "Резерв")
+            finally:
+                store.close()
+                admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+
+    def test_group_read_equivalence_late_feed_and_timeout(self):
+        schema = "test_group_" + uuid4().hex[:16]
+        connection = {"host": os.getenv("TEST_POSTGRES_HOST", "127.0.0.1"),
+                          "port": int(os.environ["TEST_POSTGRES_PORT"]),
+                          "dbname": os.getenv("TEST_POSTGRES_DB", "postgres"),
+                          "user": os.getenv("TEST_POSTGRES_USER", "postgres"),
+                          "password": os.getenv("TEST_POSTGRES_PASSWORD", "")}
+        store = PostgresStore(DatabaseSettings(enabled=True, schema=schema, timezone="UTC", **connection))
+        start = pd.Timestamp("2026-01-01 00:00Z")
+        options = WarehouseSettings(connection, schema, "UTC", None, start, 10, 2, 24, 7, 24,
+                                    "diskret_status", group_read=True)
+        stop = threading.Event()
+        with psycopg.connect(**connection, autocommit=True) as admin, patch.dict(
+            os.environ, KHD_SOURCE_SYSTEM_ID_1_2="151"
+        ):
+            try:
+                with store.connection() as conn:
+                    ids = []
+                    for n, kind in [(1, "numeric"), (2, "categorical")]:
+                        boiler = store._boiler(conn, ("station", f"ka-{n}"))
+                        ids.append(boiler)
+                        conn.execute("UPDATE boilers SET name=%s WHERE id=%s", (f"КА-{n}", boiler))
+                        conn.execute("""INSERT INTO sensors(boiler_id,kod_itemopc,name,source_column,signal_type)
+                                        VALUES (%s,%s,'sensor','sensor',%s)""", (boiler, str(n), kind))
+                    conn.execute("""
+                        CREATE TABLE item_opc(source_system_id int, kod_itemopc int, kod_diskret int);
+                        CREATE TABLE diskret_status(source_system_id int, kod_diskret int, status_val int, description text);
+                        CREATE TABLE value_opc(source_system_id int, kod_itemopc int, curr_status int,
+                                               time_value timestamp, curr_value float8);
+                        INSERT INTO item_opc VALUES (151,1,NULL),(151,2,77);
+                        INSERT INTO diskret_status VALUES (151,77,1,'Вкл'),(151,77,0,'Стоп');
+                        INSERT INTO value_opc VALUES
+                          (151,1,192,'2025-12-31 23:50',10),(151,1,192,'2026-01-01 00:30',20),
+                          (151,2,192,'2025-12-31 23:45',1),(151,2,192,'2026-01-01 01:00',0),
+                          (151,1,192,'2026-01-01 01:00',100),(151,1,192,'2026-01-01 02:00',200),
+                          (151,2,0,'2026-01-01 02:00',1),(153,2,192,'2026-01-01 02:00',1);
+                    """)
+                first = start + pd.Timedelta(hours=1)
+                second = start + pd.Timedelta(hours=2)
+                with patch.object(OpcWarehouse, "_read", autospec=True, side_effect=OpcWarehouse._read) as read, \
+                     patch.object(OpcWarehouse, "latest_hour", side_effect=AssertionError("extra probe")):
+                    self.assertTrue(sync_once(store, options, first, stop))
+                    self.assertEqual(read.call_count, 1)
+                def results():
+                    with store.connection() as conn:
+                        return conn.execute("SELECT * FROM sensor_measurements ORDER BY sensor_id,timestamp").fetchall()
+                rows = results()
+                self.assertEqual([r["value_numeric"] for r in rows], [15, None])
+                self.assertEqual(rows[1]["value_text"], "Вкл")
+                self.assertTrue(sync_once(store, replace(options, group_read=False), first, stop))
+                self.assertEqual(results(), rows)
+                self.assertFalse(sync_once(store, options, second, stop))
+                with store.connection() as conn:
+                    marks = conn.execute("SELECT boiler_id,through_at FROM warehouse_sync_checkpoints").fetchall()
+                    self.assertEqual({r["boiler_id"]: r["through_at"] for r in marks}, dict(zip(ids, [second, first])))
+                    conn.execute("INSERT INTO value_opc VALUES (151,2,192,'2026-01-01 02:00',1)")
+                self.assertIn(second, options.group_pause.values())
+                options.group_pause.clear()
+                with patch.object(OpcWarehouse, "_stage", side_effect=psycopg.errors.QueryCanceled()), \
+                     self.assertLogs("uvicorn.error.warehouse", level="ERROR"):
+                    self.assertTrue(sync_once(store, options, second, stop))
+                self.assertEqual(results()[-1]["value_text"], "Стоп")
+                with store.connection() as conn:
+                    conn.execute("""INSERT INTO value_opc VALUES (151,1,192,'2026-01-03',10),
+                                                                 (151,2,192,'2026-01-03',0)""")
+                end = start + pd.Timedelta(days=2)
+                with patch.object(OpcWarehouse, "_read", autospec=True, side_effect=OpcWarehouse._read) as read:
+                    self.assertTrue(sync_once(store, options, end, stop))
+                    self.assertEqual(read.call_count, 1)
+                bulk = results()
+                with store.connection() as conn:
+                    conn.execute("UPDATE warehouse_sync_checkpoints SET through_at=%s", (second,))
+                self.assertTrue(sync_once(store, replace(options, group_read=False), end, stop))
+                self.assertEqual(results(), bulk)
+                # Both seeds are older than the short grouped read. Fetch them together.
+                with store.connection() as conn:
+                    conn.execute("UPDATE warehouse_sync_checkpoints SET through_at='2026-01-03 06:00Z'")
+                    conn.execute("""INSERT INTO value_opc VALUES (151,1,192,'2026-01-03 07:00',99),
+                                                                 (151,2,192,'2026-01-03 07:00',1)""")
+                late = end + pd.Timedelta(hours=7)
+                with patch.object(OpcWarehouse, "_read", autospec=True, side_effect=OpcWarehouse._read) as read:
+                    self.assertTrue(sync_once(store, options, late, stop))
+                    self.assertEqual(read.call_count, 2)
+                recovered = [r for r in results() if r["timestamp"] == late]
+                self.assertEqual(recovered[0]["value_numeric"], 10)
+                self.assertEqual(recovered[1]["value_text"], "Стоп")
             finally:
                 store.close()
                 admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))

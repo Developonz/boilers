@@ -138,18 +138,23 @@ class RegressorService:
     def history_window(self, start, end, version):
         """Read one bounded block without pinning the unbounded telemetry cache."""
         path = self.hourly_path
-        _, limits = telemetry_moment(path)
-        start = max(pd.Timestamp(start), pd.Timestamp(limits["start"]))
-        end = min(pd.Timestamp(end), pd.Timestamp(limits["end"]))
+        postgres = isinstance(path, PostgresTelemetry)
+        if postgres:
+            first, last = path.bounds()
+        else:
+            _, limits = telemetry_moment(path)
+            first, last = pd.Timestamp(limits["start"]), pd.Timestamp(limits["end"])
+        start = first if start is None else max(pd.Timestamp(start), first)
+        end = min(pd.Timestamp(end), last)
         if self._data is not None and self._data_key == version:
             frame, numeric, text = self._data
             return frame.loc[start:end], numeric, text
-        frame, numeric, text = self._read_data(path, start=start, end=end)
+        frame, numeric, text = self._read_data(path, start=start, end=end, source_version=version)
         index = pd.date_range(start, end, freq="h", name=TIME_COL).as_unit("ns")
         frame = frame.reindex(index)
         for c in text:
             frame[c] = frame[c].astype(object).where(frame[c].notna(), None)
-        if file_version(path) != version:
+        if not postgres and file_version(path) != version:
             raise DataUnavailable("Телеметрия обновилась во время чтения. Повторите запрос.")
         return frame, numeric, text
 

@@ -220,6 +220,26 @@ class DashboardUpdatesTests(unittest.TestCase):
                 service.lookup(*args, "2025-01-04")["operatingStateSource"], "telemetry"
             )
 
+    def test_snapshot_age_at_selected_hour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "repairs.csv"
+            five = {"Оборудование": "КА-5", "Состояние": "ХР"}
+            write_snapshots(path, [
+                ("2025-01-01", five),
+                ("2025-01-02 02:00", {**five, "Оборудование": "КА-6"}),
+                ("2025-01-03", five),
+            ])
+            repairs = RepairSnapshots(tmp, path, shift_hours=5)
+            args = ({"name": "Н-ИТЭЦ"}, {"name": "КА-5"})
+            self.assertEqual(repairs.lookup(*args, "2025-01-01 21:00Z")["operatingState"], "cold_reserve")
+            old = repairs.lookup(*args, "2025-01-02 06:00")
+            self.assertEqual(old["operatingStateSource"], "telemetry")
+            self.assertIn("01.01.2025 05:00", old["operatingStateWarning"])
+            self.assertIn("Более свежих", old["operatingStateWarning"])
+            partial = repairs.lookup(*args, "2025-01-02 08:00")
+            self.assertIn("02.01.2025 07:00", partial["operatingStateWarning"])
+            self.assertIn("котёл не распознан", partial["operatingStateWarning"])
+
     def test_latest_repair_and_future_creation(self):
         service = RepairSnapshots(".", shift_hours=0)
         repairs = [

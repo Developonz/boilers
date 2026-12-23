@@ -25,7 +25,7 @@ from ml_service.risk.artifacts import load_classifier
 from ml_service.risk.classifier import unavailable
 from ml_service.risk.preparation import classifier_source
 from shared.storage.database import DatabaseUnavailable
-from shared.storage.history_batch import BatchChanged, save_history_block
+from shared.storage.history_batch import save_history_block
 from shared.storage.keys import digest
 from shared.telemetry.access import file_version, read_json
 from shared.telemetry.mechanism_states import current_state_checks, state_value
@@ -254,7 +254,7 @@ class HistoricalBatch:
                     except HistoricalModelUnavailable:
                         pass
                 if lm is not None and service.history_h is None:
-                    frame, _, _ = service.data()
+                    frame, _, _ = service.history_window(None, times[-1], version)
                 else:
                     warm = service.window_h if lm is None else max(
                         service.window_h, service.history_h, int(lm.cfg.get('smooth_steps', 6)), 168)
@@ -262,8 +262,7 @@ class HistoricalBatch:
                     frame, _, _ = service.history_window(left, times[-1], version)
                 rows.extend(self._rows(boiler, times, package == 'paused', lm, frame, catalog, repairs,
                                        risks, risk_error if package != 'paused' else None))
-        if file_version(source) != version:
-            raise BatchChanged('Телеметрия изменилась во время пакетного расчёта')
+        # The database checks the revision and the queue claim atomically at publication.
         return save_history_block(self.store, boiler.key, source.boiler_id, token, version, rows)
 
     def _rows(self, boiler, hours, paused, lm, frame, catalog, repairs, risks, risk_error):

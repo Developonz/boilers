@@ -3,6 +3,7 @@
 from psycopg.types.json import Jsonb
 
 from .keys import digest, lock_number
+from .telemetry_versions import unchanged_through
 
 
 class BatchChanged(RuntimeError):
@@ -17,17 +18,19 @@ def _copy(conn, statement, rows):
 
 def save_history_block(store, scope, boiler_id, token, source_version, rows):
     stamp = lambda at: store.timestamp(at)
+    expected = {stamp(row["at"]) for row in rows}
+    if not expected:
+        raise BatchChanged("Пустая партия расчётов")
     with store.connection() as conn:
-        revision = conn.execute("SELECT revision FROM telemetry_revisions WHERE boiler_id=%s FOR SHARE",
-                                (boiler_id,)).fetchone()
-        if not revision or revision['revision'] != source_version[1]:
-            raise BatchChanged("Телеметрия изменилась во время пакетного расчёта")
+        # Hold the revision lock through both result publication and queue completion.
+        if not unchanged_through(conn, boiler_id, source_version[1], max(expected), lock=True):
+            raise BatchChanged("Изменились входные данные пакетного расчёта")
         claimed = {r['timestamp'] for r in conn.execute(
             """SELECT timestamp FROM hourly_backfill
                WHERE boiler_id=%s AND claim_token=%s AND status='running' FOR UPDATE""",
             (boiler_id, token),
         )}
-        if claimed != {stamp(row['at']) for row in rows}:
+        if claimed != expected:
             raise BatchChanged("Партия потеряла право записи в очередь")
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_number(digest(['registry', scope])),))
         versions = {}

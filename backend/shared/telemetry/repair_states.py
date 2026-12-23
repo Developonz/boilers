@@ -164,6 +164,8 @@ class RepairSnapshots:
         names=[unit.get('repairUnit'),unit.get('name'),unit.get('id')]
         keys={_unit(name) for name in names if name}-{None}
         found=[];at=pd.Timestamp(at)
+        if at.tzinfo is not None:
+            at = at.tz_convert(self.timezone).tz_localize(None)
         for station in matched:
             for key in keys:
                 data=self._records.get((station,key))
@@ -175,7 +177,19 @@ class RepairSnapshots:
             return result
         snapshot,equipment=max(found,key=lambda row:row[0])
         if at-snapshot>pd.Timedelta(hours=self.max_age_hours):
-            result['operatingStateWarning']='Снимок заявок устарел для выбранной даты';return result
+            latest = snapshot
+            for (station, _), (times, _) in self._records.items():
+                if station in matched:
+                    index = bisect.bisect_right(times, at) - 1
+                    if index >= 0:
+                        latest = max(latest, times[index])
+            detail = (f" В снимке станции от {latest:%d.%m.%Y %H:%M} котёл не распознан."
+                      if latest > snapshot else " Более свежих снимков станции на этот час нет.")
+            result["operatingStateWarning"] = (
+                f"На {at:%d.%m.%Y %H:%M} снимок заявок котла от {snapshot:%d.%m.%Y %H:%M} "
+                f"устарел (лимит {self.max_age_hours:g} ч)." + detail + " Источник режима — телеметрия."
+            )
+            return result
         label=operating_label(equipment,at,self.timestamp)
         if label:
             result.update(label,operatingStateAsOf=snapshot.isoformat(),

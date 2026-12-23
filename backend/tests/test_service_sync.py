@@ -69,6 +69,46 @@ class WarehouseTests(unittest.TestCase):
         self.assertEqual(status["state"], "current")
         self.assertEqual(status["completed"], status["target"])
 
+    def test_stalled_source_waits_without_rereading_finished_boilers(self):
+        target = pd.Timestamp("2026-01-01 10:00Z")
+        settings, store, stop = MagicMock(), MagicMock(), MagicMock()
+        settings.connection, settings.timezone = {}, "UTC"
+        settings.repair_gaps = False
+        settings.through.side_effect = [target] * 4 + [target + wh.HOUR]
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 5
+        sensors = {n: [{"boiler_id": n, "boiler_name": f"КА-{n}", "kod_itemopc": str(n)}] for n in (1, 2)}
+        status = {}
+        with (
+            patch.object(wh, "warehouse_sensors", return_value=sensors) as catalog,
+            patch.object(wh, "sync_position", return_value=(target - 2 * wh.HOUR, target, True)),
+            patch.object(wh.psycopg, "connect"),
+            patch.object(wh, "OpcWarehouse") as factory,
+            patch.object(wh, "sync_boiler", return_value=None) as batch,
+            patch.object(wh, "monotonic", side_effect=lambda: [0, 60, 240, 300, 360][stop.wait.call_count]),
+        ):
+            src = factory.return_value
+            src.scoped = False
+            src.inventory.return_value = {"1": "КА-1", "2": "КА-2"}
+            src.latest_hour.side_effect = [target, None, None, target + wh.HOUR, None]
+            batch.side_effect = [None, (target, target + wh.HOUR, 1)]
+            wh.warehouse_loop(store, settings, stop, status)
+        self.assertEqual(catalog.call_count, 3)
+        self.assertEqual([c.args[0] for c in src.latest_hour.call_args_list], [["1"], ["2"], ["2"], ["1"], ["2"]])
+        self.assertEqual([c.args[3] for c in batch.call_args_list], [1, 1])
+        self.assertEqual(status["finished_boilers"], [1])
+        self.assertEqual(status["waiting_boilers"], [2])
+        self.assertEqual(status["state"], "pending")
+
+    def test_other_boiler_keeps_loading_while_one_is_stalled(self):
+        target = pd.Timestamp("2026-01-01 10:00Z")
+        schedule = wh.PollSchedule(boilers={1, 2})
+        with patch.object(wh, "monotonic", return_value=100):
+            schedule.defer(1, target - wh.HOUR)
+            self.assertTrue(schedule.ready({}, target))
+            self.assertFalse(schedule.ready({2: target}, target))
+        with patch.object(wh, "monotonic", return_value=400):
+            self.assertTrue(schedule.ready({2: target}, target))
+
     def test_incomplete_batch_or_late_source_is_not_success(self):
         target = pd.Timestamp("2026-01-01T10:00:00Z")
         store, settings = MagicMock(), MagicMock()
