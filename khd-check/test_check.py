@@ -58,12 +58,14 @@ class TestCheck(TestCase):
         os.environ["KHD_DISCRETE_TABLE"] = "diskret_status"
         self.db.execute.side_effect = [
             schema("kod_itemopc", "kod_diskret"),
-            schema("kod_itemopc", "timestamp", "currstatus", "currvalue"),
+            schema("kod_itemopc", "timestamp", "currstatus", "currvalue", "curr_text"),
             schema("kod_diskret", "status_val", "description", "source_system_id"),
         ]
         os.environ["KHD_SOURCE_SYSTEM_ID_3_4"] = "17"
         statement = check.query(self.db, 4)[0].as_string()
         self.assertIn("diskret_status", statement)
+        self.assertIn("COALESCE", statement)
+        self.assertIn("curr_text", statement)
         self.assertIn("source_system_id", statement)
         self.assertIn("'17'", statement)
 

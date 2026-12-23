@@ -103,7 +103,7 @@ class ObservationWorker:
                     .unique()
                 )
                 now = pd.Timestamp.now(self.store.settings.timezone).tz_localize(None).floor("h")
-                hours = hours[hours < now]
+                hours = hours[hours <= now]
                 if not len(hours):
                     continue
                 due = self.store.due_hours(boiler.key, hours, self.batch)
@@ -164,6 +164,8 @@ class ObservationWorker:
             return True
         cutoff = dashboard_start()
         now = pd.Timestamp.now(self.store.settings.timezone).tz_localize(None).floor("h")
+        # telemetry_hours marks the end of a closed interval. due() uses an exclusive bound.
+        until = now + pd.Timedelta(hours=1)
         scheduled = []
         with self._focus_lock:
             focus = self._history_focus
@@ -172,7 +174,7 @@ class ObservationWorker:
             boiler, anchor = focus
             boiler_id = boiler.service.hourly_path.boiler_id
             try:
-                due = self.backlog.due(boiler_id, cutoff, now, self.recipe(boiler), min(self.batch, 48), through=anchor)
+                due = self.backlog.due(boiler_id, cutoff, until, self.recipe(boiler), min(self.batch, 48), through=anchor)
                 if due:
                     scheduled.append((boiler_id, boiler, due))
                     focused = True
@@ -187,7 +189,7 @@ class ObservationWorker:
                 continue
             boiler_id = boiler.service.hourly_path.boiler_id
             try:
-                due = self.backlog.due(boiler_id, cutoff, now, self.recipe(boiler), self.batch)
+                due = self.backlog.due(boiler_id, cutoff, until, self.recipe(boiler), self.batch)
                 if due:
                     scheduled.append((boiler_id, boiler, due))
             except DatabaseUnavailable:

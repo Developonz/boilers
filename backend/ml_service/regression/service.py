@@ -34,7 +34,6 @@ from .types import (
     FROZEN_MIN_H,
     M_PRESTOP,
     M_RUN,
-    M_START,
     M_STOP,
     SPIKE_K,
     TIME_COL,
@@ -45,6 +44,7 @@ from .types import (
     SensorEval,
     _finite,
     health_from_ratio,
+    no_estimate_reason,
 )
 
 
@@ -500,12 +500,11 @@ class RegressorService:
             errors_smooth = errors.rolling(f"{int(cfg.get('smooth_steps', 6))}h", min_periods=1).mean()
 
         scored_now = errors is not None and at in errors.index
-        if mode_now == M_STOP:
-            not_scored = "котёл стоит"
-        elif mode_now == M_START:
-            not_scored = f"пуск котла (первые {cfg.get('startup_steps', '')} ч после включения)"
-        elif not scored_now or ratio_now is None:
-            not_scored = "недостаточно данных, незнакомый режим или прогрев расчёта"
+        if ratio_now is None:
+            hour = hourly[vname].loc[at] if at in hourly.index else {}
+            not_scored = no_estimate_reason(mode_now, lm, hist.loc[at], hour, r.missing)
+        elif not scored_now:
+            not_scored = "нет поканальных отклонений за этот час"
         else:
             not_scored = ""
 

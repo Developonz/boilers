@@ -27,6 +27,9 @@ export function BoilerStatus({ openParameter, overview, summary }) {
             : "Нет оценки"}
           {isNum(summary?.healthScore) && <small> / 100</small>}
         </strong>
+        {!isNum(summary?.healthScore) && (summary?.healthTrend || overview?.dataError) && (
+          <small>{summary?.healthTrend || overview.dataError}</small>
+        )}
         <span className="health-meter">
           <i
             style={{
@@ -48,7 +51,7 @@ export function BoilerStatus({ openParameter, overview, summary }) {
           onClick={() => openParameter(summary?.worst?.name)}
         >
           <strong className="worst-sensor-name" title={summary?.worst?.name}>
-            {summary?.worst?.name || "Нет оценки"}
+            {summary?.worst?.name || "Нет оценённых параметров"}
           </strong>
         </button>
       </div>

@@ -137,7 +137,12 @@ class TestDiscreteSources(TestCase):
                 self.request(source, *numbers)
         self.cursor.execute.assert_not_called()
 
-    def test_no_dictionary(self):
+    def test_empty_source_dictionary(self):
+        source = self.source(text=True)
+        with self.assertRaisesRegex(ValueError, "source_system_id=15"):
+            source.channel_labels(["42"], "15")
+
+    def test_no_dictionary_join(self):
         for source in [self.source(table=""), self.source(text=True)]:
             self.assertNotIn("LEFT JOIN", source.measurements.as_string())
 
@@ -153,6 +158,7 @@ class TestDiscreteSources(TestCase):
                 self.assertEqual(params[:2], ("15", ["42"]))
                 self.assertEqual(query.as_string().count("%s"), len(params))
             self.assertIn('WHERE "source_system_id"=%s', source.codes.as_string())
+            self.db.execute.return_value.__iter__.return_value = [(77, 1, "Вкл")]
             query, params = self.request(source, 1)
             for statement in (query, source.probe.as_string(), source.last_available.as_string()):
                 self.assertIn('v."SourceSystemId"=%s', statement)

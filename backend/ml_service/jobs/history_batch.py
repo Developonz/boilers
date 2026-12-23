@@ -16,10 +16,10 @@ from ml_service.regression.service import regressor_settings
 from ml_service.regression.types import (
     M_PRESTOP,
     M_RUN,
-    M_START,
     M_STOP,
     HistoricalModelUnavailable,
     health_from_ratio,
+    no_estimate_reason,
 )
 from ml_service.risk.artifacts import load_classifier
 from ml_service.risk.classifier import unavailable
@@ -327,7 +327,7 @@ class HistoricalBatch:
             reason = None if evaluated else (
                 'Оценка не выполняется: ' + repair['operatingStateLabel'] if paused else
                 'Нет доступной исторической модели' if lm is None else
-                'котёл стоит' if mode == M_STOP else 'пуск котла' if mode == M_START else 'недостаточно данных')
+                no_estimate_reason(mode, lm, frame.loc[at], hour, result.missing))
             state = self.state_of(SimpleNamespace(mode_now=mode, lm=SimpleNamespace(cfg=config), ratio_now=ratio,
                                     not_scored_reason=reason, alarm_now=bool(alarm), health_now=health))
             detector = dict(kind='regressor', artifact=artifact, method=config.get('method') or config.get('title') or

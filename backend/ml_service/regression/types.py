@@ -37,6 +37,35 @@ def _finite(value: Any) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
+def no_estimate_reason(mode, lm, inputs, hour, missing=()):
+    """Explain the model output without changing its eligibility or thresholds."""
+    load = lm.cfg.get("run_col")
+    if load and pd.isna(inputs.get(load)):
+        return f"нет значения нагрузки за этот час ({load})"
+    if mode == M_STOP:
+        return "котёл стоит"
+    if mode == M_START:
+        duration = lm.cfg.get("startup_steps")
+        return f"пуск котла (первые {duration} ч после включения)" if duration else "пуск котла"
+    if mode not in (M_RUN, M_PRESTOP):
+        return "не определён рабочий режим котла"
+    reasons = []
+    coverage = _finite(hour.get("покрытие"))
+    if coverage is not None:
+        reasons.append(f"покрытие оценки {coverage:.1%}")
+    columns = [c for c in lm.checked if not c.startswith(COND_PREFIX)]
+    if columns:
+        present = sum(pd.notna(inputs.get(c)) for c in columns)
+        reasons.append(f"есть показания {present} из {len(columns)} проверяемых каналов")
+    if len(missing):
+        reasons.append(f"не найдено входов модели: {len(missing)}")
+    if pd.isna(hour.get("порог")) and "порог" in hour:
+        reasons.append("нет порога для режима")
+    if reasons:
+        return "модель не выдала оценку. " + ", ".join(reasons)
+    return "модель не выдала оценку для этого часа"
+
+
 def health_from_ratio(ratio: Optional[float], good: float, zero: float) -> Optional[int]:
     """Коэффициент технического состояния 0…100 из отношения «сглаженная ошибка / порог модели»:
     ≤ good -> 100; порог (1) -> 50; ≥ zero -> 0; между точками — линейно. Ниже 50 — модель видит аномалию."""

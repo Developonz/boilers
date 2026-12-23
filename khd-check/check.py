@@ -69,7 +69,7 @@ def query(db, boiler=None):
     text = sql.SQL("NULL::text")
     if label:
         text = sql.SQL("v.{}::text").format(label)
-    elif env("DISCRETE_TABLE"):
+    if env("DISCRETE_TABLE"):
         if boiler is None:
             raise ValueError(
                 "Для diskret_status укажите --boiler"
@@ -86,8 +86,8 @@ def query(db, boiler=None):
             field(d, "sourcesystemid"),
             sql.Literal(source_id),
         )
-        text = sql.SQL("d.{}::text").format(field(d, "description"))
-    else:
+        text = sql.SQL("COALESCE(NULLIF(btrim(d.{}::text), ''), {})").format(field(d, "description"), text)
+    elif not label:
         print(
             "Нет текстовой колонки и не задан справочник. Для состояний останутся числовые коды."
         )

@@ -152,11 +152,12 @@ export function StateCards({ states, onSelect }) {
 }
 
 export function DiagnosticsPanels({ frozen, unavailable, missing, onSelect }) {
-  const empty = [...(unavailable || []), ...(missing || [])];
+  const empty = unavailable || [];
+  const unmatched = missing || [];
   const hasFrozen = frozen && frozen.length > 0;
-  if (!hasFrozen && empty.length === 0) {
+  if (!hasFrozen && !empty.length && !unmatched.length) {
     return (
-      <EmptyState text="Каналов без изменения значения и каналов без данных нет" />
+      <EmptyState text="Проблем с каналами не обнаружено" />
     );
   }
   return (
@@ -190,17 +191,36 @@ export function DiagnosticsPanels({ frozen, unavailable, missing, onSelect }) {
       {empty.length > 0 && (
         <div className="diagnostics-card">
           <div className="diagnostics-header">
-            <span className="diagnostics-title">Каналы без данных</span>
+            <span className="diagnostics-title">Нет значений за период расчёта</span>
             <span className="diagnostics-count">{empty.length}</span>
           </div>
           <p className="diagnostics-note">
-            Значений нет — канал не опрашивается или не передан в телеметрию.
+            В расчётном окне нет ни одного пригодного почасового значения. В исходной телеметрии могут быть отдельные записи.
           </p>
           <ul className="diagnostics-list muted-list">
             {empty.map((item) => (
               <li key={item.column}>
                 <span className="static-name">{item.name}</span>
                 <span>нет данных</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {unmatched.length > 0 && (
+        <div className="diagnostics-card">
+          <div className="diagnostics-header">
+            <span className="diagnostics-title">Не найдены входы модели</span>
+            <span className="diagnostics-count">{unmatched.length}</span>
+          </div>
+          <p className="diagnostics-note">
+            Модель не нашла ожидаемый столбец. Проверьте название и привязку канала.
+          </p>
+          <ul className="diagnostics-list muted-list">
+            {unmatched.map((item) => (
+              <li key={item.column}>
+                <span className="static-name" title={item.column}>{item.name}</span>
+                <span>нет столбца</span>
               </li>
             ))}
           </ul>

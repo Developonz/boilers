@@ -12,7 +12,10 @@ from uuid import uuid4
 
 import pandas as pd
 import psycopg
+from data_service.audit_channels import audit
+from data_service.decode_states import repair
 from data_service.repair_import import sync_repairs
+from data_service.score_report import report
 from data_service.warehouse import OpcWarehouse, WarehouseSettings, sync_once
 from ml_service.jobs.monthly_inputs import RepairLabels, write_snapshot
 from ml_service.regression.artifacts import deployed_regressor, regressor_candidates
@@ -89,6 +92,80 @@ class WarehouseIntegrationTest(unittest.TestCase):
                     sync_repairs(store, options, "source")
                 with store.connection() as conn:
                     self.assertEqual(conn.execute("SELECT count(*) AS n FROM repair_snapshots").fetchone()["n"], 2)
+            finally:
+                store.close()
+                admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+
+    def test_numeric_text_is_repaired_once(self):
+        schema = "test_states_" + uuid4().hex[:16]
+        connection = {
+            "host": os.getenv("TEST_POSTGRES_HOST", "127.0.0.1"),
+            "port": int(os.environ["TEST_POSTGRES_PORT"]),
+            "dbname": os.getenv("TEST_POSTGRES_DB", "postgres"),
+            "user": os.getenv("TEST_POSTGRES_USER", "postgres"),
+            "password": os.getenv("TEST_POSTGRES_PASSWORD", ""),
+        }
+        store = PostgresStore(DatabaseSettings(enabled=True, schema=schema, timezone="UTC", **connection))
+        options = WarehouseSettings(connection, schema, "UTC", None, None, 10, 2, 24, 1, 24, "diskret_status")
+        with psycopg.connect(**connection, autocommit=True) as admin, patch.dict(
+            os.environ, KHD_SOURCE_SYSTEM_ID_1_2="151"
+        ):
+            try:
+                with store.connection() as conn:
+                    boiler = store._boiler(conn, ("station", "ka-1"))
+                    conn.execute("UPDATE boilers SET name='КА-1' WHERE id=%s", (boiler,))
+                    conn.execute("""
+                        CREATE TABLE item_opc(source_system_id int, kod_itemopc int, kod_diskret text);
+                        CREATE TABLE diskret_status(source_system_id int, kod_diskret int, status_val text, description text);
+                        CREATE TABLE value_opc(source_system_id int, kod_itemopc int, curr_status int,
+                                               time_value timestamp, curr_value float8, curr_text text);
+                        INSERT INTO item_opc VALUES (151,42,'77'),(151,43,NULL);
+                        INSERT INTO diskret_status VALUES (151,77,'1.0','Вкл'),(153,77,'1','Стоп');
+                        INSERT INTO value_opc VALUES (151,42,192,'2026-01-01 00:00',1,'1'),
+                            (151,42,192,'2026-01-01 01:00',1,NULL),
+                            (151,42,192,'2026-01-01 02:00',2,'Резерв');
+                    """)
+                    conn.execute("""INSERT INTO sensors(boiler_id,kod_itemopc,name,source_column,signal_type)
+                                    VALUES (%s,'42','МВ','МВ','categorical'),(%s,'43','Пар','Пар','numeric')""",
+                                 (boiler, boiler))
+                    conn.execute("""
+                        INSERT INTO sensor_measurements
+                        SELECT id,'2026-01-01'::timestamptz + n*interval '1 hour',NULL,v FROM sensors
+                        CROSS JOIN (VALUES (1,'1'),(2,'1.0'),(3,'Резерв'),(4,'9')) x(n,v)
+                        WHERE kod_itemopc='42';
+                        INSERT INTO sensor_measurements SELECT id,'2026-01-01',1,NULL FROM sensors WHERE kod_itemopc='43';
+                    """)
+                src = OpcWarehouse(admin, options)
+                src.inventory(["42"], "151")
+                start = pd.Timestamp("2026-01-01", tz="UTC")
+                rows = list(src._read(src.measurements, ["42"], "151", start, start + pd.Timedelta(hours=3)))
+                self.assertEqual([r[3] for r in sorted(rows)], ["Вкл", "Вкл", "Резерв"])
+                with store.connection() as conn:
+                    conn.execute("""
+                        INSERT INTO value_opc VALUES
+                            (151,43,0,'2026-01-01 00:01',7,NULL),
+                            (151,43,192,'2026-01-01 01:50',9,NULL),
+                            (153,43,192,'2026-01-01 00:00',8,NULL);
+                    """)
+                with patch("builtins.print") as log:
+                    report(store, 1, 3, "2026-01-01 03:00")
+                self.assertIn("час отсутствует в telemetry_hours", str(log.call_args_list))
+                for hour, reason in [(1, "нет качества 192"), (2, "покрытием 30 мин"),
+                                     (3, "КХД даёт 1 ч, в PostgreSQL меньше")]:
+                    with patch("builtins.print") as log:
+                        audit(store, options, 1, f"2026-01-01 0{hour}:00", 1, ["43"])
+                    self.assertIn(reason, str(log.call_args_list))
+                with patch("builtins.print") as log:
+                    audit(store, options, 1, "2026-01-01 03:00", 3, [])
+                self.assertIn("нет отметки telemetry_hours", str(log.call_args_list))
+                for apply in (False, True, True):
+                    repair(store, options, apply=apply)
+                    with store.connection() as conn:
+                        values = conn.execute("SELECT * FROM sensor_measurements ORDER BY timestamp").fetchall()
+                        self.assertEqual(values[0]["value_numeric"], 1)
+                        expected = ["Вкл", "Вкл"] if apply else ["1", "1.0"]
+                        self.assertEqual([v["value_text"] for v in values[1:]], expected + ["Резерв", "9"])
+                        self.assertEqual(conn.execute("SELECT count(*) AS n FROM telemetry_revision_changes").fetchone()["n"], int(apply))
             finally:
                 store.close()
                 admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))

@@ -55,6 +55,7 @@ export function ClassifierRisk({ data }) {
             : "Риск не выявлен"
           : label}
       </strong>
+      {!assessed && <small>{data?.reason || "Классификатор не подключён"}</small>}
     </div>
   );
 }

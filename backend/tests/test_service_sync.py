@@ -9,6 +9,8 @@ import pandas as pd
 from data_service import app as data_service
 from data_service import warehouse as wh
 from fastapi.testclient import TestClient
+from ml_service.jobs.observation_worker import ObservationWorker
+from ml_service.regression.types import M_RUN, M_STOP, no_estimate_reason
 
 
 class WarehouseTests(unittest.TestCase):
@@ -91,3 +93,50 @@ class WarehouseTests(unittest.TestCase):
                 source.return_value.latest_hour.return_value = observed
                 batch.return_value = (target - 2 * wh.HOUR, last, 1)
                 self.assertIs(wh.sync_once(store, settings, target, threading.Event()), expected)
+
+    def test_second_boiler_cannot_advance_the_first(self):
+        target = pd.Timestamp("2026-01-01T10:00:00Z")
+        store, settings = MagicMock(), MagicMock()
+        settings.connection, settings.timezone = {}, "UTC"
+        sensors = {n: [{"boiler_id": n, "boiler_name": f"КА-{n}", "kod_itemopc": str(n)}] for n in (1, 2)}
+        with (
+            patch.dict(os.environ, KHD_SOURCE_SYSTEM_ID_1_2="151"),
+            patch.object(wh, "warehouse_sensors", return_value=sensors),
+            patch.object(wh, "sync_position", return_value=(target - wh.HOUR, target - wh.HOUR, True)),
+            patch.object(wh.psycopg, "connect"),
+            patch.object(wh, "OpcWarehouse") as factory,
+            patch.object(wh, "sync_boiler", return_value=None) as batch,
+        ):
+            src = factory.return_value
+            src.scoped = True
+            src.inventory.return_value = {"1": "КА-1", "2": "КА-2"}
+            src.latest_hour.side_effect = [None, target]
+            self.assertFalse(wh.sync_once(store, settings, target, threading.Event()))
+            self.assertEqual([call.args[0] for call in src.latest_hour.call_args_list], [["1"], ["2"]])
+            self.assertEqual([call.args[3] for call in batch.call_args_list], [2])
+            src.latest_hour.reset_mock()
+            src.latest_hour.side_effect = [target]
+            settings.repair_gaps = False
+            with patch.object(wh, "sync_position", return_value=(target - wh.HOUR, target, True)):
+                self.assertTrue(wh.sync_once(store, settings, target, threading.Event(), finished={2: target}))
+            self.assertEqual([call.args[0] for call in src.latest_hour.call_args_list], [["1"]])
+
+    def test_closed_hour_is_included_without_future_hours(self):
+        store, fleet, backlog = MagicMock(), MagicMock(), MagicMock()
+        store.settings.timezone = "Asia/Irkutsk"
+        fleet.boilers = [MagicMock()]
+        backlog.due.return_value = []
+        worker = ObservationWorker(store, fleet, MagicMock(), backlog=backlog, recipe=lambda _: "v")
+        now = pd.Timestamp("2026-12-23T11:13:00+08:00")
+        with patch("ml_service.jobs.observation_worker.pd.Timestamp") as clock:
+            clock.now.return_value = now
+            worker.tick()
+        self.assertEqual(backlog.due.call_args.args[2], pd.Timestamp("2026-12-23 12:00"))
+
+    def test_no_score_explanation(self):
+        model = MagicMock(cfg={"run_col": "Пар"}, checked=["a", "b"])
+        self.assertIn("нет значения нагрузки", no_estimate_reason(M_STOP, model, {}, {}))
+        self.assertEqual(no_estimate_reason(M_STOP, model, {"Пар": 0}, {}), "котёл стоит")
+        reason = no_estimate_reason(M_RUN, model, {"Пар": 180, "a": 0}, {"покрытие": .35}, ["b"])
+        self.assertIn("35.0%", reason)
+        self.assertIn("1 из 2", reason)

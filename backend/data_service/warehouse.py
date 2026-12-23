@@ -9,6 +9,7 @@ from bisect import bisect_right
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from itertools import chain, groupby, islice
 from operator import itemgetter
 from time import monotonic
@@ -162,6 +163,19 @@ def local_order(readings, limit=100_000):
             yield code, datetime.fromisoformat(at), value, label
 
 
+def state_key(value):
+    """Normalize integer codes from PostgreSQL numbers and text such as '1.0'."""
+    if isinstance(value, str):
+        value = value.strip()
+        try:
+            number = Decimal(value)
+        except InvalidOperation:
+            return value
+        if number.is_finite():
+            return number
+    return value
+
+
 class OpcWarehouse:
     def __init__(self, connection, settings):
         self.connection = connection
@@ -187,9 +201,12 @@ class OpcWarehouse:
         if self.scoped:
             item_filter = sql.SQL("{}=%s AND ").format(item_source)
             value_filter = sql.SQL("v.{}=%s AND ").format(value_source)
-        self.use_dictionary = bool(settings.discrete_table and not text_column)
+        self.use_dictionary = bool(settings.discrete_table)
+        if not self.use_dictionary:
+            logger.warning("КХД: KHD_DISCRETE_TABLE не задан, используются только подписи value_opc")
         self.discrete_codes = {}
         self.labels = {}
+        self.unmapped = set()
         self.carry = {}
         discrete = sql.SQL("NULL")
         if self.use_dictionary:
@@ -209,6 +226,10 @@ class OpcWarehouse:
         self.probe = sql.SQL("SELECT v.{} ").format(at) + where + sql.SQL(" LIMIT 1")
         self.last_available = sql.SQL("SELECT max(v.{}) ").format(at) + where
         self.measurements = sql.SQL("SELECT v.{}, v.{}, v.{}, {} ").format(value_code, at, value, text) + where
+        self.audit = sql.SQL("""
+            SELECT v.{}, v.{}, v.{}, {}, v.{} FROM {} v
+            WHERE {}v.{}=ANY(%s) AND v.{} >= %s AND v.{} < %s
+        """).format(value_code, at, value, text, status, values, value_filter, value_code, at, at)
         self.read_window = 3 * HOUR
 
     def _labels(self, source_id):
@@ -217,12 +238,16 @@ class OpcWarehouse:
         if source_id not in self.labels:
             labels = {}
             for code, state, label in self.connection.execute(self.dictionary, (source_id,)):
-                if code is None or state is None:
+                if code is None or state is None or not label or not label.strip():
                     continue
-                key = (code, state)
+                key = (state_key(code), state_key(state))
+                label = label.strip()
                 if key in labels and labels[key] != label:
                     raise ValueError(f"КХД: источник {source_id}, конфликт подписей для {key}")
                 labels[key] = label
+            if not labels:
+                raise ValueError(f"КХД: для source_system_id={source_id} нет подписей дискретных состояний")
+            logger.info("КХД: источник %s, загружено подписей состояний %s", source_id, len(labels))
             self.labels[source_id] = labels
         return self.labels[source_id]
 
@@ -238,7 +263,7 @@ class OpcWarehouse:
         matched = {}
         duplicates = set()
         for code, name, discrete in rows:
-            self.discrete_codes[source_id, code] = discrete
+            self.discrete_codes[source_id, code] = state_key(discrete)
             if code in matched:
                 duplicates.add(code)
             matched[code] = name
@@ -270,8 +295,18 @@ class OpcWarehouse:
                     return row[0]
         return None
 
+    def channel_labels(self, codes, source_id):
+        if not self.use_dictionary:
+            return {}
+        scope = source_id if self.scoped else None
+        by_type = {}
+        for (kind, state), label in self._labels(source_id).items():
+            by_type.setdefault(kind, {})[state] = label
+        return {code: by_type[kind] for code in codes
+                if (kind := self.discrete_codes.get((scope, code))) in by_type}
+
     def _read(self, query, codes, source_id, start, end):
-        labels = self._labels(source_id)
+        labels = self.channel_labels(codes, source_id)
         scope = source_id if self.scoped else None
         params = (*self.code_params(list(codes), scope), STATUS_GOOD, start.to_pydatetime(), end.to_pydatetime())
         started = monotonic()
@@ -285,10 +320,18 @@ class OpcWarehouse:
                 elif count % 1_000_000 == 0:
                     logger.info("КХД: прочитано %d строк за %.1f с", count, monotonic() - started)
                 code = str(code)
-                if self.use_dictionary:
-                    text = labels.get((self.discrete_codes.get((scope, code)), value))
+                text = self.decode(labels.get(code), value, text)
                 yield code, at, value, text
         logger.info("КХД: источник %s, получено строк %d за %.1f с", source_id, count, monotonic() - started)
+
+    @staticmethod
+    def decode(states, value, text):
+        if text is not None:
+            text = text.strip() or None
+        if states:
+            state = value if value is not None else text
+            return states.get(state_key(state), text)
+        return text
 
     def _previous(self, start, end, codes, source_id):
         newest = {}
@@ -510,6 +553,20 @@ def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop
                 through_at=GREATEST(warehouse_sync_checkpoints.through_at,EXCLUDED.through_at),
                 updated_at=now()
             """, (boiler_id, start, end))
+        present = {row[0] for row in rows if row[1] == end}
+        if len(present) < len(sensors):
+            absent = [code for code, sensor in sensors.items() if sensor["id"] not in present]
+            logger.info("КХД: котёл %s, час %s, каналов со значениями %s/%s, первые пропуски OPC %s",
+                        boiler_id, end, len(present), len(sensors), absent[:10])
+        if source.use_dictionary:
+            examples = set()
+            for sensor_id, _, _, text in rows:
+                if text and sensor_id not in source.unmapped and isinstance(state_key(text), Decimal):
+                    examples.add((sensor_id, text))
+                    source.unmapped.add(sensor_id)
+            if examples:
+                logger.warning("КХД: котёл %s, без подписи %s датчиков (id, код): %s",
+                               boiler_id, len(examples), sorted(examples)[:5])
         rows_added += count
         logger.info("КХД: котёл %s, транзакция зафиксирована до %s, обработано значений %s", boiler_id, end, count)
         begin = end
@@ -626,6 +683,14 @@ def repair_gap(conn, source, boiler, sensors, through, settings):
     logger.info("КХД: котёл %s, догрузка пропуска, добавлено значений %s", boiler, result["inserted"])
 
 
+def source_groups(source, boilers):
+    groups = {}
+    for boiler, sensors in boilers.items():
+        scope = sensor_source(sensors) if source.scoped else None
+        groups.setdefault(scope, {})[boiler] = sensors
+    return groups
+
+
 def match_channels(source, group, scope):
     by_code = {}
     for sensors in group.values():
@@ -649,7 +714,7 @@ def match_channels(source, group, scope):
     return assigned
 
 
-def sync_once(store, settings, through, stop) -> bool:
+def sync_once(store, settings, through, stop, *, finished=None) -> bool:
     """Return True only when all matched boilers have reached the requested hour."""
     boilers = warehouse_sensors(store, settings.station)
     with store.connection() as local, psycopg.connect(**settings.connection, autocommit=True) as remote:
@@ -660,10 +725,7 @@ def sync_once(store, settings, through, stop) -> bool:
         local.commit()
         try:
             source = OpcWarehouse(remote, settings)
-            groups = {}
-            for boiler, sensors in boilers.items():
-                scope = sensor_source(sensors) if source.scoped else None
-                groups.setdefault(scope, {})[boiler] = sensors
+            groups = source_groups(source, boilers)
 
             # Check all inventories before writing. Each feed advances independently.
             plans = []
@@ -674,34 +736,30 @@ def sync_once(store, settings, through, stop) -> bool:
             caught_up = True
             errors = []
             for scope, assigned in plans:
-                if stop.is_set():
-                    return False
-                codes = [code for channels in assigned.values() for code in channels]
-                positions = {b: sync_position(local, b, store, settings) for b in assigned}
-                since = min(position[1] for position in positions.values())
-                local.commit()
-                logger.info("КХД: источник %s, проверка доступности до %s, кодов %s", scope, through, len(codes))
-                try:
-                    observed = source.latest_hour(codes, through, scope, since=since)
-                except psycopg.errors.QueryCanceled:
-                    logger.exception("КХД: отменён запрос доступности источника %s, проверяю остальные", scope)
-                    errors.extend(assigned)
-                    continue
-                if observed is None:
-                    logger.warning("КХД: источник %s, нет новых качественных измерений", scope)
-                    caught_up = False
-                    continue
-                available = utc_hour(observed, settings.timezone)
-                source_current = available >= through
-                caught_up = caught_up and source_current
                 for boiler, matching in assigned.items():
                     if stop.is_set():
                         return False
                     try:
+                        position = sync_position(local, boiler, store, settings)
+                        local.commit()
+                        if finished is not None and finished.get(boiler) == through and position[1] >= through:
+                            continue
+                        # A sample on the second boiler does not close this boiler's hour.
+                        observed = source.latest_hour(list(matching), through, scope, since=position[1])
+                        if observed is None:
+                            logger.warning("КХД: источник %s, котёл %s, нет новых качественных измерений",
+                                           scope, boiler)
+                            caught_up = False
+                            continue
+                        available = utc_hour(observed, settings.timezone)
+                        source_current = available >= through
+                        caught_up = caught_up and source_current
                         result = sync_boiler(
                             local, source, matching, boiler, min(through, available), store, settings, stop,
-                            refresh=source_current, position=positions[boiler],
+                            refresh=source_current, position=position,
                         )
+                        if finished is not None and source_current and (result[1] if result else position[1]) >= through:
+                            finished[boiler] = through
                         if result:
                             first, last, count = result
                             caught_up = caught_up and last >= through
@@ -731,12 +789,13 @@ def sync_once(store, settings, through, stop) -> bool:
 def warehouse_loop(store, settings, stop, status=None):
     status = {} if status is None else status
     completed = None
+    finished = {}
     while not stop.is_set():
         target = settings.through(pd.Timestamp.now(tz="UTC"))
         if completed != target:
             try:
                 status.update(state="running", target=target.isoformat())
-                if sync_once(store, settings, target, stop):
+                if sync_once(store, settings, target, stop, finished=finished):
                     completed = target
                     status.update(state="current", completed=target.isoformat())
                     logger.info("КХД: почасовая синхронизация завершена до %s", target)
