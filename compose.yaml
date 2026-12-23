@@ -26,6 +26,8 @@ services:
         required: false
     environment:
       <<: *postgres-client
+      KHD_REPAIRS_TABLE: ${KHD_REPAIRS_TABLE:-}
+      KHD_REPAIRS_STATION: ${KHD_REPAIRS_STATION:-}
       POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-digital_toir_predict}
       DASHBOARD_TIMEZONE: ${DASHBOARD_TIMEZONE:-Asia/Irkutsk}
       KHD_ENABLED: ${KHD_ENABLED:-false}
@@ -34,6 +36,7 @@ services:
       KHD_USER: ${KHD_USER:-}
       KHD_PASSWORD: ${KHD_PASSWORD:-}
       KHD_DB: ${KHD_DB:-dw}
+      KHD_REPAIRS_SCHEMA: ${KHD_REPAIRS_SCHEMA:-}
       KHD_SCHEMA: ${KHD_SCHEMA:-dw_gen}
       KHD_SSLMODE: ${KHD_SSLMODE:-prefer}
       KHD_TIMEZONE: ${KHD_TIMEZONE:-${DASHBOARD_TIMEZONE:-Asia/Irkutsk}}
@@ -73,6 +76,8 @@ services:
         required: false
     environment:
       <<: *postgres-client
+      KHD_REPAIRS_TABLE: ${KHD_REPAIRS_TABLE:-}
+      KHD_REPAIRS_STATION: ${KHD_REPAIRS_STATION:-}
       POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-digital_toir_predict}
       DASHBOARD_TIMEZONE: ${DASHBOARD_TIMEZONE:-Asia/Irkutsk}
       TELEMETRY_IMPORT_ENABLED: "false"

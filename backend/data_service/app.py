@@ -9,10 +9,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
-
 from shared.storage.database import DatabaseSettings, DatabaseUnavailable, PostgresStore
 from shared.telemetry.importer import TelemetryImportWorker
 from shared.telemetry.postgres_source import PostgresTelemetry
+
+from data_service.repair_import import repair_loop
 from data_service.warehouse import WarehouseSettings, warehouse_enabled, warehouse_loop
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,7 +29,9 @@ async def lifespan(app):
     app.state.warehouse = {"state": "starting" if enabled else "disabled"}
     store = PostgresStore(settings)
     stop = threading.Event()
-    thread = None
+    threads = []
+    if enabled:
+        app.state.warehouse["repairs"] = {"state": "disabled"}
     importer = None
     try:
         store.initialize()
@@ -44,17 +47,27 @@ async def lifespan(app):
                 target=warehouse_loop, args=(store, warehouse, stop, app.state.warehouse),
                 name="warehouse-import", daemon=True,
             )
-            thread.start()
+            threads.append(thread)
+            table = os.getenv("KHD_REPAIRS_TABLE", "").strip()
+            if table:
+                status = app.state.warehouse["repairs"]
+                status.update(state="starting")
+                threads.append(threading.Thread(
+                    target=repair_loop, args=(store, warehouse, table, stop, status),
+                    name="repair-import", daemon=True,
+                ))
+            for worker in threads:
+                worker.start()
         elif importer is not None:
             importer.start()
         yield
     finally:
         stop.set()
-        if thread is not None:
-            thread.join(10)
-        elif importer is not None:
+        for worker in threads:
+            worker.join(8)
+        if importer is not None:
             importer.stop()
-        if not (thread and thread.is_alive()) and not (importer and importer.thread.is_alive()):
+        if not any(worker.is_alive() for worker in threads) and not (importer and importer.thread.is_alive()):
             store.close()
 
 

@@ -6,27 +6,36 @@ from pathlib import Path
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from shared.telemetry.postgres_source import PostgresTelemetry
+from shared.telemetry.repair_states import _station, _unit, snapshot_frame
 
 from ml_service.data_tools.opc_repair_labels import label_hours, ticket_time
 from ml_service.data_tools.repair_schema import (
-    EXCLUDE_STATUS, parse_json, repair_category, repair_type, snapshot_dates, state_of,
+    EXCLUDE_STATUS,
+    parse_json,
+    repair_category,
+    repair_type,
+    snapshot_dates,
+    state_of,
 )
-from shared.telemetry.postgres_source import PostgresTelemetry
-from shared.telemetry.repair_states import _station, _unit
 
 
 class RepairLabels:
     def __init__(self, path, cutoff, shift_hours):
         self.shift = pd.Timedelta(hours=shift_hours)
-        with Path(path).open("rb") as stream:
-            first = stream.readline()
-        separator = max((b";", b",", b"\t"), key=first.count).decode("ascii")
-        try:
-            frame = pd.read_csv(path, sep=separator, encoding="utf-8-sig", dtype=str,
-                                keep_default_na=False)
-        except UnicodeDecodeError:
-            frame = pd.read_csv(path, sep=separator, encoding="cp1251", dtype=str,
-                                keep_default_na=False)
+        self.strict_station = isinstance(path, pd.DataFrame)
+        if self.strict_station:
+            frame = path.copy()
+        else:
+            with Path(path).open("rb") as stream:
+                first = stream.readline()
+            separator = max((b";", b",", b"\t"), key=first.count).decode("ascii")
+            try:
+                frame = pd.read_csv(path, sep=separator, encoding="utf-8-sig", dtype=str,
+                                    keep_default_na=False)
+            except UnicodeDecodeError:
+                frame = pd.read_csv(path, sep=separator, encoding="cp1251", dtype=str,
+                                    keep_default_na=False)
         frame.columns = [c.strip() for c in frame.columns]
         frame["_date"] = snapshot_dates(frame["Дата"])
         frame = frame.loc[frame["_date"] + self.shift < cutoff].sort_values("_date", kind="stable")
@@ -50,15 +59,23 @@ class RepairLabels:
                     key = number or json.dumps(ticket, ensure_ascii=False, sort_keys=True)
                     self.records.setdefault((station, unit), {})[key] = ticket
         if not self.coverage:
-            raise ValueError("В файле заявок нет снимков, доступных на дату обучения")
+            raise ValueError("В истории заявок нет снимков, доступных на дату обучения")
+
+    @classmethod
+    def from_store(cls, store, station, cutoff, shift_hours):
+        with store.connection() as conn:
+            frame = snapshot_frame(conn, station, (cutoff - pd.Timedelta(hours=shift_hours)).to_pydatetime())
+        if frame.empty:
+            raise ValueError("В PostgreSQL нет снимков заявок до даты обучения")
+        return cls(frame, cutoff, shift_hours)
 
     def prepared(self, unit, station):
         key = _station(station) if self.has_station else ""
         if key not in self.coverage:
-            if len(self.coverage) == 1:
+            if len(self.coverage) == 1 and not self.strict_station:
                 key = next(iter(self.coverage))
             else:
-                raise ValueError(f"В файле заявок нет станции {station}")
+                raise ValueError(f"В истории заявок нет станции {station}")
         dates = self.coverage[key]
         coverage = (dates[0].normalize() + self.shift,
                     dates[1].normalize() + self.shift + pd.Timedelta(days=1))

@@ -21,7 +21,7 @@ export default function OperatingState({ data, iconOnly = false }) {
   const mode = modes[data?.operatingState] || "unknown";
   const source =
     data?.operatingStateSource === "repairs"
-      ? "По файлу заявок"
+      ? (data?.repairOrigin === "warehouse" ? "По заявкам из КХД" : "По файлу заявок")
       : "По телеметрии";
   return (
     <span

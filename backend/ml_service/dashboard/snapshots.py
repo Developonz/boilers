@@ -261,7 +261,7 @@ class SnapshotService:
             operating_revision=lambda: (
                 file_version(self.presenter.repairs.path)
                 if self.presenter.repairs.path and self.presenter.repairs.path.exists()
-                else None,
+                else getattr(self.presenter.repairs, "version", None),
                 self.presenter.repairs.shift_hours,
                 self.presenter.repairs.max_age_hours,
                 self.presenter.repairs.timezone,

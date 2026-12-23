@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
@@ -93,13 +94,17 @@ class DashboardRuntime:
             settings.service_defaults,
             store=store,
         )
+        station = os.getenv("KHD_REPAIRS_STATION", "").strip() if os.getenv("KHD_REPAIRS_TABLE", "").strip() else ""
+        if os.getenv("KHD_REPAIRS_TABLE", "").strip() and not station:
+            raise ValueError("Укажите KHD_REPAIRS_STATION при загрузке заявок из КХД")
         repairs = RepairSnapshots(
             base_dir,
-            settings.repair_file,
+            "" if station else settings.repair_file,
+            store=store if station else None, station=station,
             shift_hours=settings.repair_shift,
             max_age_hours=settings.repair_max_age,
             timezone=settings.timezone,
-            allow_single_station=len(fleet.stations()) == 1,
+            allow_single_station=not station and len(fleet.stations()) == 1,
         )
         persistence = DashboardPersistence(
             store, None if settings.database_catalog else SensorIds(settings.mapping_path)

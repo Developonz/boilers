@@ -154,8 +154,12 @@ def train_month(store, plan, work, cutoff):
     config = dict(plan["training"])
     for key in ("sensor_file", "sensor_rules"):
         config[key] = str(app_path(config[key]))
-    labels = RepairLabels(app_path(plan["repairs"]), cutoff,
-                          float(plan.get("repairs_shift_hours", os.getenv("REPAIRS_SHIFT_H", "5"))))
+    if os.getenv("KHD_REPAIRS_TABLE", "").strip():
+        labels = RepairLabels.from_store(store, os.environ["KHD_REPAIRS_STATION"].strip(), cutoff,
+                                         float(os.getenv("REPAIRS_SHIFT_H", "5")))
+    else:
+        labels = RepairLabels(app_path(plan["repairs"]), cutoff,
+                              float(plan.get("repairs_shift_hours", os.getenv("REPAIRS_SHIFT_H", "5"))))
     paths = {}
     for unit, boiler in boilers.items():
         path = work / "inputs" / unit / "hourly.parquet"

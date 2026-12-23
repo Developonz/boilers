@@ -6,6 +6,7 @@ import bisect
 import json
 import re
 import threading
+from time import monotonic
 from pathlib import Path
 
 import pandas as pd
@@ -57,8 +58,20 @@ def operating_label(equipment,at,parse_time):
                 latestRepairNumber=str(latest.get('Номер заявки') or '') if latest else None)
 
 
+def snapshot_frame(conn, station, cutoff=None):
+    query = """SELECT snapshot_at AS "Дата",station AS "ОбъектПУ",equipment AS "Оборудование"
+               FROM repair_snapshots WHERE station=%s"""
+    params = [station]
+    if cutoff is not None:
+        query += " AND snapshot_at < %s"
+        params.append(cutoff)
+    return pd.DataFrame(conn.execute(query + " ORDER BY snapshot_at", params).fetchall(),
+                        columns=["Дата", "ОбъектПУ", "Оборудование"])
+
+
 class RepairSnapshots:
-    def __init__(self,base_dir,path='',shift_hours=5,max_age_hours=24,timezone='Asia/Irkutsk',allow_single_station=False):
+    def __init__(self,base_dir,path='',shift_hours=5,max_age_hours=24,timezone='Asia/Irkutsk',allow_single_station=False,store=None,station=""):
+        self.store=store;self.station=station;self._next_check=0
         self.path=Path(path) if path else None
         if self.path and not self.path.is_absolute():self.path=Path(base_dir)/self.path
         self.shift_hours=float(shift_hours);self.max_age_hours=float(max_age_hours)
@@ -81,6 +94,18 @@ class RepairSnapshots:
         except (ValueError,TypeError,OverflowError):return None
 
     def _reload(self):
+        if self.store is not None:
+            if monotonic() < self._next_check:
+                return
+            with self.store.connection() as conn:
+                stamp = conn.execute("SELECT max(updated_at) AS at FROM repair_snapshots WHERE station=%s",
+                                     (self.station,)).fetchone()["at"]
+                version = ("postgres", self.station, str(stamp))
+                if self.version != version:
+                    frame = snapshot_frame(conn, self.station)
+                    self._index(frame, version)
+            self._next_check = monotonic() + 30
+            return
         if self.path is None:self.version=('disabled',);return
         try:
             stat=self.path.stat();version=(str(self.path),stat.st_mtime_ns,stat.st_size)
@@ -98,6 +123,13 @@ class RepairSnapshots:
             frame=pd.read_csv(StringIO(text),sep=separator,dtype=str,keep_default_na=False)
             frame.columns=[c.strip().strip('"').lstrip('\ufeff') for c in frame]
             if not {'Дата','Оборудование'}.issubset(frame):raise ValueError('Нужны столбцы Дата и Оборудование (JSON), как в opc_to_wide')
+            self._index(frame, version)
+        except Exception as exc:
+            self._records={};self._error='Не удалось прочитать заявки: '+str(exc)
+
+    def _index(self, frame, version):
+        self.version=version;self._records={};self._stations=set();self._error=None
+        try:
             invalid=0
             for row in frame.to_dict('records'):
                 date=self.timestamp(row['Дата'])
@@ -116,14 +148,14 @@ class RepairSnapshots:
                     if unit:self._records.setdefault((station,unit),[]).append((date,equipment))
             for key,records in self._records.items():
                 records.sort(key=lambda item:item[0]);self._records[key]=([r[0] for r in records],records)
-            if invalid:self._error=f'В файле заявок пропущено некорректных строк: {invalid}'
-            if not self._records:raise ValueError('В файле нет распознанных снимков котлов')
+            if invalid:self._error=f'В заявках пропущено некорректных строк: {invalid}'
+            if not self._records:raise ValueError('Нет распознанных снимков котлов')
         except Exception as exc:
             self._records={};self._error='Не удалось прочитать заявки: '+str(exc)
 
     def _lookup(self, tpp, unit, at):
         result=dict(operatingStateWarning=self._error,operatingStateSource='telemetry')
-        if self.path is None:return result
+        if self.path is None and self.store is None:return result
         stations={_station(tpp.get('id')),_station(tpp.get('name'))}
         if unit.get('repairStation'):stations={_station(unit['repairStation'])}
         matched=stations&self._stations
@@ -146,7 +178,8 @@ class RepairSnapshots:
             result['operatingStateWarning']='Снимок заявок устарел для выбранной даты';return result
         label=operating_label(equipment,at,self.timestamp)
         if label:
-            result.update(label,operatingStateAsOf=snapshot.isoformat())
+            result.update(label,operatingStateAsOf=snapshot.isoformat(),
+                          repairOrigin="warehouse" if self.store is not None else "file")
         else:result['operatingStateWarning']='В снимке нет кода состояния оборудования'
         return result
 

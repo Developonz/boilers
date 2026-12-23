@@ -12,12 +12,14 @@ from uuid import uuid4
 
 import pandas as pd
 import psycopg
+from data_service.repair_import import sync_repairs
 from data_service.warehouse import OpcWarehouse, WarehouseSettings, sync_once
 from ml_service.jobs.monthly_inputs import RepairLabels, write_snapshot
 from ml_service.regression.artifacts import deployed_regressor, regressor_candidates
 from psycopg import sql
 from shared.model_packages.scheduled import release_key, write_index
 from shared.storage.database import DatabaseSettings, PostgresStore
+from shared.telemetry.repair_states import RepairSnapshots
 
 
 class ScheduledDeploymentTest(unittest.TestCase):
@@ -44,6 +46,53 @@ class ScheduledDeploymentTest(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv("TEST_POSTGRES_PORT"), "TEST_POSTGRES_PORT required")
 class WarehouseIntegrationTest(unittest.TestCase):
+    def test_snapshot_import_and_consumers(self):
+        schema = "test_repairs_" + uuid4().hex[:16]
+        connection = {
+            "host": os.getenv("TEST_POSTGRES_HOST", "127.0.0.1"),
+            "port": int(os.environ["TEST_POSTGRES_PORT"]),
+            "dbname": os.getenv("TEST_POSTGRES_DB", "postgres"),
+            "user": os.getenv("TEST_POSTGRES_USER", "postgres"),
+            "password": os.getenv("TEST_POSTGRES_PASSWORD", ""),
+        }
+        store = PostgresStore(DatabaseSettings(enabled=True, schema=schema, timezone="UTC", **connection))
+        options = WarehouseSettings(connection, schema, "UTC", None, None, 10, 2, 24, 1, 24, "")
+        with psycopg.connect(**connection, autocommit=True) as admin, patch.dict(
+            os.environ, {"KHD_REPAIRS_STATION": "НИТЭЦ"}, clear=True
+        ):
+            try:
+                with store.connection() as conn:
+                    conn.execute('''CREATE TABLE source (дата timestamp, "ОбъектПУ" text, "Оборудование" jsonb,
+                                    тип_оборудования text, "ТипОбъекта" text)''')
+                    conn.execute("""INSERT INTO source VALUES
+                        ('2026-01-01','НИТЭЦ','[]','Турбины','ТЭЦ'),
+                        ('2026-01-01','НИТЭЦ','[]','Котлы, корпуса','ГЭС'),
+                        ('2026-01-01','Другая','[]','Котлы, корпуса','ТЭЦ')""")
+                    for day, state in [(1, "ХР"), (2, "Вкл")]:
+                        data = [{"Оборудование": "КА-5", "Состояние": state, "Ремонты": [{"Номер заявки": str(day)}]}]
+                        kind = "Котлу, корпуса" if day == 1 else "Котлы, корпуса"
+                        conn.execute("INSERT INTO source VALUES (%s,%s,%s,%s,'ТЭЦ')",
+                                     (f"2026-01-0{day}", "НИТЭЦ", json.dumps(data), kind))
+                self.assertEqual(sync_repairs(store, options, "source")["changed"], 2)
+                self.assertEqual(sync_repairs(store, options, "source")["changed"], 0)
+                lookup = RepairSnapshots(".", store=store, station="НИТЭЦ", shift_hours=5)
+                at = pd.Timestamp("2026-01-02 04:00")
+                station, boiler = {"name": "Н-ИТЭЦ"}, {"name": "КА-5"}
+                self.assertEqual(lookup.lookup(station, boiler, at)["operatingState"], "cold_reserve")
+                self.assertEqual(lookup.lookup({}, boiler, at)["operatingStateSource"], "telemetry")
+                self.assertEqual(lookup.lookup(station, boiler, at + pd.Timedelta(days=2))["operatingStateSource"], "telemetry")
+                labels = RepairLabels.from_store(store, "НИТЭЦ", at, 5)
+                self.assertEqual(list(labels.records[("нитэц", "К-5")]), ["1"])
+                with store.connection() as conn:
+                    conn.execute("""UPDATE source SET "Оборудование"='[]'""")
+                with self.assertRaises(ValueError):
+                    sync_repairs(store, options, "source")
+                with store.connection() as conn:
+                    self.assertEqual(conn.execute("SELECT count(*) AS n FROM repair_snapshots").fetchone()["n"], 2)
+            finally:
+                store.close()
+                admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+
     def test_local_dictionary_isolated_by_source(self):
         options = WarehouseSettings(
             connection={}, schema="pg_temp", timezone="UTC", station=None, start=None, lag=10,
