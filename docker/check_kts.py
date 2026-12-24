@@ -12,15 +12,16 @@ import pandas as pd
 @contextmanager
 def trace_scale(core):
     """Observe the last scored row in this diagnostic process, including robust reweighting."""
-    trace = {}
-    model = getattr(core, "state", {}).get("model")
+    model = (getattr(core, "state", None) or {}).get("model")
     kernel = getattr(model, "kernel", None)
+    trace = {"model": type(model).__name__, "kernel": type(kernel).__name__,
+             "spread": getattr(kernel, "spread_mode", "не указан")}
     if (getattr(kernel, "spread_mode", None) != "local"
             or not hasattr(kernel, "_spread") or not hasattr(kernel, "_estimate")):
         yield trace
         return
     estimate, spread = kernel._estimate, kernel._spread
-    trace.update(mode=kernel.mode, minimum=getattr(kernel, "spread_min_effective", 5.0))
+    trace.update(mode=getattr(kernel, "mode", "?"), minimum=getattr(kernel, "spread_min_effective", 5.0))
 
     def measured(mean, second, den, squared_weights):
         result = spread(mean, second, den, squared_weights)
@@ -46,15 +47,23 @@ def trace_scale(core):
         yield trace
 
 
-def scale_report(hour, trace):
+def scale_report(hour, trace, has_prediction):
+    print(f"  Модель {trace['model']} | ядро {trace['kernel']} | разброс {trace['spread']}")
     fields = [f"{key}={value}" for key, value in hour.items() if str(key).startswith("aakr_")]
-    if fields:
-        print("  " + " | ".join(fields))
+    print("  " + (" | ".join(fields) if fields else "В результате нет полей aakr_"))
+    if not has_prediction:
+        print("  За выбранный час нет ожиданий для проверки весов")
+        return
+    if trace["spread"] == "statistical":
+        print("  Статистический разброс не требует локальных аналогов")
+        return
     if "effective" not in trace:
+        print("  Веса не получены. Экспорт не предоставил совместимый расчёт локального разброса")
         return
     values = trace["effective"]
     finite = values[np.isfinite(values)]
     if not len(finite):
+        print("  Нет конечных значений эффективного числа аналогов")
         return
     minimum = trace["minimum"]
     print(f"  ААКР {trace['mode']} | эффективные аналоги для разброса по каналам "
@@ -124,16 +133,19 @@ def diagnose(service, requested):
     hour = result.hourly[view].loc[at]
     print(f"  {view} | режим {result.mode.loc[at]} | покрытие {hour.get('покрытие')} | "
           f"отношение {hour.get('отношение')}")
+    has_prediction = False
     if result.expected is not None:
         expected = result.expected.loc[at]
         print("  " + " | ".join(f"{key} {group.count()}/{len(group)}"
                                 for key, group in expected.groupby(level=1)))
-        if expected.xs("ожидание", level=1).notna().any():
-            scale_report(hour, trace)
+        has_prediction = any(key == "ожидание" and group.notna().any()
+                             for key, group in expected.groupby(level=1))
+    scale_report(hour, trace, has_prediction)
     print("  " + inputs_report(core, at))
 
 
 def main():
+    print("check_kts.py v3 | диагностика разброса ААКР", flush=True)
     from ml_service.dashboard.fleet_registry import load_fleet
     from ml_service.dashboard.settings import BASE_DIR, DashboardSettings
     from shared.storage.database import DatabaseSettings, PostgresStore
