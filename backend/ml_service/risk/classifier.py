@@ -13,6 +13,7 @@ from shared.profiling import numerical_budget
 from shared.model_packages.runtime import package_path
 from shared.telemetry.access import file_version, parquet_columns, read_json, read_telemetry
 from shared.model_packages.scheduled import scheduled_versions
+from shared.telemetry.postgres_source import PostgresTelemetry
 
 from .artifacts import load_classifier, package_stamp
 from .preparation import classifier_source
@@ -106,7 +107,7 @@ class ClassifierService:
             return versions
         return [row for row in versions if int(row[2]["options"]["horizon_hours"]) == self.required_horizon]
 
-    def _raw(self, config, unit, data_key):
+    def _raw(self, config, unit, data_key, *, through=None):
         spec = config["units"][unit]
         aliases = {**spec["aliases"], **self.settings.get("aliases", {})}
         names = parquet_columns(self.path)
@@ -116,9 +117,12 @@ class ClassifierService:
             for c in names
             if c == "TimeValue" or aliases.get(str(c).strip(), str(c).strip()) in required
         ]
-        key = (*data_key, tuple(columns))
+        bounded = through is not None and isinstance(self.path, PostgresTelemetry)
+        key = (*data_key, tuple(columns), through if bounded else None)
         if key != self._data_key:
-            self._data = read_telemetry(self.path, columns=columns)
+            # Historical batches validate this prefix under the revision lock when saving.
+            self._data = (self.path.read(columns, end=through) if bounded
+                          else read_telemetry(self.path, columns=columns))
             self._data_key = key
         return self._data
 

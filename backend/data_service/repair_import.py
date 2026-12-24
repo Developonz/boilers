@@ -78,10 +78,14 @@ def repair_loop(store, settings, table, stop, status):
         try:
             result = sync_repairs(store, settings, table)
             if result is not None:
+                status.pop("error", None)
                 status.update(state="loaded", **result)
                 logger.info("КХД: заявки, последний снимок %s, обновлено %s", result["latest"], result["changed"])
+            else:
+                status.update(state="locked")
+                logger.info("КХД: заявки загружаются другим процессом")
             stop.wait(3600 if result else 60)
-        except Exception:
-            status.update(state="retrying")
+        except Exception as exc:
+            status.update(state="retrying", error=type(exc).__name__)
             logger.exception("КХД: ошибка загрузки заявок, повтор через 5 минут")
             stop.wait(300)

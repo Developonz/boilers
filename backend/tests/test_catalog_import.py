@@ -742,6 +742,70 @@ class CatalogImportTest(unittest.TestCase):
             with patch("shared.telemetry.importer.import_boiler", side_effect=AssertionError("already imported")):
                 import_sources(self.owner, args)
 
+    def test_regressor_and_classifier_read_only_the_requested_prefix(self):
+        from ml_service.regression.service import RegressorService
+        from ml_service.risk.classifier import ClassifierService
+        from shared.telemetry.importer import publish_telemetry_revision
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            _, frame, boilers, _ = self.fixture(root)
+            unit = boilers[0].registry_id
+            import_boiler(self.owner, boilers[0], [])
+            source = PostgresTelemetry(self.runtime, unit, self.runtime.catalog_channels(unit))
+            end = frame.TimeValue.max()
+            version = source.version()
+            reg = RegressorService(root, "", "", "test", None, 24, .5, 3, (1, 2, 3))
+            reg.telemetry_source = source
+            head = ClassifierService(root, "", {})
+            head.path = source
+            config = {"units": {"unit": {"aliases": {}, "roles": {"Давление": "numeric"}}}}
+            read = source.read
+
+            def append_during_read(*args, **kwargs):
+                data = read(*args, **kwargs)
+                added = self.owner.timestamp(end + pd.Timedelta(hours=1))
+                with self.owner.connection() as conn:
+                    conn.execute("INSERT INTO telemetry_hours(boiler_id,timestamp) VALUES (%s,%s)", (unit, added))
+                    publish_telemetry_revision(conn, unit, added)
+                return data
+
+            with patch.object(source, "read", side_effect=append_during_read):
+                result, _, _ = reg.history_window(None, end, version)
+            self.assertEqual(result.index.max(), end)
+            self.assertEqual(head._raw(config, "unit", version, through=end).TimeValue.max(), end)
+            self.assertGreater(head._raw(config, "unit", source.version()).TimeValue.max(), end)
+
+    def test_batch_revisions_require_a_complete_unchanged_prefix(self):
+        from shared.storage.history_batch import BatchChanged, save_history_block
+        from shared.telemetry.importer import publish_telemetry_revision
+
+        with tempfile.TemporaryDirectory() as folder:
+            _, frame, boilers, _ = self.fixture(Path(folder))
+            unit = boilers[0].registry_id
+            import_boiler(self.owner, boilers[0], [])
+            source = PostgresTelemetry(self.runtime, unit, self.runtime.catalog_channels(unit))
+            end = frame.TimeValue.max()
+            initial = source.version()
+            for hours in (1, 2):
+                with self.owner.connection() as conn:
+                    publish_telemetry_revision(conn, unit, self.owner.timestamp(end + pd.Timedelta(hours=hours)))
+            self.assertTrue(source.matches_window(initial, end))
+            self.assertFalse(source.matches_window(initial, end + pd.Timedelta(hours=1)))
+            self.assertFalse(source.matches_window(initial, None))
+            for boundary in (end, end - pd.Timedelta(days=1), None):
+                before = source.version()
+                with self.owner.connection() as conn:
+                    publish_telemetry_revision(conn, unit, self.owner.timestamp(boundary) if boundary is not None else None,
+                                               catalog_changed=boundary is None)
+                self.assertFalse(source.matches_window(before, end))
+                with self.assertRaisesRegex(BatchChanged, "Изменились входные"):
+                    save_history_block(self.runtime, ("1", "К-1"), unit, uuid4(), before, [{"at": end}])
+            before = source.version()
+            with self.owner.connection() as conn:
+                conn.execute("UPDATE telemetry_revisions SET revision=revision+1 WHERE boiler_id=%s", (unit,))
+            self.assertFalse(source.matches_window(before, end))
+
     def test_bulk_history_scores_a_window_once_and_publishes_all_tables(self):
         from ml_service.dashboard.fleet_registry import Fleet
         from ml_service.dashboard.snapshot_cache import DashboardSnapshotCache
@@ -762,6 +826,12 @@ class CatalogImportTest(unittest.TestCase):
             calls = []
 
             def score(raw):
+                # Another connection imports a newer hour before this block can publish.
+                from shared.telemetry.importer import publish_telemetry_revision
+                added = self.owner.timestamp(times[-1] + pd.Timedelta(hours=1))
+                with self.owner.connection() as conn:
+                    conn.execute("INSERT INTO telemetry_hours(boiler_id,timestamp) VALUES (%s,%s)", (unit, added))
+                    publish_telemetry_revision(conn, unit, added)
                 calls.append(raw.index)
                 hourly = pd.DataFrame({(view, 'сглаженная'): 3., (view, 'порог'): 2.,
                     (view, 'отношение'): 1.5, (view, 'тревога'): True}, index=raw.index)
@@ -781,7 +851,7 @@ class CatalogImportTest(unittest.TestCase):
                 window_h=24, history_h=264, model_unit='К-1', health_good=.5, health_zero=3., levels=(1, 2, 3))
             boiler = SimpleNamespace(key=('1', 'К-1'), service=service, tpp={'id': '1', 'name': 'ТЭЦ-1'},
                 unit={'id': 'К-1', 'name': 'К-1', 'description': ''}, classifier=None)
-            cache = SimpleNamespace(risk_identity=lambda _: 'risk', model_identity=lambda *_: 'dashboard')
+            cache = SimpleNamespace(risk_revisions=lambda _, hours: dict.fromkeys(hours, 'risk'), model_identity=lambda *_: 'dashboard')
             processor = HistoricalBatch(self.runtime, cache, lambda *_: {}, technical_state,
                                         lambda *_: {'title': 'AAKR'})
             queue = HistoricalHours(self.runtime)
@@ -793,7 +863,10 @@ class CatalogImportTest(unittest.TestCase):
                 self.assertEqual(processor.run(boiler, pd.DatetimeIndex(leased).sort_values(), token), 3)
             self.assertEqual(len(calls), 1)
             self.assertEqual(queue.claim_many(unit, times)[1], [])
-            hour = self.runtime.dashboard_hour(boiler.key, times[-1], 'dashboard', source=file_version(source))
+            self.assertEqual(queue.due(unit, times[0], times[-1] + pd.Timedelta(hours=2), "v1", 12),
+                             [times[-1] + pd.Timedelta(hours=1)])
+            hour = self.runtime.dashboard_hour(boiler.key, times[-1], 'dashboard', source=file_version(source),
+                                               accept_prior_source=True)
             self.assertEqual(hour['score'], 3.)
             self.assertEqual(hour['health_coefficient'], 38.)
             self.assertTrue(hour['is_anomaly'])
@@ -802,6 +875,12 @@ class CatalogImportTest(unittest.TestCase):
             restored = main.runtime.presenter.render_hourly_dashboard(self.runtime, boiler, times[-1],
                                                    {'start': times[0].isoformat()}, hour)
             self.assertEqual(restored['summary']['healthScore'], 38.)
+            self.assertIsNone(restored['parameters']['Давление']['current'])
+            first_hour = self.runtime.dashboard_hour(boiler.key, times[0], 'dashboard', source=file_version(source),
+                                                   accept_prior_source=True)
+            first_saved = main.runtime.presenter.render_hourly_dashboard(
+                self.runtime, boiler, times[0], {'start': times[0].isoformat()}, first_hour)
+            self.assertEqual(first_saved['parameters']['Давление']['current'], 3.1)
             self.assertEqual(restored['parameters']['Давление']['model']['expected'], 2.)
             self.assertFalse(restored['summary']['healthHistoryPending'])
             duplicate_labels = dict(hour, sensors=[dict(row, name='Параметр') for row in hour['sensors']])

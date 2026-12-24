@@ -1,5 +1,6 @@
 """Ingest hourly data and serve typed, time-aligned model input."""
 
+import logging
 import os
 import threading
 from contextlib import asynccontextmanager
@@ -30,8 +31,12 @@ async def lifespan(app):
     store = PostgresStore(settings)
     stop = threading.Event()
     threads = []
+    table = os.getenv("KHD_REPAIRS_TABLE", "").strip()
+    reason = "KHD_ENABLED=false" if not enabled else "KHD_REPAIRS_TABLE не задан"
     if enabled:
-        app.state.warehouse["repairs"] = {"state": "disabled"}
+        app.state.warehouse["repairs"] = {"state": "disabled", "reason": reason}
+    if not enabled or not table:
+        logging.getLogger("uvicorn.error.repairs").warning("КХД: заявки отключены. %s", reason)
     importer = None
     try:
         store.initialize()
@@ -48,10 +53,11 @@ async def lifespan(app):
                 name="warehouse-import", daemon=True,
             )
             threads.append(thread)
-            table = os.getenv("KHD_REPAIRS_TABLE", "").strip()
             if table:
                 status = app.state.warehouse["repairs"]
+                status.clear()
                 status.update(state="starting")
+                logging.getLogger("uvicorn.error.repairs").info("КХД: заявки, запуск чтения %s", table)
                 threads.append(threading.Thread(
                     target=repair_loop, args=(store, warehouse, table, stop, status),
                     name="repair-import", daemon=True,

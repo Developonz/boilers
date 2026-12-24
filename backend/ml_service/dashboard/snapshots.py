@@ -348,6 +348,9 @@ class SnapshotService:
             cached = cache.get(moment, boiler, compute, only_ready=True)
         except (OSError, ValueError, RuntimeError, AttributeError, DataUnavailable):
             return None
+        # A failed classifier already scheduled for retry must not block a valid saved KTS.
+        if cached and cached.get("_waiting_retry") and (cached.get("classifier") or {}).get("status") == "error":
+            return cached
         if cached is not None and cached.get("_risk_revision") == cache.risk_revision(boiler, moment):
             return cached
         return None

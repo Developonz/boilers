@@ -148,6 +148,9 @@ class DashboardPresenter:
                     if low is not None and high is not None
                     else None
                 )
+                label = row.get("value_text") if categorical else None
+                if label is None:
+                    label = saved.get("currentLabel")
                 p = dict(
                     column=col,
                     name=row["name"],
@@ -158,7 +161,7 @@ class DashboardPresenter:
                     type=row["signal_type"],
                     riskLevel=saved.get("riskLevel", "N"),
                     riskScore=score,
-                    current=None,
+                    current=label if categorical else fnum(row.get("value_numeric")),
                     changePct=None,
                     sparkline=[],
                     norm=norm,
@@ -170,7 +173,7 @@ class DashboardPresenter:
                     equipment=[],
                     observations=[],
                     alarmSuppressed=False,
-                    currentLabel=saved.get("currentLabel"),
+                    currentLabel=label,
                     usualState=saved.get("usualState"),
                     usualStateSource=saved.get("usualStateSource"),
                     stateCheck=saved.get("stateCheck"),
@@ -350,6 +353,7 @@ class DashboardPresenter:
             _review_model_key=storage["modelKey"],
             _risk_revision=meta["risk_revision"],
             _hourly_calculation=hour["id"],
+            _waiting_retry=hour.get("waiting_retry", False),
         )
 
     def dashboard_operating_state(self, snapshot, boiler):

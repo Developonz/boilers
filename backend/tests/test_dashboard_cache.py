@@ -152,6 +152,10 @@ class DashboardCacheTests(unittest.TestCase):
         head = SimpleNamespace(settings={'model_dir': str(folder), 'persist_hours': 3},
                                _versions=lambda: ([(self.at, folder, config)], 'stat-stamp'))
         self.boiler.classifier = head
+        earlier = self.at - pd.Timedelta(hours=1)
+        versions = self.cache.risk_revisions(self.boiler, [earlier, self.at])
+        self.assertNotEqual(versions[earlier], versions[self.at])
+        self.assertEqual(versions[earlier], self.cache.risk_revision(self.boiler, earlier))
         before = self.cache.risk_identity(self.boiler)
         relocated = self.path.parent / 'new_classifier'
         shutil.copytree(folder, relocated, copy_function=shutil.copyfile)

@@ -192,6 +192,27 @@ class DashboardSnapshotCache:
             parts.append((settings, version))
         return digest(parts)
 
+    def risk_revisions(self, boiler, hours):
+        """Share identity work only between hours with the same available packages."""
+        from bisect import bisect_right
+
+        boundaries = set()
+        classifier = getattr(boiler, "classifier", None)
+        for head in getattr(classifier, "heads", [classifier] if classifier else []):
+            if getattr(head, "enabled", True):
+                try:
+                    boundaries.update(v[0] for v in head._versions()[0])
+                except (OSError, ValueError, RuntimeError, AttributeError):
+                    continue
+        dates = sorted(boundaries)
+        versions, result = {}, {}
+        for at in hours:
+            index = bisect_right(dates, at)
+            if index not in versions:
+                versions[index] = self.risk_identity(boiler, at=at)
+            result[at] = versions[index]
+        return result
+
     def risk_revision(self, boiler, at):
         """Nonoperating hours must not inspect any classifier packages."""
         from ml_service.regression.operating_policy import assessment_paused

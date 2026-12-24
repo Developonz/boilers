@@ -1,5 +1,6 @@
 """Score historical model windows once and publish their hourly results."""
 
+import logging
 import math
 import os
 from itertools import groupby
@@ -90,7 +91,7 @@ def _risk_block(hours, versions, head, source_version):
         unit = head.settings.get('unit') or (next(iter(config['units'])) if len(config['units']) == 1 else None)
         if unit not in config['units']:
             raise BatchUnsupported('В классификаторе отсутствует выбранный котёл')
-        raw = head._raw(config, unit, source_version)
+        raw = head._raw(config, unit, source_version, through=hours[-1])
         valid = window.intersection(pd.DatetimeIndex(pd.to_datetime(raw['TimeValue'], errors='coerce')))
         if not len(valid):
             continue
@@ -240,7 +241,12 @@ class HistoricalBatch:
         except (DatabaseUnavailable, BatchUnsupported):
             raise
         except (OSError, ValueError, RuntimeError) as error:
-            risks, risk_error = {}, str(error) or type(error).__name__
+            risk_error = f"{type(error).__name__}: {error}"[:600]
+            risks = {}
+            logging.getLogger("uvicorn.error.backfill").warning(
+                "Классификатор риска %s за %s — %s, на повтор %d ч. Причина — %s",
+                boiler.key[-1], working[0], working[-1], len(working), risk_error,
+            )
         service = boiler.service
         with service._lock:
             final = service.model() if len(working) else None
@@ -313,7 +319,7 @@ class HistoricalBatch:
             brief = {'title': 'Оценка регрессора недоступна', 'view': view}
 
         identities = {}
-        risk_revision = self.cache.risk_identity(boiler) if not paused else None
+        risk_revisions = self.cache.risk_revisions(boiler, hours) if not paused and not risk_error else {}
         for i, at in enumerate(hours):
             repair = repairs[at]
             mode = modes.at[at]
@@ -338,7 +344,7 @@ class HistoricalBatch:
             risk_status = (risk['details'] if risk is not None else
                            unavailable(reason if paused else 'Нет оценки риска за выбранный час',
                                        'not_applicable' if paused else 'no_estimate'))
-            revision = self.cache.risk_revision(boiler, at) if paused else risk_revision
+            revision = self.cache.risk_revision(boiler, at) if paused else risk_revisions.get(at)
             if risk_error:
                 risk_status = unavailable(risk_error, 'error')
                 revision = None

@@ -250,6 +250,8 @@ class ObservationWorker:
                 self.backlog.retry_many(boiler_id, token)
                 break
             except Exception as error:
+                progress_logger.exception("Ошибка пакетного расчёта %s за %s — %s, на повтор %d ч",
+                                          boiler.key[-1], times[0], times[-1], len(times))
                 self.backlog.retry_many(boiler_id, token, str(error) or type(error).__name__)
                 with self._progress_lock:
                     self._retries += len(times)
@@ -263,7 +265,7 @@ class ObservationWorker:
                 self._retries += len(times) - count
             rss = resident_mib()
             memory = f', RAM процесса {rss:.0f} МиБ' if rss is not None else ''
-            self._report_history(f"пакет {boiler.key[-1]} · {count} ч · {times[0]:%d.%m.%Y %H:%M} — "
+            self._report_history(f"пакет {boiler.key[-1]} · завершено {count} из {len(times)} ч · {times[0]:%d.%m.%Y %H:%M} — "
                                  f"{times[-1]:%d.%m.%Y %H:%M}{memory}")
         return claimed
 

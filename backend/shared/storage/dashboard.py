@@ -149,7 +149,9 @@ class DashboardRecords:
             result = conn.execute(
                 """SELECT c.id,c.status,c.reason,c.settings,r.score,r.threshold,
                         r.health_coefficient,r.is_anomaly,h.dashboard_meta,h.dashboard_input_hash,
-                        h.dashboard_source_version,h.dashboard_classifier_id
+                        h.dashboard_source_version,h.dashboard_classifier_id,
+                        EXISTS (SELECT 1 FROM hourly_backfill q WHERE q.boiler_id=c.boiler_id
+                                AND q.timestamp=c.timestamp AND q.status='retry' AND q.retry_at>now()) AS waiting_retry
                     FROM dashboard_hours h JOIN calculations c ON c.id=h.calculation_id
                     LEFT JOIN regressor_results r ON r.calculation_id=c.id
                     JOIN boilers b ON b.id=c.boiler_id JOIN stations st ON st.id=b.station_id
@@ -186,12 +188,14 @@ class DashboardRecords:
                         COALESCE(s.kod_itemopc,s.legacy_identifier) AS sensor_id,
                         s.name,s.unit,s.signal_type,o.sensor_deviation,o.calculation_id,
                         o.channel_name,o.display,o.expected,o.norm_low,o.norm_high,o.contribution,
+                        m.value_numeric,m.value_text,
                         e.id AS equipment_id,e.external_id AS equipment_code,e.name AS equipment_name
                     FROM sensor_observations o JOIN sensors s ON s.id=o.sensor_id
+                    LEFT JOIN sensor_measurements m ON m.sensor_id=s.id AND m.timestamp=%s
                     LEFT JOIN sensor_equipment se ON se.sensor_id=s.id
                     LEFT JOIN equipment e ON e.id=se.equipment_id
                     WHERE o.calculation_id=%s AND o.channel_name IS NOT NULL ORDER BY o.id,e.id""",
-                (result["id"],),
+                (self.timestamp(at), result["id"]),
             ).fetchall()
             risk = (
                 conn.execute(
