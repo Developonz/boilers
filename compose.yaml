@@ -22,6 +22,9 @@ services:
       dockerfile: backend/data_service/Dockerfile
     image: cd-data:local
     env_file:
+      # KHD_GAP_REPAIR_ENABLED и KHD_GAP_REPAIR_FROM из корневого .env.
+      # Явные настройки в backend/data.env сохраняют приоритет.
+      - path: ./backend/gap-defaults.env
       - path: ./backend/data.env
         required: false
     environment:

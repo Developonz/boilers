@@ -31,8 +31,8 @@ logger = logging.getLogger("uvicorn.error.warehouse")
 HOUR = pd.Timedelta(hours=1)
 
 
-def _enabled(key) -> bool:
-    flag = os.getenv(key, "false").strip().lower()
+def _enabled(key, default="false") -> bool:
+    flag = os.getenv(key, default).strip().lower()
     if flag in {"true", "1"}:
         return True
     if flag in {"false", "0", ""}:
@@ -127,7 +127,7 @@ class WarehouseSettings:
             overlap=overlap, batch_hours=batch_hours, batches=batches,
             carry_hours=bounded("MAX_CARRY_HOURS", 24, 1, 720),
             bulk_hours=bounded("BULK_HOURS", 168, 1, 168),
-            group_read=_enabled("KHD_GROUP_READ_ENABLED"),
+            group_read=_enabled("KHD_GROUP_READ_ENABLED", "true"),
             repair_gaps=_enabled("KHD_GAP_REPAIR_ENABLED"),
             gap_from=gap_from or None,
             discrete_table=os.getenv("KHD_DISCRETE_TABLE", "").strip(),
@@ -435,9 +435,18 @@ class OpcWarehouse:
         db.execute("CREATE TABLE raw_data(block INTEGER, code TEXT, at TEXT, value TEXT, label TEXT)")
 
         history = settings.carry_hours * HOUR
-        if confirmed is not None and end - start <= 3 * HOUR:
+        if confirmed is not None and end - start <= (settings.overlap + 3) * HOUR:
             history = min(history, 3 * HOUR)
         before = start - history
+        if confirmed is not None:
+            # Reuse raw boundary values across hourly polls, never the previous hourly mean.
+            cached = [self.seed_cache.get((scope, k)) for k in sensors]
+            if cached and all(entry and before <= entry[0] <= start for entry in cached):
+                before = min(entry[0] for entry in cached)
+
+        if confirmed is not None:
+            logger.info("КХД: источник %s, пакет показаний [%s, %s), подтверждение до %s",
+                        scope, before, end, end + HOUR)
 
         def samples():
             # The extra hour supplies per-boiler evidence only. It must never enter the averages.
@@ -504,7 +513,7 @@ class OpcWarehouse:
         return boundaries, commits
 
     def staged_batches(self, db, sensors, scope, boundaries, commits, previous, settings, stop,
-                       *, active_hours=None):
+                       *, active_hours=None, cache_at=None):
         ordered = db.execute("SELECT * FROM raw_data ORDER BY block, code, at")
         groups = groupby(ordered, key=itemgetter(0))
         block, group = next(groups, (None, ()))
@@ -517,6 +526,9 @@ class OpcWarehouse:
             previous, rows, observed = self._window(
                 boundaries[index], right, sensors, scope, previous, settings, active_hours is not None, readings
             )
+            if right == cache_at:
+                for code in sensors:
+                    self.seed_cache[scope, code] = (right, previous.get(code))
             if block == index:
                 block, group = next(groups, (None, ()))
             if active_hours is None:
@@ -710,19 +722,27 @@ def gap_window(conn, boiler, through, settings):
     return first, left - HOUR, end, limit
 
 
-def repair_gap(conn, source, boiler, sensors, through, settings, stop):
+@dataclass
+class GapTask:
+    boiler: int
+    window: tuple
+    existing: set
+    active: set
+    missing: dict
+
+
+def plan_gap(conn, boiler, sensors, through, settings):
     window = gap_window(conn, boiler, through, settings)
     if not window:
         conn.commit()
+        logger.info("КХД: котёл %s, проверка пропусков отложена, нет интервала от %s до %s",
+                    boiler, settings.gap_from or "первого локального часа", through - settings.overlap * HOUR)
         return
     first, begin, end, limit = window
     # A new pass must see late readings even before the first requested hour.
     # Isolate historical seeds from the live import and from other boilers.
     if begin + HOUR == first:
         settings.gap_seeds.pop(boiler, None)
-    source = copy(source)
-    source.seed_cache = settings.gap_seeds.setdefault(boiler, {})
-    source.carry = {}
     # Read only the keys. A missing hour marker also needs repair, even if rows exist.
     present = conn.execute("""
         SELECT m.sensor_id, m.timestamp FROM sensor_measurements m
@@ -735,16 +755,12 @@ def repair_gap(conn, source, boiler, sensors, through, settings, stop):
     hours = pd.date_range(begin + HOUR, end, freq="h")
     missing = {code: s for code, s in sensors.items()
                if any((s["id"], at) not in existing for at in hours)}
-    rows = []
-    if missing:
-        logger.info("КХД: котёл %s, проверка пропусков %s – %s, каналов %d",
-                    boiler, hours[0], end, len(missing))
-        # Carry alone is sufficient only for hours with existing local measurements.
-        evidence = None if len(active) == len(hours) else active
-        for _, batch in source.batches(missing, begin, end, settings, stop, active_hours=evidence):
-            rows.extend(r for r in batch if r[:2] not in existing)
-    if stop.is_set():
-        return
+    return GapTask(boiler, window, existing, active, missing)
+
+
+def finish_gap(conn, task, rows):
+    boiler = task.boiler
+    first, _, end, limit = task.window
     with conn.transaction():
         count = insert_missing(conn, boiler, rows) if rows else 0
         conn.execute("""
@@ -754,6 +770,104 @@ def repair_gap(conn, source, boiler, sensors, through, settings, stop):
         """, (boiler, first, end + HOUR, limit))
     logger.info("КХД: котёл %s, проверка пропусков до %s, добавлено %d, проход до %s",
                 boiler, end, count, limit)
+
+
+def repair_gap(conn, source, task, settings, stop):
+    _, begin, end, _ = task.window
+    source = copy(source)
+    source.seed_cache = settings.gap_seeds.setdefault(task.boiler, {})
+    source.carry = {}
+    rows = []
+    if task.missing:
+        evidence = None if len(task.active) == (end - begin) // HOUR else task.active
+        for _, batch in source.batches(task.missing, begin, end, settings, stop, active_hours=evidence):
+            rows.extend(r for r in batch if r[:2] not in task.existing)
+    if not stop.is_set():
+        finish_gap(conn, task, rows)
+
+
+def read_gap_pair(source, scope, tasks, settings, stop):
+    """One remote scan, with independent local quality checks for each boiler."""
+    _, begin, end, _ = tasks[0].window
+    sensors = {k: v for task in tasks for k, v in task.missing.items()}
+    if len(sensors) != sum(len(t.missing) for t in tasks):
+        raise ValueError("КХД: неоднозначный OPC при проверке пропусков")
+    logger.info("КХД: проверка пропусков одним пакетом, источник %s, котлы %s, %s – %s, кодов %d",
+                scope, [t.boiler for t in tasks], begin, end, len(sensors))
+    source = copy(source)
+    source.seed_cache = {k: v for t in tasks for k, v in settings.gap_seeds.get(t.boiler, {}).items()}
+    boundaries, commits = source._boundaries(begin, end, settings)
+    results = {}
+    with closing(sqlite3.connect("")) as db:
+        previous = source._stage(db, sensors, scope, boundaries, settings, stop)
+        if stop.is_set():
+            return {}
+        db.execute("CREATE INDEX raw_order ON raw_data(block, code, at)")
+        for task in tasks:
+            seeds = {k: previous[k] for k in task.missing if k in previous}
+            rows = []
+            for _, batch in source.staged_batches(
+                db, task.missing, scope, boundaries, commits, seeds, settings, stop,
+                active_hours=task.active, cache_at=end,
+            ):
+                rows.extend(r for r in batch if r[:2] not in task.existing)
+            if stop.is_set():
+                return {}
+            results[task.boiler] = rows
+            settings.gap_seeds[task.boiler] = {
+                (scope, k): source.seed_cache[scope, k] for k in task.missing
+            }
+    return results
+
+
+def repair_history(conn, source, scope, assigned, through, store, settings, stop, errors, checked):
+    groups = {}
+    for boiler, matching in assigned.items():
+        if stop.is_set():
+            return
+        if boiler in checked:
+            continue
+        if boiler in errors:
+            logger.warning("КХД: котёл %s, проверка пропусков отложена из-за ошибки загрузки", boiler)
+            continue
+        try:
+            _, watermark, _ = sync_position(conn, boiler, store, settings)
+            logger.info("КХД: котёл %s, проверка пропусков, местная граница %s, цель %s",
+                        boiler, watermark, through)
+            task = plan_gap(conn, boiler, matching, min(through, watermark), settings)
+            if task is None:
+                checked.add(boiler)
+                continue
+            _, begin, end, _ = task.window
+            if settings.group_read and task.missing and end - begin <= settings.bulk_hours * HOUR:
+                key = pair_key(scope, source, matching)
+            else:
+                key = (scope, ("single", boiler))
+            groups.setdefault((key, begin, end), []).append(task)
+        except Exception:
+            conn.rollback()
+            logger.exception("КХД: ошибка планирования пропусков котла %s", boiler)
+    for ((key, _), _, _), tasks in groups.items():
+        if stop.is_set():
+            return
+        results = {}
+        if len(tasks) > 1:
+            try:
+                results = read_gap_pair(source, key, tasks, settings, stop)
+            except (psycopg.Error, sqlite3.Error, ValueError, OSError):
+                logger.exception("КХД: ошибка пакета пропусков, повтор по котлам")
+        for task in tasks:
+            if stop.is_set():
+                return
+            try:
+                if task.boiler in results:
+                    finish_gap(conn, task, results[task.boiler])
+                else:
+                    repair_gap(conn, source, task, settings, stop)
+                checked.add(task.boiler)
+            except Exception:
+                conn.rollback()
+                logger.exception("КХД: ошибка догрузки пропуска котла %s", task.boiler)
 
 
 def insert_missing(conn, boiler, rows):
@@ -812,13 +926,27 @@ def match_channels(source, group, scope):
     return assigned
 
 
-def read_group(conn, source, scope, assigned, positions, begin, end, settings, stop):
+def pair_key(scope, source, sensors):
+    # Even with a shared value_opc table, keep each boiler pair in its own batch.
+    sensor = next(iter(sensors.values()))
+    unit = _unit(sensor["boiler_name"])
+    pair = (int(unit.split("-")[1]) - 1) // 2 if unit else ("single", sensor["boiler_id"])
+    if scope is None and source.use_dictionary:
+        scope = sensor_source(sensors.values())
+    return scope, pair
+
+
+def read_group(conn, source, scope, assigned, positions, starts, end, settings, stop):
     """Read one source once. Only boilers with their own end-hour sample can commit."""
     sensors = {code: sensor for channels in assigned.values() for code, sensor in channels.items()}
     if len(sensors) != sum(map(len, assigned.values())):
         raise ValueError("КХД: неоднозначный OPC в группе")
     confirmed = set()
+    begin = min(starts.values())
     boundaries, commits = source._boundaries(begin, end, settings)
+    cache_at = end - settings.overlap * HOUR
+    if begin < cache_at < end and cache_at not in boundaries:
+        boundaries.insert(bisect_right(boundaries, cache_at), cache_at)
     logger.info("КХД: групповое чтение, источник %s, котлы %s, %s – %s, кодов %d",
                 scope, list(assigned), begin, end, len(sensors))
     with closing(sqlite3.connect("")) as db:
@@ -828,23 +956,29 @@ def read_group(conn, source, scope, assigned, positions, begin, end, settings, s
         active = {k: sensor for k, sensor in sensors.items() if sensor["boiler_id"] in confirmed}
         owners = {sensor["id"]: sensor["boiler_id"] for sensor in active.values()}
         previous = {k: v for k, v in previous.items() if k in active}
-        for right, rows in source.staged_batches(db, active, scope, boundaries, commits, previous, settings, stop):
+        for right, rows in source.staged_batches(
+            db, active, scope, boundaries, commits, previous, settings, stop, cache_at=cache_at
+        ):
             if stop.is_set():
                 return set()
             parts = {boiler: [] for boiler in confirmed}
             for row in rows:
-                parts[owners[row[0]]].append(row)
+                owner = owners[row[0]]
+                if row[1] > starts[owner]:
+                    parts[owner].append(row)
             for boiler, values in parts.items():
+                if right <= starts[boiler]:
+                    continue
                 count = commit_batch(conn, source, boiler, assigned[boiler], positions[boiler][0],
-                                     begin, right, values)
+                                     max(begin, starts[boiler]), right, values)
                 logger.info("КХД: котёл %s, транзакция зафиксирована до %s, обработано значений %s",
                             boiler, right, count)
             begin = right
     return confirmed if begin == end else set()
 
 
-def sync_aligned(conn, store, source, scope, assigned, through, settings, stop, finished):
-    """Group equal windows only. Other boilers keep the independent sync path."""
+def sync_aligned(conn, store, source, scope, assigned, through, settings, stop, finished, schedule):
+    """Read a common bounded interval, but commit each boiler only from its own start."""
     positions, windows, handled = {}, {}, {}
     for boiler, sensors in assigned.items():
         position = sync_position(conn, boiler, store, settings)
@@ -856,17 +990,18 @@ def sync_aligned(conn, store, source, scope, assigned, through, settings, stop, 
         end = min(through, begin + min(settings.bulk_hours, settings.batch_hours * settings.batches) * HOUR)
         if previous > end or begin >= end or (end == previous and previous < through):
             continue
-        # Unscoped value_opc may still have different dictionaries per pair.
-        key = sensor_source(sensors.values()) if scope is None and source.use_dictionary else scope
-        windows.setdefault((key, begin, end), {})[boiler] = sensors
+        key, pair_id = pair_key(scope, source, sensors)
+        windows.setdefault((key, pair_id, end), {})[boiler] = begin
     conn.commit()
-    for (key, begin, end), group in windows.items():
+    for (key, _, end), starts in windows.items():
+        group = {boiler: assigned[boiler] for boiler in starts}
+        begin = min(starts.values())
         pair = (key, tuple(sorted(group)))
         if len(group) < 2 or stop.is_set() or settings.group_pause.get(pair) == through:
             continue
         started = monotonic()
         try:
-            confirmed = read_group(conn, source, key, group, positions, begin, end, settings, stop)
+            confirmed = read_group(conn, source, key, group, positions, starts, end, settings, stop)
         except (psycopg.Error, sqlite3.Error, ValueError, OSError):
             conn.rollback()
             settings.group_pause[pair] = through
@@ -877,6 +1012,13 @@ def sync_aligned(conn, store, source, scope, assigned, through, settings, stop, 
         if len(confirmed) != len(group):
             # A stalled feed should not cause a full reread of this group every minute.
             settings.group_pause[pair] = through
+        for boiler in group.keys() - confirmed:
+            previous = positions[boiler][1]
+            # With only one outstanding hour the batch already answered the freshness probe.
+            if end == through and previous == end - HOUR:
+                handled[boiler] = previous
+                if schedule is not None:
+                    schedule.defer(boiler, previous)
         for boiler in confirmed:
             handled[boiler] = end
             if finished is not None and end == through:
@@ -889,6 +1031,7 @@ class PollSchedule:
     """Per-target retry deadlines. Keep polling other boilers while they make progress."""
     waiting: dict = field(default_factory=dict)
     boilers: set = field(default_factory=set)
+    gaps_checked: set = field(default_factory=set)
 
     def ready(self, finished, target):
         now = monotonic()
@@ -938,7 +1081,7 @@ def sync_once(store, settings, through, stop, *, finished=None, schedule=None) -
                 if settings.group_read is True and len(assigned) > 1:
                     try:
                         handled = sync_aligned(local, store, source, scope, assigned, through, settings,
-                                               stop, finished)
+                                               stop, finished, schedule)
                     except (psycopg.Error, ValueError):
                         local.rollback()
                         logger.exception("КХД: не удалось объединить интервалы, проверяю котлы отдельно")
@@ -981,18 +1124,12 @@ def sync_once(store, settings, through, stop, *, finished=None, schedule=None) -
                         local.rollback()
                         logger.exception("КХД: ошибка загрузки котла %s", boiler)
                         errors.append(boiler)
+            if settings.repair_gaps is True:
+                checked = schedule.gaps_checked if schedule is not None else set()
+                for scope, assigned in plans:
+                    repair_history(local, source, scope, assigned, through, store, settings, stop, errors, checked)
             if errors:
                 raise RuntimeError(f"Синхронизация завершилась с ошибками у котлов: {errors}")
-            if caught_up and settings.repair_gaps:
-                for _, assigned in plans:
-                    for boiler, matching in assigned.items():
-                        if stop.is_set():
-                            return False
-                        try:
-                            repair_gap(local, source, boiler, matching, through, settings, stop)
-                        except Exception:
-                            local.rollback()
-                            logger.exception("КХД: ошибка догрузки пропуска котла %s", boiler)
             return caught_up and not stop.is_set()
         finally:
             local.rollback()
@@ -1001,6 +1138,9 @@ def sync_once(store, settings, through, stop, *, finished=None, schedule=None) -
 
 def warehouse_loop(store, settings, stop, status=None):
     status = {} if status is None else status
+    logger.info("КХД: проверка пропусков %s, начало %s",
+                "включена" if settings.repair_gaps else "отключена",
+                settings.gap_from or "с первого локального часа")
     completed = None
     finished = {}
     schedule = PollSchedule()

@@ -274,6 +274,41 @@ class WarehouseIntegrationTest(unittest.TestCase):
                 recovered = [r for r in results() if r["timestamp"] == late]
                 self.assertEqual(recovered[0]["value_numeric"], 10)
                 self.assertEqual(recovered[1]["value_text"], "Стоп")
+                # Different positions, one stream. Boiler 2 must retain its earlier local value.
+                with store.connection() as conn:
+                    conn.execute("UPDATE warehouse_sync_checkpoints SET through_at=%s WHERE boiler_id=%s",
+                                 (late - pd.Timedelta(hours=2), ids[0]))
+                    conn.execute("""INSERT INTO sensor_measurements(sensor_id,timestamp,value_text)
+                        SELECT id,'2026-01-03 04:00Z','Архив' FROM sensors WHERE boiler_id=%s""", (ids[1],))
+                    conn.execute("""INSERT INTO value_opc VALUES (151,1,192,'2026-01-03 08:00',111),
+                                                               (151,2,192,'2026-01-03 08:00',0)""")
+                target = late + pd.Timedelta(hours=1)
+                with patch.object(OpcWarehouse, "_read", autospec=True, side_effect=OpcWarehouse._read) as read, \
+                     patch.object(OpcWarehouse, "latest_hour", side_effect=AssertionError("extra probe")):
+                    self.assertTrue(sync_once(store, options, target, stop))
+                    self.assertEqual(read.call_count, 1)
+                self.assertIn("Архив", [r["value_text"] for r in results()])
+                # A warm hourly poll reuses the raw seeds at the overlap boundary.
+                with store.connection() as conn:
+                    conn.execute("""INSERT INTO value_opc VALUES (151,1,192,'2026-01-03 09:00',123),
+                                                               (151,2,192,'2026-01-03 09:00',1)""")
+                target += pd.Timedelta(hours=1)
+                with patch.object(OpcWarehouse, "_read", autospec=True, side_effect=OpcWarehouse._read) as read:
+                    self.assertTrue(sync_once(store, options, target, stop))
+                    self.assertEqual(read.call_count, 1)
+                    self.assertEqual(read.call_args.args[4], target - pd.Timedelta(hours=3))
+                current = [r for r in results() if r["timestamp"] == target]
+                self.assertEqual(current[0]["value_numeric"], 111)
+                self.assertEqual(current[1]["value_text"], "Стоп")
+                with store.connection() as conn:
+                    conn.execute("DELETE FROM sensor_measurements WHERE timestamp=%s", (first,))
+                # Only boiler 1 has a raw sample during the first hour.
+                repair = replace(options, gap_from=first, repair_gaps=True)
+                with patch.object(OpcWarehouse, "_read", autospec=True, side_effect=OpcWarehouse._read) as read:
+                    self.assertTrue(sync_once(store, repair, target, stop, finished=dict.fromkeys(ids, target)))
+                    self.assertEqual(read.call_count, 1)
+                    self.assertEqual(set(read.call_args.args[2]), {"1", "2"})
+                self.assertEqual([r["value_numeric"] for r in results() if r["timestamp"] == first], [15])
             finally:
                 store.close()
                 admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))

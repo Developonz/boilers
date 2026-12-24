@@ -122,6 +122,35 @@ class WarehouseTests(unittest.TestCase):
         self.assertEqual(status["waiting_boilers"], [2])
         self.assertEqual(status["state"], "pending")
 
+    def test_history_uses_local_watermarks_once_per_target_while_feed_is_late(self):
+        target = pd.Timestamp("2026-12-01 12:00Z")
+        settings, store = MagicMock(), MagicMock()
+        settings.connection = {}
+        settings.repair_gaps = True
+        settings.group_read = False
+        settings.timezone = "UTC"
+        sensors = {b: [{"boiler_id": b, "kod_itemopc": str(b)}] for b in (1, 2)}
+        marks = {1: target, 2: target - 4 * wh.HOUR}
+        schedule = wh.PollSchedule()
+        with (
+            patch.object(wh, "warehouse_sensors", return_value=sensors),
+            patch.object(wh, "sync_position", side_effect=lambda c, b, *_: (target - 10 * wh.HOUR, marks[b], True)),
+            patch.object(wh.psycopg, "connect"),
+            patch.object(wh, "OpcWarehouse") as factory,
+            patch.object(wh, "sync_boiler", return_value=None),
+            patch.object(wh, "plan_gap", return_value=None) as repair,
+        ):
+            source = factory.return_value
+            source.scoped = False
+            source.inventory.return_value = {"1": "КА-1", "2": "КА-2"}
+            source.latest_hour.side_effect = [target, None]
+            finished = {}
+            for _ in range(2):
+                self.assertFalse(wh.sync_once(store, settings, target, threading.Event(),
+                                              schedule=schedule, finished=finished))
+            self.assertEqual([c.args[1:4:2] for c in repair.call_args_list], list(marks.items()))
+            self.assertEqual(finished, {1: target})
+
     def test_other_boiler_keeps_loading_while_one_is_stalled(self):
         target = pd.Timestamp("2026-01-01 10:00Z")
         schedule = wh.PollSchedule(boilers={1, 2})
