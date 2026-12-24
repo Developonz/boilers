@@ -55,7 +55,7 @@ def save_history_block(store, scope, boiler_id, token, source_version, rows):
             for row in rows:
                 reg, clf = row['detector'], row.get('classifier') or {}
                 at = stamp(row['at'])
-                input_key = digest(['history-batch-v1', list(source_version), at.isoformat()])
+                input_key = digest(['history-batch-v2', list(source_version), at.isoformat(), row['dashboard_key']])
                 reg_settings, clf_settings = reg['settings'], clf.get('settings', {})
                 reg_hash, clf_hash = digest(reg_settings), digest(clf_settings)
                 reg_key = digest(['regressor', scope, at, reg['artifact'], reg_hash, input_key])

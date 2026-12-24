@@ -10,6 +10,7 @@ from shared.model_packages.identity import artifact_identity
 from shared.storage.database import DatabaseUnavailable
 from shared.storage.keys import digest
 from shared.telemetry.fingerprints import FrameFingerprints
+from shared.telemetry.postgres_source import PostgresTelemetry
 
 
 class ClassifierCache:
@@ -69,7 +70,7 @@ class ClassifierCache:
             self._identities[identity_key] = digest(
                 [
                     self._row_hashes.identity(
-                        service._raw(c, u, data_key), end, data_key, "TimeValue"
+                        service._raw(c, u, data_key, through=at), end, data_key, "TimeValue"
                     )
                     for _, c, u, end in inputs
                 ]
@@ -83,7 +84,11 @@ class ClassifierCache:
             # File replacements with unchanged config mtime must not hit the old RAM decision.
             service._cache.clear()
             result = service._evaluate(at)
-            if file_version(service.path) != data_key:
+            if isinstance(service.path, PostgresTelemetry):
+                changed = not service.path.matches_window(data_key, at)
+            else:
+                changed = file_version(service.path) != data_key
+            if changed:
                 raise DatabaseUnavailable(
                     "Телеметрия обновилась во время расчёта; сохранение будет повторено."
                 )

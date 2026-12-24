@@ -196,7 +196,7 @@ def import_history(conn, store, boiler, unit, ids, *, incremental=False, stop_ev
     return hour_count, measurement_count, first_changed
 
 
-def publish_telemetry_revision(conn, boiler_id, first_changed, *, catalog_changed=False):
+def publish_telemetry_revision(conn, boiler_id, first_changed, *, catalog_changed=False, restored=False):
     revision = conn.execute(
         """INSERT INTO telemetry_revisions(boiler_id) VALUES (%s)
         ON CONFLICT(boiler_id) DO UPDATE SET revision=telemetry_revisions.revision+1 WHERE %s
@@ -208,6 +208,12 @@ def publish_telemetry_revision(conn, boiler_id, first_changed, *, catalog_change
             "INSERT INTO telemetry_revision_changes(boiler_id,revision,changed_from) VALUES (%s,%s,%s)",
             (boiler_id, revision["revision"], None if catalog_changed else first_changed),
         )
+    if restored and first_changed is not None:
+        conn.execute("""
+            INSERT INTO hourly_recalculation_requests(boiler_id, first_hour) VALUES (%s,%s)
+            ON CONFLICT (boiler_id) DO UPDATE SET
+            first_hour=LEAST(hourly_recalculation_requests.first_hour, EXCLUDED.first_hour)
+        """, (boiler_id, first_changed))
     if catalog_changed:
         conn.execute("DELETE FROM hourly_backfill WHERE boiler_id=%s", (boiler_id,))
     elif first_changed is not None:

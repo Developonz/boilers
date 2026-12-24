@@ -373,10 +373,12 @@ class DashboardSnapshotCache:
         if database_ready and self.reusable(result):
             try:
                 current_version = file_version(path)
-                changed_inputs = (
-                    current_version != version
-                    and (revision_key or paused or self.input_identity(path, moment, current_version) != input_key)
-                )
+                changed_inputs = False
+                if current_version != version:
+                    if revision_key:
+                        changed_inputs = not path.matches_window(version, moment)
+                    else:
+                        changed_inputs = paused or self.input_identity(path, moment, current_version) != input_key
                 if (
                     changed_inputs
                     or self.model_identity(boiler, moment) != model_key

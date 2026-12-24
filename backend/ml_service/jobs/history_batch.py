@@ -26,7 +26,7 @@ from ml_service.risk.artifacts import load_classifier
 from ml_service.risk.classifier import unavailable
 from ml_service.risk.preparation import classifier_source
 from shared.storage.database import DatabaseUnavailable
-from shared.storage.history_batch import save_history_block
+from shared.storage.history_batch import BatchChanged, save_history_block
 from shared.storage.keys import digest
 from shared.telemetry.access import file_version, read_json
 from shared.telemetry.mechanism_states import current_state_checks, state_value
@@ -67,7 +67,7 @@ def _regressor_windows(hours, repairs, service, final):
         yield package, pd.DatetimeIndex(members)
 
 
-def _risk_block(hours, versions, head, source_version):
+def _risk_block(hours, versions, head, source_version, *, failures=None):
     available = [v for v in versions if v[0] <= hours[-1]]
     if not available:
         return {}
@@ -91,16 +91,32 @@ def _risk_block(hours, versions, head, source_version):
         unit = head.settings.get('unit') or (next(iter(config['units'])) if len(config['units']) == 1 else None)
         if unit not in config['units']:
             raise BatchUnsupported('В классификаторе отсутствует выбранный котёл')
-        raw = head._raw(config, unit, source_version, through=hours[-1])
-        valid = window.intersection(pd.DatetimeIndex(pd.to_datetime(raw['TimeValue'], errors='coerce')))
-        if not len(valid):
+        try:
+            # Validate the package before fetching a potentially large telemetry prefix.
+            runtime = load_classifier(folder)
+            artifact = artifact_identity(folder)
+            raw = head._raw(config, unit, source_version, through=hours[-1])
+            valid = window.intersection(pd.DatetimeIndex(pd.to_datetime(raw['TimeValue'], errors='coerce')))
+            if not len(valid):
+                continue
+            with runtime._dashboard_inference_lock, classifier_source(source_version):
+                prediction, missing = runtime.predict(raw, unit, valid[-1], start=window[0],
+                                                      aliases=head.settings.get('aliases'))
+        except (DatabaseUnavailable, BatchUnsupported):
+            raise
+        except (OSError, ValueError, RuntimeError) as error:
+            if failures is None:
+                raise
+            # Include the next model's confirmation window when it uses this package.
+            for at in hours:
+                if at < window[0] or selected[at] is None:
+                    continue
+                options = selected[at][2]['options']
+                steps = math.ceil(float(head.settings.get('persist_hours', options.get('alarm_persist_hours', 3))))
+                if at - pd.Timedelta(hours=steps - 1) <= window[-1]:
+                    failures[at] = f"{folder.name}: {type(error).__name__}: {error}"[:600]
             continue
-        runtime = load_classifier(folder)
-        with runtime._dashboard_inference_lock, classifier_source(source_version):
-            prediction, missing = runtime.predict(raw, unit, valid[-1], start=window[0],
-                                                  aliases=head.settings.get('aliases'))
         settings = {k: v for k, v in head.settings.items() if k != 'model_dir'}
-        artifact = artifact_identity(folder)
         key = digest([artifact, threshold, rule, settings])
         for at, value in prediction['score'].reindex(valid).dropna().items():
             choice = selected[at]
@@ -126,7 +142,7 @@ def _risk_block(hours, versions, head, source_version):
     return results
 
 
-def _classifier(boiler, hours, source_version):
+def _classifier(boiler, hours, source_version, failures):
     candidates = getattr(boiler.classifier, 'heads', ())
     for head in candidates:
         declared = head.settings.get('horizon_hours')
@@ -137,7 +153,7 @@ def _classifier(boiler, hours, source_version):
                 versions, _ = head._versions()
                 versions = [v for v in versions if int(v[2]['options']['horizon_hours']) == 168]
                 if versions:
-                    return _risk_block(hours, versions, head, source_version)
+                    return _risk_block(hours, versions, head, source_version, failures=failures)
             finally:
                 head._data = head._data_key = None
     return {}
@@ -234,18 +250,19 @@ class HistoricalBatch:
             else {at: self.repair_at(boiler, at) for at in hours}
         )
         working = pd.DatetimeIndex([at for at in hours if not assessment_paused(repairs[at])])
-        risk_error = None
+        failures = {}
         try:
             with measure_stage('classifier', excluding=('postgres', 'telemetry')):
-                risks = _classifier(boiler, working, version) if len(working) else {}
+                risks = _classifier(boiler, working, version, failures) if len(working) else {}
         except (DatabaseUnavailable, BatchUnsupported):
             raise
         except (OSError, ValueError, RuntimeError) as error:
-            risk_error = f"{type(error).__name__}: {error}"[:600]
+            failures = dict.fromkeys(working, f"{type(error).__name__}: {error}"[:600])
             risks = {}
+        if failures:
             logging.getLogger("uvicorn.error.backfill").warning(
-                "Классификатор риска %s за %s — %s, на повтор %d ч. Причина — %s",
-                boiler.key[-1], working[0], working[-1], len(working), risk_error,
+                "Классификатор риска %s, на повтор %d из %d ч. Первая причина — %s",
+                boiler.key[-1], len(failures), len(working), next(iter(failures.values())),
             )
         service = boiler.service
         with service._lock:
@@ -267,11 +284,13 @@ class HistoricalBatch:
                     left = times[0] - pd.Timedelta(hours=warm - 1)
                     frame, _, _ = service.history_window(left, times[-1], version)
                 rows.extend(self._rows(boiler, times, package == 'paused', lm, frame, catalog, repairs,
-                                       risks, risk_error if package != 'paused' else None))
+                                       risks, failures))
+        if self.repair_hours is not None and repairs != self.repair_hours(boiler, hours):
+            raise BatchChanged("Изменились заявки во время пакетного расчёта")
         # The database checks the revision and the queue claim atomically at publication.
         return save_history_block(self.store, boiler.key, source.boiler_id, token, version, rows)
 
-    def _rows(self, boiler, hours, paused, lm, frame, catalog, repairs, risks, risk_error):
+    def _rows(self, boiler, hours, paused, lm, frame, catalog, repairs, risks, failures):
         service = boiler.service
         view = service.view_name
         result = None
@@ -319,7 +338,8 @@ class HistoricalBatch:
             brief = {'title': 'Оценка регрессора недоступна', 'view': view}
 
         identities = {}
-        risk_revisions = self.cache.risk_revisions(boiler, hours) if not paused and not risk_error else {}
+        valid_hours = [at for at in hours if at not in failures]
+        risk_revisions = self.cache.risk_revisions(boiler, valid_hours) if not paused and valid_hours else {}
         for i, at in enumerate(hours):
             repair = repairs[at]
             mode = modes.at[at]
@@ -340,7 +360,8 @@ class HistoricalBatch:
                 available=config.get('available_at') or config.get('trained_until'), settings=settings,
                 status='ok' if evaluated else 'no_estimate', reason=reason,
                 score=score if evaluated else None, threshold=threshold if evaluated else None, health=health, anomaly=alarm)
-            risk = risks.get(at)
+            risk_error = failures.get(at)
+            risk = None if risk_error else risks.get(at)
             risk_status = (risk['details'] if risk is not None else
                            unavailable(reason if paused else 'Нет оценки риска за выбранный час',
                                        'not_applicable' if paused else 'no_estimate'))

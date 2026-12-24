@@ -448,6 +448,8 @@ class OpcWarehouse:
             logger.info("КХД: источник %s, пакет показаний [%s, %s), подтверждение до %s",
                         scope, before, end, end + HOUR)
 
+        latest = {}
+
         def samples():
             # The extra hour supplies per-boiler evidence only. It must never enter the averages.
             until = end if confirmed is None else end + HOUR
@@ -455,9 +457,13 @@ class OpcWarehouse:
                 if stop.is_set():
                     return
                 block = bisect_right(aware if at.tzinfo else naive, at) - 1
-                if confirmed is not None and block == len(boundaries) - 1:
-                    confirmed.add(sensors[code]["boiler_id"])
-                    continue
+                if confirmed is not None:
+                    boiler = sensors[code]["boiler_id"]
+                    if boiler not in latest or at > latest[boiler]:
+                        latest[boiler] = at
+                    if block == len(boundaries) - 1:
+                        confirmed.add(boiler)
+                        continue
                 stamp = at.astimezone(UTC) if at.tzinfo else at
                 if block < 0:
                     if code not in previous or stamp > previous[code][0]:
@@ -467,6 +473,16 @@ class OpcWarehouse:
 
         db.executemany("INSERT INTO raw_data VALUES (?,?,?,?,?)", samples())
         if not stop.is_set():
+            if confirmed is not None:
+                for boiler in sorted({s["boiler_id"] for s in sensors.values()} - confirmed):
+                    stamp = latest.get(boiler)
+                    if stamp is not None:
+                        stamp = pd.Timestamp(stamp)
+                        if stamp.tz is None:
+                            stamp = stamp.tz_localize(settings.timezone)
+                        stamp = stamp.tz_convert("UTC")
+                    logger.info("КХД: котёл %s, нет качества 192 в [%s, %s), последнее показание "
+                                "качества 192 в пакете: %s", boiler, end, end + HOUR, stamp or "нет")
             active = [k for k, sensor in sensors.items()
                       if confirmed is None or sensor["boiler_id"] in confirmed]
             self.complete_seeds(active, scope, before, start, previous)
@@ -637,7 +653,7 @@ def sync_boiler(conn, source, sensors, boiler_id, through, store, settings, stop
 def commit_batch(conn, source, boiler_id, sensors, start, begin, end, rows):
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_number("monitoring/import"),))
-        count = write_hours(conn, rows, sensors, boiler_id, begin, end)
+        count = write_hours(conn, rows, boiler_id, begin, end)
         conn.execute("""
             INSERT INTO warehouse_sync_checkpoints(boiler_id,start_at,through_at)
             VALUES (%s,%s,%s) ON CONFLICT(boiler_id) DO UPDATE SET
@@ -661,7 +677,7 @@ def commit_batch(conn, source, boiler_id, sensors, start, begin, end, rows):
     return count
 
 
-def write_hours(conn, rows, sensors, boiler_id, begin, end):
+def write_hours(conn, rows, boiler_id, begin, end):
     conn.execute("""
         CREATE TEMP TABLE khd_values (sensor_id bigint, timestamp timestamptz,
             value_numeric double precision, value_text text, PRIMARY KEY (sensor_id,timestamp))
@@ -672,6 +688,8 @@ def write_hours(conn, rows, sensors, boiler_id, begin, end):
         for row in rows:
             copy.write_row(row)
             count += 1
+    # A partial KHD response does not revoke existing readings. Only values
+    # actually present in the reread can correct the overlap.
     changed = conn.execute("""
         WITH new_hours AS (
             INSERT INTO telemetry_hours(boiler_id,timestamp)
@@ -685,15 +703,10 @@ def write_hours(conn, rows, sensors, boiler_id, begin, end):
             WHERE (sensor_measurements.value_numeric,sensor_measurements.value_text)
                 IS DISTINCT FROM (EXCLUDED.value_numeric,EXCLUDED.value_text)
             RETURNING timestamp
-        ), removed AS (
-            DELETE FROM sensor_measurements m WHERE m.sensor_id=ANY(%s)
-              AND m.timestamp>%s AND m.timestamp<=%s AND NOT EXISTS (
-                 SELECT 1 FROM khd_values v WHERE (v.sensor_id,v.timestamp)=(m.sensor_id,m.timestamp))
-            RETURNING timestamp
         )
-        SELECT LEAST((SELECT min(timestamp) FROM new_hours), (SELECT min(timestamp) FROM changed),
-            (SELECT min(timestamp) FROM removed)) AS first_changed
-    """, (boiler_id, begin, end, [s["id"] for s in sensors.values()], begin, end)).fetchone()["first_changed"]
+        SELECT LEAST((SELECT min(timestamp) FROM new_hours),
+                     (SELECT min(timestamp) FROM changed)) AS first_changed
+    """, (boiler_id, begin, end)).fetchone()["first_changed"]
     publish_telemetry_revision(conn, boiler_id, changed)
     return count
 
@@ -891,7 +904,7 @@ def insert_missing(conn, boiler, rows):
                    count(*) AS inserted FROM added
         """, (boiler,)).fetchone()
         if result["first_changed"] is not None:
-            publish_telemetry_revision(conn, boiler, result["first_changed"])
+            publish_telemetry_revision(conn, boiler, result["first_changed"], restored=True)
     return result["inserted"]
 
 
@@ -997,13 +1010,30 @@ def sync_aligned(conn, store, source, scope, assigned, through, settings, stop, 
         group = {boiler: assigned[boiler] for boiler in starts}
         begin = min(starts.values())
         pair = (key, tuple(sorted(group)))
-        if len(group) < 2 or stop.is_set() or settings.group_pause.get(pair) == through:
+        if len(group) < 2 or stop.is_set():
             continue
         started = monotonic()
         try:
+            if schedule is not None and pair in schedule.waiting_pairs:
+                # One LIMIT 1 for the whole delayed pair. Never infer readiness of
+                # either boiler from the probe: the full read confirms each separately.
+                codes = [code for channels in group.values() for code in channels]
+                if source.latest_hour(codes, end, key if source.scoped else None) is None:
+                    logger.info("КХД: группа %s, с %s показаний пока нет, пакет не перечитываем",
+                                list(group), end)
+                    for boiler in group:
+                        handled[boiler] = positions[boiler][1]
+                        schedule.defer(boiler, handled[boiler])
+                    continue
+                schedule.waiting_pairs.discard(pair)
+                settings.group_pause.pop(pair, None)
+            elif settings.group_pause.get(pair) == through:
+                continue
             confirmed = read_group(conn, source, key, group, positions, starts, end, settings, stop)
         except (psycopg.Error, sqlite3.Error, ValueError, OSError):
             conn.rollback()
+            if schedule is not None:
+                schedule.waiting_pairs.discard(pair)
             settings.group_pause[pair] = through
             logger.exception("КХД: групповое чтение не удалось, повтор по котлам %s", list(group))
             continue
@@ -1012,6 +1042,9 @@ def sync_aligned(conn, store, source, scope, assigned, through, settings, stop, 
         if len(confirmed) != len(group):
             # A stalled feed should not cause a full reread of this group every minute.
             settings.group_pause[pair] = through
+        if (schedule is not None and not confirmed and end == through
+                and all(positions[b][1] == end - HOUR for b in group)):
+            schedule.waiting_pairs.add(pair)
         for boiler in group.keys() - confirmed:
             previous = positions[boiler][1]
             # With only one outstanding hour the batch already answered the freshness probe.
@@ -1032,6 +1065,7 @@ class PollSchedule:
     waiting: dict = field(default_factory=dict)
     boilers: set = field(default_factory=set)
     gaps_checked: set = field(default_factory=set)
+    waiting_pairs: set = field(default_factory=set)
 
     def ready(self, finished, target):
         now = monotonic()

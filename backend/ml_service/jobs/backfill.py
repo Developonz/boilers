@@ -1,15 +1,45 @@
 """Persistent hour-level work, independent of the in-memory inference queue."""
 
+import logging
 from uuid import uuid4
 
 import pandas as pd
 
 from shared.storage.keys import digest, lock_number
 
+logger = logging.getLogger("uvicorn.error")
+
 
 class HistoricalHours:
-    def __init__(self, store):
+    def __init__(self, store, repairs=None):
         self.store = store
+        self.repairs = repairs if getattr(repairs, "store", None) is not None else None
+        self.repair_config = digest([repairs.station, repairs.shift_hours, repairs.max_age_hours,
+                                     repairs.timezone]) if self.repairs else "disabled"
+
+    def _refresh_repairs(self, conn, boiler_id, seen, start_at):
+        """Reopen only hours that could use a changed snapshot, including active leases."""
+        changed = conn.execute("""
+            SELECT snapshot_at,updated_at FROM repair_snapshots
+            WHERE station=%s AND updated_at > COALESCE(%s::timestamptz,'-infinity')
+        """, (self.repairs.station, seen)).fetchall()
+        if not changed:
+            return None
+        shift = pd.Timedelta(hours=self.repairs.shift_hours)
+        age = pd.Timedelta(hours=self.repairs.max_age_hours)
+        starts = [self.store.timestamp(pd.Timestamp(row["snapshot_at"]) + shift) for row in changed]
+        # During the first upgrade keep receipts claimed after the snapshot was
+        # already visible (10 min lease and up to 30 s of repair cache lifetime).
+        reopened = conn.execute("""
+            DELETE FROM hourly_backfill q
+            USING unnest(%s::timestamptz[], %s::timestamptz[]) AS s(at,updated_at)
+            WHERE q.boiler_id=%s AND q.timestamp >= %s
+              AND q.timestamp BETWEEN s.at AND s.at + %s::interval
+              AND (%s OR q.status <> 'complete' OR q.retry_at - interval '10 minutes 30 seconds' <= s.updated_at)
+        """, (starts, [row["updated_at"] for row in changed], boiler_id, start_at, age.to_pytimedelta(), seen is not None))
+        conn.execute("UPDATE hourly_backfill_plans SET repairs_seen_at=%s WHERE boiler_id=%s",
+                     (max(row["updated_at"] for row in changed), boiler_id))
+        return reopened.rowcount
 
     def due(self, boiler_id, start, end, recipe, limit, *, through=None):
         until = self.store.timestamp(end)
@@ -20,7 +50,7 @@ class HistoricalHours:
                 (lock_number(digest(["hourly-backfill-plan", boiler_id])),),
             )
             previous = conn.execute(
-                "SELECT recipe,start_at FROM hourly_backfill_plans WHERE boiler_id=%s",
+                "SELECT recipe,start_at,repairs_seen_at,repairs_config FROM hourly_backfill_plans WHERE boiler_id=%s",
                 (boiler_id,),
             ).fetchone()
             latest = conn.execute(
@@ -33,7 +63,13 @@ class HistoricalHours:
             configured_start = start_at
             if start_at is None:
                 start_at = min(previous["start_at"], recent) if previous else recent
-            if previous and previous["recipe"] != recipe:
+            request = conn.execute("""
+                DELETE FROM hourly_recalculation_requests WHERE boiler_id=%s RETURNING first_hour
+            """, (boiler_id,)).fetchone()
+            if request and configured_start is None:
+                start_at = min(start_at, request["first_hour"])
+            config_changed = previous and previous["repairs_config"] not in (None, self.repair_config)
+            if previous and (previous["recipe"] != recipe or config_changed):
                 conn.execute("DELETE FROM hourly_backfill WHERE boiler_id=%s", (boiler_id,))
             if not previous or (recipe, start_at) != (previous["recipe"], previous["start_at"]):
                 conn.execute(
@@ -42,6 +78,15 @@ class HistoricalHours:
                        SET recipe=EXCLUDED.recipe,start_at=EXCLUDED.start_at""",
                     (boiler_id, recipe, start_at),
                 )
+            if not previous or previous["repairs_config"] != self.repair_config:
+                conn.execute("""
+                    UPDATE hourly_backfill_plans SET repairs_config=%s,repairs_seen_at=NULL
+                    WHERE boiler_id=%s
+                """, (self.repair_config, boiler_id))
+            refresh = None
+            if self.repairs is not None:
+                seen = previous["repairs_seen_at"] if previous and not config_changed else None
+                refresh = self._refresh_repairs(conn, boiler_id, seen, start_at)
             query = """SELECT h.timestamp FROM telemetry_hours h
                        LEFT JOIN hourly_backfill b USING(boiler_id,timestamp)
                        WHERE h.boiler_id=%s AND h.timestamp >= %s AND h.timestamp < %s
@@ -55,11 +100,18 @@ class HistoricalHours:
                 rows = conn.execute(query + " ORDER BY h.timestamp DESC LIMIT %s",
                                     (boiler_id, window_start, window_end, limit)).fetchall()
             else:
-                query += " ORDER BY h.timestamp LIMIT %s"
+                query += " ORDER BY (b.status IS NOT NULL), h.timestamp LIMIT %s"
                 recent_start = max(start_at, recent)
                 rows = conn.execute(query, (boiler_id, recent_start, until, limit)).fetchall()
                 if start_at < recent_start and len(rows) < limit:
                     rows.extend(conn.execute(query, (boiler_id, start_at, recent_start, limit - len(rows))).fetchall())
+        if request:
+            logger.info("Котёл %s, восстановлена телеметрия с %s, начало очереди %s",
+                        boiler_id, request["first_hour"], start_at)
+        if refresh is not None:
+            logger.info("Котёл %s, обновлены заявки, часов на пересчёт %s", boiler_id, refresh)
+            # Never wait for the in-memory snapshot lock while holding a pool connection.
+            self.repairs.invalidate()
         return [pd.Timestamp(row["timestamp"]).tz_convert(self.store.settings.timezone).tz_localize(None)
                 for row in rows]
 

@@ -742,6 +742,40 @@ class CatalogImportTest(unittest.TestCase):
             with patch("shared.telemetry.importer.import_boiler", side_effect=AssertionError("already imported")):
                 import_sources(self.owner, args)
 
+    def test_gap_reopens_old_history_and_repairs_only_reopen_affected_hours(self):
+        from data_service.warehouse import insert_missing
+        from shared.telemetry.repair_states import RepairSnapshots
+
+        with tempfile.TemporaryDirectory() as folder:
+            _, frame, boilers, _ = self.fixture(Path(folder))
+            unit = boilers[0].registry_id
+            import_boiler(self.owner, boilers[0], [])
+            first, second, last = list(frame.TimeValue)
+            until = last + pd.Timedelta(hours=1)
+            old = first - pd.Timedelta(days=20)
+            repairs = RepairSnapshots(Path(folder), store=self.runtime, station="test", shift_hours=5,
+                                      max_age_hours=1, timezone=self.runtime.settings.timezone)
+            queue = HistoricalHours(self.runtime, repairs)
+            self.assertEqual(queue.due(unit, None, until, "model", 10), [first, second, last])
+            with self.owner.connection() as conn:
+                sensor = conn.execute("SELECT id FROM sensors WHERE boiler_id=%s AND signal_type='numeric'",
+                                      (unit,)).fetchone()["id"]
+                self.assertEqual(insert_missing(conn, unit, [(sensor, self.owner.timestamp(old), 10., None)]), 1)
+            due = queue.due(unit, None, until, "model", 10)
+            self.assertEqual(due, [first, second, last, old])
+            for at in due:
+                queue.finish(unit, at, queue.claim(unit, at))
+            with self.owner.connection() as conn:
+                conn.execute("INSERT INTO repair_snapshots(station,snapshot_at,equipment) VALUES ('test',%s,'[]')",
+                             (second - pd.Timedelta(hours=5),))
+            self.assertEqual(queue.due(unit, None, until, "model", 10), [second, last])
+            for at in [second, last]:
+                queue.finish(unit, at, queue.claim(unit, at))
+            self.assertEqual(queue.due(unit, None, until, "model", 10), [])
+            with self.owner.connection() as conn:
+                conn.execute("UPDATE repair_snapshots SET updated_at=clock_timestamp() WHERE station='test'")
+            self.assertEqual(queue.due(unit, None, until, "model", 10), [second, last])
+
     def test_regressor_and_classifier_read_only_the_requested_prefix(self):
         from ml_service.regression.service import RegressorService
         from ml_service.risk.classifier import ClassifierService

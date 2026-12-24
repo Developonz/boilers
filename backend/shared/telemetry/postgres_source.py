@@ -120,6 +120,8 @@ class PostgresTelemetry:
                 bounds += f" AND timestamp {comparison} %s"
                 arguments.append(self.store.timestamp(value))
         with self.store.connection() as conn:
+            # The time grid and all per-channel arrays must see one committed snapshot.
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             times = conn.execute(
                 "SELECT timestamp FROM telemetry_hours WHERE boiler_id=%s" + bounds
                 + " ORDER BY timestamp",

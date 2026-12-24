@@ -73,7 +73,7 @@ def decode_boiler(conn, boiler, channels, labels, *, apply):
         ) SELECT min(timestamp) AS first_changed,count(*) AS n FROM modified
     """, (boiler,)).fetchone()
     if result["first_changed"] is not None:
-        publish_telemetry_revision(conn, boiler, result["first_changed"])
+        publish_telemetry_revision(conn, boiler, result["first_changed"], restored=True)
     return result["n"], unresolved
 
 

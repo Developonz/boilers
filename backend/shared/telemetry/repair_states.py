@@ -93,6 +93,11 @@ class RepairSnapshots:
             return t+pd.Timedelta(hours=self.shift_hours)
         except (ValueError,TypeError,OverflowError):return None
 
+    def invalidate(self):
+        """Force the next lookup to recheck the committed station snapshots."""
+        with self._lock:
+            self._next_check = 0
+
     def _reload(self):
         if self.store is not None:
             if monotonic() < self._next_check:

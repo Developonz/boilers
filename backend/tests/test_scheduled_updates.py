@@ -17,7 +17,7 @@ from data_service.decode_states import repair
 from data_service.fill_channels import fill
 from data_service.repair_import import sync_repairs
 from data_service.score_report import report
-from data_service.warehouse import OpcWarehouse, WarehouseSettings, sync_once
+from data_service.warehouse import OpcWarehouse, PollSchedule, WarehouseSettings, sync_once, write_hours
 from ml_service.jobs.monthly_inputs import RepairLabels, write_snapshot
 from ml_service.regression.artifacts import deployed_regressor, regressor_candidates
 from ml_service.repair_report import report as repair_report
@@ -28,6 +28,29 @@ from shared.telemetry.repair_states import RepairSnapshots
 
 
 class ScheduledDeploymentTest(unittest.TestCase):
+    def test_broken_classifier_affects_only_its_hours_and_confirmation_tail(self):
+        from types import SimpleNamespace
+        from ml_service.jobs.history_batch import _risk_block
+
+        hours = pd.date_range("2026-10-01", periods=6, freq="h")
+        old, new = Path("old"), Path("new")
+        config = {"options": {"alarm_persist_hours": 2}, "preparation": {"step": "1h"},
+                  "units": {"KA": {}}, "available_at": str(hours[0])}
+        versions = [(hours[0], old, config), (hours[2], new, config)]
+        def select(versions, at):
+            active = [v for v in versions if v[0] <= at]
+            return (*active[-1], .5, "test") if active else None
+        head = SimpleNamespace(settings={}, _select=select,
+                               _raw=lambda *a, **kw: pd.DataFrame({"TimeValue": hours}))
+        runtime = SimpleNamespace(_dashboard_inference_lock=threading.Lock(),
+                                  predict=lambda *a, **kw: (pd.DataFrame({"score": .9}, index=hours), []))
+        errors = {}
+        with patch("ml_service.jobs.history_batch.load_classifier", side_effect=[ValueError("bad export"), runtime]), \
+             patch("ml_service.jobs.history_batch.artifact_identity", return_value="ok"):
+            result = _risk_block(hours, versions, head, ("db", 1, 0, 0), failures=errors)
+        self.assertEqual(set(errors), set(hours[:3]))
+        self.assertTrue(result[hours[3]]["confirmed"])
+
     def test_new_bundle_keeps_previous_hours_on_previous_model(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(
             os.environ, MONTHLY_MODELS_ROOT=folder
@@ -309,6 +332,25 @@ class WarehouseIntegrationTest(unittest.TestCase):
                     self.assertEqual(read.call_count, 1)
                     self.assertEqual(set(read.call_args.args[2]), {"1", "2"})
                 self.assertEqual([r["value_numeric"] for r in results() if r["timestamp"] == first], [15])
+                # Both boilers delayed: retry with a single probe, then commit only the ready boiler.
+                target += pd.Timedelta(hours=1)
+                schedule = PollSchedule()
+                with self.assertLogs("uvicorn.error.warehouse", level="INFO") as logs:
+                    self.assertFalse(sync_once(store, options, target, stop, schedule=schedule))
+                self.assertTrue(any("2026-01-03 09:00:00+00:00" in line and "нет качества" in line
+                                    for line in logs.output))
+                schedule.waiting.clear()
+                with patch.object(OpcWarehouse, "_read", side_effect=AssertionError("duplicate batch")), \
+                     patch.object(OpcWarehouse, "latest_hour", autospec=True, side_effect=OpcWarehouse.latest_hour) as probe:
+                    self.assertFalse(sync_once(store, options, target, stop, schedule=schedule))
+                    self.assertEqual(probe.call_count, 1)
+                    self.assertEqual(set(probe.call_args.args[1]), {"1", "2"})
+                with store.connection() as conn:
+                    conn.execute("INSERT INTO value_opc VALUES (151,1,192,'2026-01-03 10:00',150)")
+                schedule.waiting.clear()
+                finished = {}
+                self.assertFalse(sync_once(store, options, target, stop, schedule=schedule, finished=finished))
+                self.assertEqual(finished, {ids[0]: target})
             finally:
                 store.close()
                 admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
@@ -397,6 +439,11 @@ class WarehouseIntegrationTest(unittest.TestCase):
                     self.assertEqual(rows[1]["value_text"], "Вкл")
                 sync_once(store, options, through, stop)
                 with store.connection() as conn:
+                    self.assertEqual(conn.execute("SELECT revision FROM telemetry_revisions").fetchone()["revision"], 1)
+                with store.connection() as conn:
+                    write_hours(conn, [], boiler, through - pd.Timedelta(hours=1), through)
+                    self.assertEqual(conn.execute("SELECT timestamp,value_numeric,value_text "
+                                                  "FROM sensor_measurements ORDER BY sensor_id").fetchall(), rows)
                     self.assertEqual(conn.execute("SELECT revision FROM telemetry_revisions").fetchone()["revision"], 1)
                 admin.execute("UPDATE value_opc SET curr_value=24 WHERE time_value='2026-11-06 10:15'")
                 sync_once(store, options, through, stop)

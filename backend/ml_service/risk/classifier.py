@@ -121,9 +121,12 @@ class ClassifierService:
         key = (*data_key, tuple(columns), through if bounded else None)
         if key != self._data_key:
             # Historical batches validate this prefix under the revision lock when saving.
-            self._data = (self.path.read(columns, end=through) if bounded
-                          else read_telemetry(self.path, columns=columns))
-            self._data_key = key
+            frame = (self.path.read(columns, end=through) if bounded
+                     else read_telemetry(self.path, columns=columns))
+            if bounded and not self.path.matches_window(data_key, through):
+                from shared.storage.database import DatabaseUnavailable
+                raise DatabaseUnavailable("Изменились входные данные классификатора при чтении")
+            self._data, self._data_key = frame, key
         return self._data
 
     def evaluate(self, at=None):
@@ -216,7 +219,7 @@ class ClassifierService:
             if unit not in local_config["units"]:
                 history.extend(dict(time=t, score=None, threshold=None) for t in times)
                 continue
-            local_raw = self._raw(local_config, unit, data_key)
+            local_raw = self._raw(local_config, unit, data_key, through=at)
             runtime = load_classifier(path)
             # Independent classifiers must not hold a process-wide lock during
             # feature construction. A shared group export still has one lock.

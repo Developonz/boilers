@@ -75,7 +75,7 @@ class DashboardRuntime:
             fleet,
             self.calculations.automatic_hour,
             operating_state=self.repair_at,
-            backlog=HistoricalHours(store) if settings.database_catalog else None,
+            backlog=HistoricalHours(store, repairs) if settings.database_catalog else None,
             recipe=self.snapshots.backfill_recipe,
             calculate_batch=self.calculate_history_block if settings.bulk_history else None,
             can_schedule=self.calculations.queue.has_background_slot,

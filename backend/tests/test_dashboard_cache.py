@@ -271,6 +271,26 @@ class DashboardCacheTests(unittest.TestCase):
         self.assertEqual(snapshot["cacheSource"], "computed")
         self.assertEqual(snapshot["_source_version"], list(version))
 
+    def test_postgres_append_during_inference_keeps_only_unchanged_prefix(self):
+        from unittest.mock import patch
+        from shared.telemetry.postgres_source import PostgresTelemetry
+
+        path = PostgresTelemetry(self.store, 1, {})
+        self.boiler.service.hourly_path = path
+        self.store.dashboard_hour = lambda *args, **kwargs: None
+        old, new = ("postgresql:test", 6, 0, 0), ("postgresql:test", 7, 0, 0)
+        for safe in (True, False):
+            cache = DashboardSnapshotCache(self.store, hourly_renderer=lambda *args: None)
+            with (patch("ml_service.dashboard.snapshot_cache.telemetry_moment", return_value=(self.at, {})),
+                  patch("ml_service.dashboard.snapshot_cache.file_version", side_effect=[old, new]),
+                  patch.object(path, "matches_window", return_value=safe) as check,
+                  patch.object(cache, "model_identity", return_value="model"),
+                  patch("ml_service.dashboard.health_history.save_hour", return_value=False) as save):
+                snapshot = cache.get(self.at, self.boiler, self.compute)
+                check.assert_called_once_with(old, self.at)
+                self.assertEqual(save.called, safe)
+                self.assertEqual("retry" in snapshot["storage"], not safe)
+
     def test_queue_revision_detects_repair_and_weight_changes_without_native_load(self):
         repair_version = [1]
         cache = DashboardSnapshotCache(self.store, operating_revision=lambda: repair_version[0])
