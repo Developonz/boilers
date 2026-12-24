@@ -6,9 +6,9 @@ import os
 import sqlite3
 import threading
 from bisect import bisect_right
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from itertools import chain, groupby, islice
@@ -424,7 +424,7 @@ class OpcWarehouse:
         if not require_samples:
             self.carry[cache_key] = (end, previous)
 
-    def _stage(self, db, sensors, scope, boundaries, settings, stop, *, confirmed=None):
+    def _stage(self, db, sensors, scope, boundaries, settings, stop, *, confirmed=None, gap_pair=False):
         # Order on local disk by three-hour calculation window, channel and time.
         # One cursor covers all batches, including the initial carry-in period.
         start, end = boundaries[0], boundaries[-1]
@@ -438,8 +438,8 @@ class OpcWarehouse:
         if confirmed is not None and end - start <= (settings.overlap + 3) * HOUR:
             history = min(history, 3 * HOUR)
         before = start - history
-        if confirmed is not None:
-            # Reuse raw boundary values across hourly polls, never the previous hourly mean.
+        # Contiguous history batches can reuse raw boundary samples too.
+        if confirmed is not None or gap_pair:
             cached = [self.seed_cache.get((scope, k)) for k in sensors]
             if cached and all(entry and before <= entry[0] <= start for entry in cached):
                 before = min(entry[0] for entry in cached)
@@ -744,8 +744,9 @@ class GapTask:
     missing: dict
 
 
-def plan_gap(conn, boiler, sensors, through, settings):
-    window = gap_window(conn, boiler, through, settings)
+def plan_gap(conn, boiler, sensors, through, settings, *, window=None):
+    if window is None:
+        window = gap_window(conn, boiler, through, settings)
     if not window:
         conn.commit()
         logger.info("КХД: котёл %s, проверка пропусков отложена, нет интервала от %s до %s",
@@ -785,7 +786,7 @@ def finish_gap(conn, task, rows):
                 boiler, end, count, limit)
 
 
-def repair_gap(conn, source, task, settings, stop):
+def read_gap(source, task, settings, stop):
     _, begin, end, _ = task.window
     source = copy(source)
     source.seed_cache = settings.gap_seeds.setdefault(task.boiler, {})
@@ -795,8 +796,7 @@ def repair_gap(conn, source, task, settings, stop):
         evidence = None if len(task.active) == (end - begin) // HOUR else task.active
         for _, batch in source.batches(task.missing, begin, end, settings, stop, active_hours=evidence):
             rows.extend(r for r in batch if r[:2] not in task.existing)
-    if not stop.is_set():
-        finish_gap(conn, task, rows)
+    return rows
 
 
 def read_gap_pair(source, scope, tasks, settings, stop):
@@ -812,7 +812,7 @@ def read_gap_pair(source, scope, tasks, settings, stop):
     boundaries, commits = source._boundaries(begin, end, settings)
     results = {}
     with closing(sqlite3.connect("")) as db:
-        previous = source._stage(db, sensors, scope, boundaries, settings, stop)
+        previous = source._stage(db, sensors, scope, boundaries, settings, stop, gap_pair=True)
         if stop.is_set():
             return {}
         db.execute("CREATE INDEX raw_order ON raw_data(block, code, at)")
@@ -833,25 +833,50 @@ def read_gap_pair(source, scope, tasks, settings, stop):
     return results
 
 
-def repair_history(conn, source, scope, assigned, through, store, settings, stop, errors, checked):
+@contextmanager
+def gap_lock(conn, *, wait=False):
+    """Serialise historical scans without blocking the live warehouse reader."""
+    key = lock_number("monitoring/warehouse-gaps")
+    if wait:
+        conn.execute("SELECT pg_advisory_lock(%s)", (key,))
+        acquired = True
+    else:
+        acquired = conn.execute("SELECT pg_try_advisory_lock(%s) AS ok", (key,)).fetchone()["ok"]
+    conn.commit()
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            conn.rollback()
+            conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
+            conn.commit()
+
+
+def repair_history(conn, source, scope, assigned, through, store, settings, stop, checked,
+                   *, window=None, completed=None):
     groups = {}
+    added = 0
     for boiler, matching in assigned.items():
         if stop.is_set():
             return
         if boiler in checked:
             continue
-        if boiler in errors:
-            logger.warning("КХД: котёл %s, проверка пропусков отложена из-за ошибки загрузки", boiler)
-            continue
         try:
-            _, watermark, _ = sync_position(conn, boiler, store, settings)
-            logger.info("КХД: котёл %s, проверка пропусков, местная граница %s, цель %s",
-                        boiler, watermark, through)
-            task = plan_gap(conn, boiler, matching, min(through, watermark), settings)
+            limit = through
+            if window is None:
+                _, watermark, _ = sync_position(conn, boiler, store, settings)
+                limit = min(through, watermark)
+                logger.info("КХД: котёл %s, проверка пропусков, местная граница %s, цель %s",
+                            boiler, watermark, through)
+            task = plan_gap(conn, boiler, matching, limit, settings, window=window)
             if task is None:
                 checked.add(boiler)
+                if completed is not None:
+                    completed.add(boiler)
                 continue
             _, begin, end, _ = task.window
+            logger.info("КХД: котёл %s, проверка пропусков %s — %s, пустых часов %d, каналов с пропусками %d",
+                        boiler, begin + HOUR, end, (end - begin) // HOUR - len(task.active), len(task.missing))
             if settings.group_read and task.missing and end - begin <= settings.bulk_hours * HOUR:
                 key = pair_key(scope, source, matching)
             else:
@@ -859,8 +884,10 @@ def repair_history(conn, source, scope, assigned, through, store, settings, stop
             groups.setdefault((key, begin, end), []).append(task)
         except Exception:
             conn.rollback()
+            if window is not None:
+                raise
             logger.exception("КХД: ошибка планирования пропусков котла %s", boiler)
-    for ((key, _), _, _), tasks in groups.items():
+    for ((key, _), begin, end), tasks in groups.items():
         if stop.is_set():
             return
         results = {}
@@ -873,14 +900,28 @@ def repair_history(conn, source, scope, assigned, through, store, settings, stop
             if stop.is_set():
                 return
             try:
-                if task.boiler in results:
-                    finish_gap(conn, task, results[task.boiler])
+                rows = results.get(task.boiler)
+                if rows is None:
+                    rows = read_gap(source, task, settings, stop)
+                if stop.is_set():
+                    return
+                if window is None:
+                    finish_gap(conn, task, rows)
+                    if completed is not None and end >= task.window[3]:
+                        completed.add(task.boiler)
                 else:
-                    repair_gap(conn, source, task, settings, stop)
+                    count = insert_missing(conn, task.boiler, rows) if rows else 0
+                    added += count
+                    remaining = ((end - begin) // HOUR) * len(assigned[task.boiler]) - len(task.existing) - count
+                    logger.info("КХД: котёл %s, добавлено %d, осталось пропусков в пакете %d",
+                                task.boiler, count, remaining)
                 checked.add(task.boiler)
             except Exception:
                 conn.rollback()
+                if window is not None:
+                    raise
                 logger.exception("КХД: ошибка догрузки пропуска котла %s", task.boiler)
+    return added
 
 
 def insert_missing(conn, boiler, rows):
@@ -1160,8 +1201,12 @@ def sync_once(store, settings, through, stop, *, finished=None, schedule=None) -
                         errors.append(boiler)
             if settings.repair_gaps is True:
                 checked = schedule.gaps_checked if schedule is not None else set()
-                for scope, assigned in plans:
-                    repair_history(local, source, scope, assigned, through, store, settings, stop, errors, checked)
+                with gap_lock(local) as acquired:
+                    if acquired:
+                        for scope, assigned in plans:
+                            repair_history(local, source, scope, assigned, through, store, settings, stop, checked)
+                    else:
+                        logger.info("КХД: проверка пропусков уже выполняется отдельно")
             if errors:
                 raise RuntimeError(f"Синхронизация завершилась с ошибками у котлов: {errors}")
             return caught_up and not stop.is_set()
@@ -1170,11 +1215,101 @@ def sync_once(store, settings, through, stop, *, finished=None, schedule=None) -
             local.execute("SELECT pg_advisory_unlock(%s)", (key,))
 
 
+def _gap_rounds(store, settings, stop, idle, status, deadlines):
+    """Keep a single remote connection while advancing one interval per pair per round."""
+    boilers = warehouse_sensors(store, settings.station)
+    with psycopg.connect(**settings.connection, autocommit=True) as remote:
+        source = OpcWarehouse(remote, settings)
+        pairs = {}
+        for scope, group in source_groups(source, boilers).items():
+            try:
+                assigned = match_channels(source, group, scope)
+                for boiler, channels in assigned.items():
+                    _, pair = pair_key(scope, source, channels)
+                    pairs.setdefault((scope, pair), {})[boiler] = channels
+            except Exception:
+                logger.exception("КХД: проверка пропусков, ошибка справочника источника %s", scope)
+        matched = {b for group in pairs.values() for b in group}
+        for boiler in boilers.keys() - matched:
+            deadlines[boiler] = monotonic() + 300
+        while not stop.is_set():
+            now = monotonic()
+            due = {b for b in matched if deadlines.get(b, 0) <= now}
+            if not due:
+                return min(deadlines[b] for b in boilers)
+            for (scope, _), group in pairs.items():
+                pending = {b: channels for b, channels in group.items() if b in due}
+                if not pending:
+                    continue
+                while not idle.is_set() and not stop.is_set():
+                    status.update(state="waiting_live")
+                    stop.wait(1)
+                if stop.is_set():
+                    return
+                checked, completed = set(), set()
+                status.update(state="running", boilers=sorted(pending))
+                target = settings.through(pd.Timestamp.now(tz="UTC"))
+                with store.connection() as local, gap_lock(local) as acquired:
+                    if not acquired:
+                        status.update(state="locked")
+                        return monotonic() + 60
+                    repair_history(local, source, scope, pending, target, store, settings, stop,
+                                   checked, completed=completed)
+                if stop.is_set():
+                    return
+                for boiler in completed:
+                    deadlines[boiler] = monotonic() + 3600
+                    logger.info("КХД: котёл %s, проверка пропусков завершена, повтор через час", boiler)
+                for boiler in pending.keys() - checked:
+                    deadlines[boiler] = monotonic() + 300
+                    logger.warning("КХД: котёл %s, повтор проверки пропусков через 5 мин", boiler)
+                status["checked_boilers"] = sorted(checked)
+
+
+def _gap_loop(store, settings, stop, idle, status):
+    deadlines = {}
+    while not stop.is_set():
+        if not idle.is_set():
+            status.update(state="waiting_live")
+            stop.wait(1)
+            continue
+        try:
+            wake = _gap_rounds(store, settings, stop, idle, status, deadlines)
+            if wake is None:
+                return
+            if status.get("state") != "locked":
+                status.update(state="waiting", boilers=[])
+            stop.wait(max(0, wake - monotonic()))
+        except Exception:
+            status.update(state="retrying")
+            logger.exception("КХД: ошибка проверки пропусков, повтор через минуту")
+            stop.wait(60)
+
+
 def warehouse_loop(store, settings, stop, status=None):
     status = {} if status is None else status
     logger.info("КХД: проверка пропусков %s, начало %s",
                 "включена" if settings.repair_gaps else "отключена",
                 settings.gap_from or "с первого локального часа")
+    status["gaps"] = {"enabled": settings.repair_gaps is True,
+                      "from": str(settings.gap_from) if settings.gap_from is not None else None}
+    idle = threading.Event()
+    worker = None
+    if settings.repair_gaps is True:
+        worker = threading.Thread(target=_gap_loop, name="warehouse-gaps", daemon=True,
+                                  args=(store, settings, stop, idle, status["gaps"]))
+        worker.start()
+        # The foreground loop owns the live watermark. --once still checks one interval.
+        settings = replace(settings, repair_gaps=False)
+    try:
+        _live_loop(store, settings, stop, status, idle)
+    finally:
+        if worker is not None:
+            stop.set()
+            worker.join()
+
+
+def _live_loop(store, settings, stop, status, idle):
     completed = None
     finished = {}
     schedule = PollSchedule()
@@ -1185,6 +1320,7 @@ def warehouse_loop(store, settings, stop, status=None):
             schedule = PollSchedule()
             last_target = target
         if completed != target and schedule.ready(finished, target):
+            idle.clear()
             try:
                 status.update(state="running", target=target.isoformat())
                 if sync_once(store, settings, target, stop, finished=finished, schedule=schedule):
@@ -1197,6 +1333,7 @@ def warehouse_loop(store, settings, stop, status=None):
                 status.update(state="retrying")
                 logger.exception("КХД: синхронизация не завершена, повтор через минуту")
             finally:
+                idle.set()
                 status.update(waiting_boilers=sorted(schedule.waiting),
                               finished_boilers=sorted(b for b in schedule.boilers if finished.get(b) == target))
         stop.wait(60)

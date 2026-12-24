@@ -1,9 +1,65 @@
 """docker compose exec -T ml-service python - --boiler 4 < check_kts.py"""
 import argparse
 import gc
+from contextlib import contextmanager
 from dataclasses import replace
+from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
+
+
+@contextmanager
+def trace_scale(core):
+    """Observe the last scored row in this diagnostic process, including robust reweighting."""
+    trace = {}
+    model = getattr(core, "state", {}).get("model")
+    kernel = getattr(model, "kernel", None)
+    if (getattr(kernel, "spread_mode", None) != "local"
+            or not hasattr(kernel, "_spread") or not hasattr(kernel, "_estimate")):
+        yield trace
+        return
+    estimate, spread = kernel._estimate, kernel._spread
+    trace.update(mode=kernel.mode, minimum=getattr(kernel, "spread_min_effective", 5.0))
+
+    def measured(mean, second, den, squared_weights):
+        result = spread(mean, second, den, squared_weights)
+        trace["current"] = np.square(den[-1].astype(float)) / np.maximum(squared_weights[-1], 1e-300)
+        return result
+
+    def observe(*args, **kwargs):
+        trace.pop("current", None)
+        result = estimate(*args, **kwargs)
+        if not isinstance(result, tuple):
+            return result
+        # A robust second pass replaces only channels with a finite new expectation.
+        # For sparse batches the last row may have been skipped altogether.
+        valid = np.isfinite(result[0][-1])
+        if kwargs.get("flagged") is None:
+            trace["effective"] = np.full(valid.shape, np.nan)
+        current = trace.get("current")
+        if current is not None and current.shape == valid.shape and "effective" in trace:
+            trace["effective"][valid] = current[valid]
+        return result
+
+    with patch.object(kernel, "_spread", measured), patch.object(kernel, "_estimate", observe):
+        yield trace
+
+
+def scale_report(hour, trace):
+    fields = [f"{key}={value}" for key, value in hour.items() if str(key).startswith("aakr_")]
+    if fields:
+        print("  " + " | ".join(fields))
+    if "effective" not in trace:
+        return
+    values = trace["effective"]
+    finite = values[np.isfinite(values)]
+    if not len(finite):
+        return
+    minimum = trace["minimum"]
+    print(f"  ААКР {trace['mode']} | эффективные аналоги для разброса по каналам "
+          f"мин {finite.min():.3f}, медиана {np.median(finite):.3f}, макс {finite.max():.3f} | "
+          f"требуется {minimum:g} | ниже минимума {int((finite < minimum).sum())}/{len(finite)}")
 
 
 def inputs_report(core, at):
@@ -61,7 +117,9 @@ def diagnose(service, requested):
     if not lm.cfg.get("causal_cleaning") and lm.cfg.get("version") != "02-v4":
         cols = [c for c in numeric if c in lm.inputs and c not in lm.state_columns]
         frame, _ = service._clean(frame, cols)
-    result = lm.model.score(frame)
+    core = getattr(lm.model, "core", lm.model)
+    with trace_scale(core) as trace:
+        result = lm.model.score(frame)
     view = lm.view["name"]
     hour = result.hourly[view].loc[at]
     print(f"  {view} | режим {result.mode.loc[at]} | покрытие {hour.get('покрытие')} | "
@@ -70,7 +128,9 @@ def diagnose(service, requested):
         expected = result.expected.loc[at]
         print("  " + " | ".join(f"{key} {group.count()}/{len(group)}"
                                 for key, group in expected.groupby(level=1)))
-    print("  " + inputs_report(getattr(lm.model, "core", lm.model), at))
+        if expected.xs("ожидание", level=1).notna().any():
+            scale_report(hour, trace)
+    print("  " + inputs_report(core, at))
 
 
 def main():

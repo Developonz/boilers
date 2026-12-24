@@ -14,6 +14,41 @@ from ml_service.regression.types import M_RUN, M_STOP, no_estimate_reason
 
 
 class WarehouseTests(unittest.TestCase):
+    def test_gap_worker_yields_to_live_and_retries_only_failed_boiler(self):
+        settings, store, stop = MagicMock(), MagicMock(), MagicMock()
+        settings.connection = {}
+        stop.is_set.return_value = False
+        idle = threading.Event()
+        idle.set()
+        stop.wait.side_effect = lambda seconds: idle.set()
+        deadlines, visits = {}, []
+        channels = {b: {str(b): {"boiler_id": b, "boiler_name": f"КА-{b}"}} for b in (1, 2, 3)}
+
+        def scan(conn, source, scope, pending, target, db, cfg, event, checked, *, completed):
+            self.assertTrue(idle.is_set())
+            visits.append(sorted(pending))
+            if len(visits) == 1:
+                idle.clear()
+                checked.add(2)  # boiler 1 failed, boiler 2 has more history
+            else:
+                checked.update(pending)
+                completed.update(pending)
+
+        with (
+            patch.object(wh, "warehouse_sensors", return_value=channels),
+            patch.object(wh, "match_channels", return_value=channels),
+            patch.object(wh.psycopg, "connect"),
+            patch.object(wh, "OpcWarehouse") as factory,
+            patch.object(wh, "repair_history", side_effect=scan),
+            patch.object(wh, "monotonic", return_value=100),
+        ):
+            factory.return_value.scoped = factory.return_value.use_dictionary = False
+            wake = wh._gap_rounds(store, settings, stop, idle, {}, deadlines)
+            self.assertEqual(visits, [[1, 2], [3], [2]])
+            stop.wait.assert_called_once_with(1)
+            self.assertEqual(wake, 400)
+            self.assertEqual(deadlines, {1: 400, 2: 3700, 3: 3700})
+
     def test_gap_start_and_persistent_cursor(self):
         env = {"KHD_HOST": "test", "KHD_USER": "test", "KHD_GAP_REPAIR_ENABLED": "true",
                "KHD_GAP_REPAIR_FROM": "2026-12-01", "KHD_BATCH_HOURS": "24"}
@@ -232,3 +267,8 @@ class WarehouseTests(unittest.TestCase):
         reason = no_estimate_reason(M_RUN, model, {"Пар": 180, "a": 0}, {"покрытие": .35}, ["b"])
         self.assertIn("35.0%", reason)
         self.assertIn("1 из 2", reason)
+        hour = {"aakr_local_scale_coverage": 0, "aakr_supported": True,
+                "aakr_context_distance": 1.294016, "aakr_support_limit": 1.83037}
+        self.assertIn("локальный разброс", no_estimate_reason(M_RUN, model, {"Пар": 180}, hour))
+        hour.update(aakr_supported=False, aakr_context_distance=2.0)
+        self.assertIn("вне обученной области", no_estimate_reason(M_RUN, model, {"Пар": 180}, hour))

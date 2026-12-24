@@ -49,6 +49,13 @@ def no_estimate_reason(mode, lm, inputs, hour, missing=()):
         return f"пуск котла (первые {duration} ч после включения)" if duration else "пуск котла"
     if mode not in (M_RUN, M_PRESTOP):
         return "не определён рабочий режим котла"
+    if _finite(hour.get("aakr_local_scale_coverage")) == 0:
+        distance = _finite(hour.get("aakr_context_distance"))
+        limit = _finite(hour.get("aakr_support_limit"))
+        if distance is not None and limit is not None and distance > limit:
+            return f"ААКР: режим вне обученной области (расстояние {distance:.3g}, предел {limit:.3g})"
+        if _finite(hour.get("aakr_supported")) == 1:
+            return "ААКР: режим распознан, но локальный разброс недоступен для всех каналов"
     reasons = []
     coverage = _finite(hour.get("покрытие"))
     if coverage is not None:

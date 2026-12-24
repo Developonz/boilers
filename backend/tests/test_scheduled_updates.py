@@ -17,6 +17,8 @@ from data_service.decode_states import repair
 from data_service.fill_channels import fill
 from data_service.repair_import import sync_repairs
 from data_service.score_report import report
+from data_service.fill_history import fill_history
+from data_service import warehouse as wh
 from data_service.warehouse import OpcWarehouse, PollSchedule, WarehouseSettings, sync_once, write_hours
 from ml_service.jobs.monthly_inputs import RepairLabels, write_snapshot
 from ml_service.regression.artifacts import deployed_regressor, regressor_candidates
@@ -332,6 +334,22 @@ class WarehouseIntegrationTest(unittest.TestCase):
                     self.assertEqual(read.call_count, 1)
                     self.assertEqual(set(read.call_args.args[2]), {"1", "2"})
                 self.assertEqual([r["value_numeric"] for r in results() if r["timestamp"] == first], [15])
+                # A manual pass must also recover fully absent hours, without
+                # overwriting existing readings or moving either scheduler cursor.
+                def positions():
+                    with store.connection() as conn:
+                        return [conn.execute(f"SELECT * FROM {name} ORDER BY boiler_id").fetchall()
+                                for name in ("warehouse_gap_progress", "warehouse_sync_checkpoints")]
+                before = positions()
+                with store.connection() as conn:
+                    conn.execute("DELETE FROM sensor_measurements WHERE timestamp=%s", (second,))
+                    conn.execute("DELETE FROM telemetry_hours WHERE timestamp=%s", (second,))
+                manual = replace(options, batch_hours=1)
+                with patch.object(WarehouseSettings, "through", return_value=target):
+                    self.assertEqual(fill_history(store, manual, first, second + pd.Timedelta(hours=1)), 2)
+                    self.assertEqual(fill_history(store, manual, first, second + pd.Timedelta(hours=1)), 0)
+                self.assertEqual(positions(), before)
+                self.assertEqual([r["value_numeric"] for r in results() if r["timestamp"] == second], [100, None])
                 # Both boilers delayed: retry with a single probe, then commit only the ready boiler.
                 target += pd.Timedelta(hours=1)
                 schedule = PollSchedule()
@@ -503,6 +521,24 @@ class WarehouseIntegrationTest(unittest.TestCase):
                     self.assertEqual([r["timestamp"].hour for r in states], [6, 7, 8])
                     cursor = conn.execute("SELECT next_hour FROM warehouse_gap_progress").fetchone()
                     self.assertEqual(cursor["next_hour"], through - pd.Timedelta(hours=1))
+                    self.assertEqual(conn.execute("SELECT through_at FROM warehouse_sync_checkpoints").fetchone()["through_at"], through)
+                # Resume a partially completed pass, advancing the remaining three
+                # one-hour batches immediately and then sleeping for one hour.
+                with store.connection() as conn:
+                    conn.execute("UPDATE warehouse_gap_progress SET next_hour='2026-11-06 07:00Z'")
+                    conn.execute("DELETE FROM sensor_measurements WHERE timestamp='2026-11-06 08:00Z'")
+                idle = threading.Event()
+                idle.set()
+                with (patch.object(wh, "monotonic", return_value=100),
+                      patch.object(WarehouseSettings, "through", return_value=through),
+                      patch.object(wh, "finish_gap", wraps=wh.finish_gap) as commit):
+                    wake = wh._gap_rounds(store, replace(repair, batch_hours=1), stop, idle, {}, {})
+                    self.assertEqual(wake, 3700)
+                    self.assertEqual([call.args[1].window[2].hour for call in commit.call_args_list], [7, 8, 9])
+                with store.connection() as conn:
+                    restored = conn.execute("SELECT value_numeric FROM sensor_measurements "
+                                            "WHERE timestamp='2026-11-06 08:00Z' AND value_numeric IS NOT NULL")
+                    self.assertEqual(restored.fetchone()["value_numeric"], 42)
                     self.assertEqual(conn.execute("SELECT through_at FROM warehouse_sync_checkpoints").fetchone()["through_at"], through)
             finally:
                 store.close()
