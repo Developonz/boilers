@@ -14,6 +14,29 @@ from ml_service.regression.types import M_RUN, M_STOP, no_estimate_reason
 
 
 class WarehouseTests(unittest.TestCase):
+    def test_gap_start_and_persistent_cursor(self):
+        env = {"KHD_HOST": "test", "KHD_USER": "test", "KHD_GAP_REPAIR_ENABLED": "true",
+               "KHD_GAP_REPAIR_FROM": "2026-12-01", "KHD_BATCH_HOURS": "24"}
+        with patch.dict(os.environ, env, clear=True):
+            cfg = wh.WarehouseSettings.from_env("Asia/Irkutsk")
+            os.environ["KHD_GAP_REPAIR_FROM"] = "2026-12-01 12:30"
+            with self.assertRaisesRegex(ValueError, "KHD_GAP_REPAIR_FROM"):
+                wh.WarehouseSettings.from_env("Asia/Irkutsk")
+        first = pd.Timestamp("2026-11-30 16:00Z")
+        self.assertEqual(cfg.gap_from, first)
+        db = MagicMock()
+        target = first + 28 * wh.HOUR
+        last = target - 2 * wh.HOUR
+        db.execute.return_value.fetchone.side_effect = [
+            None, {"next_hour": first + 24 * wh.HOUR, "pass_end": last},
+            {"next_hour": last + wh.HOUR, "pass_end": last}]
+        self.assertEqual(wh.gap_window(db, 1, target, cfg),
+                         (first, first - wh.HOUR, first + 23 * wh.HOUR, last))
+        self.assertEqual(wh.gap_window(db, 1, target + wh.HOUR, cfg),
+                         (first, first + 23 * wh.HOUR, last, last))
+        self.assertEqual(wh.gap_window(db, 1, target + wh.HOUR, cfg)[1], first - wh.HOUR)
+        self.assertIsNone(wh.gap_window(db, 1, first, cfg))
+
     def test_disabled_service_and_command_do_not_connect(self):
         env = {"KHD_ENABLED": "false", "KHD_HOST": "unused", "TELEMETRY_IMPORT_ENABLED": "false"}
         with (

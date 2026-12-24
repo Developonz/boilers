@@ -93,7 +93,7 @@ class TestDiscreteSources(TestCase):
         with patch.object(source, "_read", read), self.assertLogs(wh.logger, level="WARNING"):
             rows = list(source.aggregate(sensors, start, start + 5 * wh.HOUR, self.settings))
         self.assertEqual([(r[1], r[2]) for r in rows],
-                         [(start + n * wh.HOUR, v) for n, v in enumerate([10, 20, 20, 20], 1)])
+                         [(start + n * wh.HOUR, v) for n, v in enumerate([10, 20, 20, 20, 20], 1)])
 
     def test_bulk_matches_small_windows_and_retries_without_duplicates(self):
         source = self.source(table="")
@@ -128,6 +128,32 @@ class TestDiscreteSources(TestCase):
             retry = list(source.batches(sensors, start, end, self.settings, threading.Event()))
             self.assertEqual(sorted(row for _, rows in retry for row in rows), expected)
 
+    def test_unlimited_carry_and_restart(self):
+        source = self.source(table="", scoped=True)
+        start = pd.Timestamp("2026-01-01", tz="UTC")
+        old = start - 90 * 24 * wh.HOUR
+        sensors = {"42": {"id": 42, "signal_type": "numeric", "boiler_name": "КА-1"},
+                   "43": {"id": 43, "signal_type": "categorical", "boiler_name": "КА-1"}}
+        os.environ["KHD_SOURCE_SYSTEM_ID_1_2"] = "15"
+        self.db.execute.reset_mock()
+        self.db.execute.return_value.__iter__.return_value = [(42, old, 10, None), (43, old, 0, "Выкл")]
+        with patch.object(source, "_read", return_value=[]):
+            rows = list(source.aggregate(sensors, start, start + wh.HOUR, self.settings))
+            self.assertEqual({r[0]: r[2:] for r in rows}, {42: (10, None), 43: (None, "Выкл")})
+            query, params = self.db.execute.call_args.args
+            self.assertEqual(query.as_string().count("%s"), len(params))
+            self.assertEqual(params[0], "15")
+            self.assertEqual(params[-2:], (192, start - 24 * wh.HOUR))
+            source.carry.clear()
+            list(source.aggregate(sensors, start + wh.HOUR, start + 2 * wh.HOUR, self.settings))
+            self.assertEqual(self.db.execute.call_count, 1)
+            source.seed_cache.clear()
+            self.settings.bulk_hours = self.settings.batch_hours = 24
+            self.settings.batches = 1
+            batches = list(source.batches(sensors, start, start + 24 * wh.HOUR, self.settings, threading.Event()))
+            self.assertEqual(len(batches[0][1]), 48)
+            self.assertEqual(self.db.execute.call_count, 2)
+
     def test_invalid_source(self):
         source = self.source()
         with self.assertRaisesRegex(ValueError, "KHD_SOURCE_SYSTEM_ID_5_6"):
@@ -159,6 +185,9 @@ class TestDiscreteSources(TestCase):
                 self.assertEqual(query.as_string().count("%s"), len(params))
             self.assertIn('WHERE "source_system_id"=%s', source.codes.as_string())
             self.db.execute.return_value.__iter__.return_value = [(77, 1, "Вкл")]
+            if source.use_dictionary:
+                source._labels("15")
+            self.db.execute.return_value.__iter__.return_value = []
             query, params = self.request(source, 1)
             for statement in (query, source.probe.as_string(), source.last_available.as_string()):
                 self.assertIn('v."SourceSystemId"=%s', statement)

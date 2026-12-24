@@ -262,7 +262,7 @@ class WarehouseIntegrationTest(unittest.TestCase):
                     conn.execute("UPDATE warehouse_sync_checkpoints SET through_at=%s", (second,))
                 self.assertTrue(sync_once(store, replace(options, group_read=False), end, stop))
                 self.assertEqual(results(), bulk)
-                # Both seeds are older than the short grouped read. Fetch them together.
+                # One streamed read. Older seeds come from the separate last-before query.
                 with store.connection() as conn:
                     conn.execute("UPDATE warehouse_sync_checkpoints SET through_at='2026-01-03 06:00Z'")
                     conn.execute("""INSERT INTO value_opc VALUES (151,1,192,'2026-01-03 07:00',99),
@@ -270,7 +270,7 @@ class WarehouseIntegrationTest(unittest.TestCase):
                 late = end + pd.Timedelta(hours=7)
                 with patch.object(OpcWarehouse, "_read", autospec=True, side_effect=OpcWarehouse._read) as read:
                     self.assertTrue(sync_once(store, options, late, stop))
-                    self.assertEqual(read.call_count, 2)
+                    self.assertEqual(read.call_count, 1)
                 recovered = [r for r in results() if r["timestamp"] == late]
                 self.assertEqual(recovered[0]["value_numeric"], 10)
                 self.assertEqual(recovered[1]["value_text"], "Стоп")
@@ -411,6 +411,17 @@ class WarehouseIntegrationTest(unittest.TestCase):
                     row = conn.execute("""SELECT value_numeric FROM sensor_measurements
                         WHERE timestamp='2026-11-06 08:00Z'""").fetchone()
                     self.assertEqual(row["value_numeric"], 42)
+                # Only the missing state may be filled. The earlier hour is outside the configured range.
+                admin.execute("INSERT INTO value_opc VALUES (41,'2026-09-01 00:00',192,1,'Вкл')")
+                repair = replace(options, repair_gaps=True, gap_from=pd.Timestamp("2026-11-06 06:00Z"))
+                sync_once(store, repair, through, stop)
+                with store.connection() as conn:
+                    states = conn.execute("""SELECT timestamp FROM sensor_measurements
+                        WHERE value_text='Вкл' AND timestamp<'2026-11-06 10:00Z' ORDER BY timestamp""").fetchall()
+                    self.assertEqual([r["timestamp"].hour for r in states], [6, 7, 8])
+                    cursor = conn.execute("SELECT next_hour FROM warehouse_gap_progress").fetchone()
+                    self.assertEqual(cursor["next_hour"], through - pd.Timedelta(hours=1))
+                    self.assertEqual(conn.execute("SELECT through_at FROM warehouse_sync_checkpoints").fetchone()["through_at"], through)
             finally:
                 store.close()
                 for name in (target, external):

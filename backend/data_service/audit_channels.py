@@ -79,6 +79,8 @@ def compare(source, settings, sensors, start, end):
                 else:
                     yield code, at, value, label
 
+        source.complete_seeds(sensors, scope, start - settings.carry_hours * HOUR, start, previous)
+
     hours = pd.date_range(start, end, freq="h")[1:]
     edges = np.arange(len(hours) + 1) * 3600
     result = {}

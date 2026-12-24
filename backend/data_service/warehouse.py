@@ -7,6 +7,7 @@ import sqlite3
 import threading
 from bisect import bisect_right
 from contextlib import closing
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -80,7 +81,9 @@ class WarehouseSettings:
     bulk_hours: int = 168
     repair_gaps: bool = False
     group_read: bool = False
-    gap_cursor: dict = field(default_factory=dict, repr=False, compare=False)
+    gap_from: pd.Timestamp | None = None
+    gap_seeds: dict = field(default_factory=dict, repr=False, compare=False)
+    seed_cache: dict = field(default_factory=dict, repr=False, compare=False)
     group_pause: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
@@ -94,6 +97,12 @@ class WarehouseSettings:
         timezone = os.getenv("KHD_TIMEZONE", dashboard_timezone)
         ZoneInfo(timezone)
         start = os.getenv("KHD_START_AT", "").strip()
+        gap_from = os.getenv("KHD_GAP_REPAIR_FROM", "").strip()
+        if gap_from:
+            gap_from = pd.Timestamp(gap_from)
+            if pd.isna(gap_from) or gap_from != gap_from.floor("h"):
+                raise ValueError("KHD_GAP_REPAIR_FROM должен задавать целый час")
+            gap_from = utc_hour(gap_from, dashboard_timezone)
         host, user = os.getenv("KHD_HOST"), os.getenv("KHD_USER")
         if not host or not user:
             raise ValueError("При KHD_ENABLED=true укажите KHD_HOST и KHD_USER")
@@ -120,6 +129,7 @@ class WarehouseSettings:
             bulk_hours=bounded("BULK_HOURS", 168, 1, 168),
             group_read=_enabled("KHD_GROUP_READ_ENABLED"),
             repair_gaps=_enabled("KHD_GAP_REPAIR_ENABLED"),
+            gap_from=gap_from or None,
             discrete_table=os.getenv("KHD_DISCRETE_TABLE", "").strip(),
         )
 
@@ -233,6 +243,12 @@ class OpcWarehouse:
             SELECT v.{}, v.{}, v.{}, {}, v.{} FROM {} v
             WHERE {}v.{}=ANY(%s) AND v.{} >= %s AND v.{} < %s
         """).format(value_code, at, value, text, status, values, value_filter, value_code, at, at)
+        self.seed_cache = getattr(settings, "seed_cache", {})
+        self.last_before = sql.SQL("""
+            SELECT DISTINCT ON (v.{0}) v.{0}, v.{1}, v.{2}, {3}
+            FROM {4} v WHERE {5}v.{0}=ANY(%s) AND v.{6}=%s AND v.{1}<%s
+            ORDER BY v.{0}, v.{1} DESC
+        """).format(value_code, at, value, text, values, value_filter, status)
         self.read_window = 3 * HOUR
 
     def _labels(self, source_id):
@@ -343,6 +359,28 @@ class OpcWarehouse:
                 newest[code] = (at, value, text)
         return newest
 
+    def complete_seeds(self, codes, scope, before, start, previous):
+        """Extend a recent scan [before, start) with the last raw sample, never an hourly average."""
+        codes = set(codes)
+        missing = []
+        for code in codes - previous.keys():
+            cached = self.seed_cache.get((scope, code))
+            # Reuse only if the recent scan covers the entire interval since the cached boundary.
+            if cached is None or not before <= cached[0] <= start:
+                missing.append(code)
+            elif cached[1] is not None:
+                previous[code] = cached[1]
+        if missing:
+            logger.info("КХД: поиск последних показаний до %s, источник %s, кодов %d",
+                        before, scope, len(missing))
+            params = (*self.code_params(missing, scope), STATUS_GOOD, before.to_pydatetime())
+            labels = self.channel_labels(missing, scope)
+            for code, stamp, value, text in self.connection.execute(self.last_before, params):
+                code = str(code)
+                previous[code] = (stamp, value, self.decode(labels.get(code), value, text))
+        for code in codes:
+            self.seed_cache[scope, code] = (start, previous.get(code))
+
     def _reduce_window(self, start, end, operation, *args):
         try:
             return operation(start, end, *args)
@@ -354,7 +392,7 @@ class OpcWarehouse:
             logger.warning("КХД: запрос %s – %s отменён, повторяю по одному часу", start, end)
             return None
 
-    def aggregate(self, sensors, start, end, settings, *, require_samples=False):
+    def aggregate(self, sensors, start, end, settings, *, require_samples=False, active_hours=()):
         source_id = sensor_source(sensors.values()) if self.scoped or self.use_dictionary else None
         before = start - settings.carry_hours * HOUR
         cache_key = (source_id, frozenset(sensors))
@@ -373,13 +411,15 @@ class OpcWarehouse:
                 previous.update(found)
                 right = left
 
+        if cached_end != start or require_samples:
+            self.complete_seeds(sensors, source_id, before, start, previous)
         while start < end:
             finish = min(end, start + self.read_window)
             logger.info("КХД: чтение показаний %s – %s", start, finish)
             result = self._reduce_window(start, finish, self._window, sensors, source_id, previous, settings, require_samples)
             if result is not None:
                 previous, rows, observed = result
-                yield from (r for r in rows if not require_samples or r[1] in observed)
+                yield from (r for r in rows if not require_samples or r[1] in observed or r[1] in active_hours)
                 start = finish
         if not require_samples:
             self.carry[cache_key] = (end, previous)
@@ -394,11 +434,12 @@ class OpcWarehouse:
         db.execute("PRAGMA temp_store=FILE")
         db.execute("CREATE TABLE raw_data(block INTEGER, code TEXT, at TEXT, value TEXT, label TEXT)")
 
+        history = settings.carry_hours * HOUR
+        if confirmed is not None and end - start <= 3 * HOUR:
+            history = min(history, 3 * HOUR)
+        before = start - history
+
         def samples():
-            history = settings.carry_hours * HOUR
-            if confirmed is not None and end - start <= 3 * HOUR:
-                history = min(history, 3 * HOUR)
-            before = start - history
             # The extra hour supplies per-boiler evidence only. It must never enter the averages.
             until = end if confirmed is None else end + HOUR
             for code, at, value, label in self._read(self.measurements, sensors, scope, before, until):
@@ -416,16 +457,13 @@ class OpcWarehouse:
                 yield block, code, stamp.isoformat(), None if value is None else str(value), label
 
         db.executemany("INSERT INTO raw_data VALUES (?,?,?,?,?)", samples())
-        if confirmed and end - start <= 3 * HOUR and settings.carry_hours > 3 and not stop.is_set():
-            # Only sparse channels need the rest of the carry interval.
-            missing = [k for k, sensor in sensors.items()
-                       if k not in previous and sensor["boiler_id"] in confirmed]
-            if missing:
-                previous.update(self._previous(start - settings.carry_hours * HOUR, start - 3 * HOUR,
-                                               missing, scope))
+        if not stop.is_set():
+            active = [k for k, sensor in sensors.items()
+                      if confirmed is None or sensor["boiler_id"] in confirmed]
+            self.complete_seeds(active, scope, before, start, previous)
         return previous
 
-    def batches(self, sensors, start, through, settings, stop):
+    def batches(self, sensors, start, through, settings, stop, *, active_hours=None):
         end = min(through, start + settings.batches * settings.batch_hours * HOUR)
         span = settings.bulk_hours * HOUR
         scope = sensor_source(sensors.values()) if self.scoped or self.use_dictionary else None
@@ -433,7 +471,10 @@ class OpcWarehouse:
             finish = min(end, start + span)
             if finish - start <= self.read_window:
                 finish = min(finish, start + settings.batch_hours * HOUR)
-                yield finish, list(self.aggregate(sensors, start, finish, settings))
+                yield finish, list(self.aggregate(
+                    sensors, start, finish, settings, require_samples=active_hours is not None,
+                    active_hours=active_hours or (),
+                ))
                 start = finish
                 continue
             boundaries, commits = self._boundaries(start, finish, settings)
@@ -447,7 +488,9 @@ class OpcWarehouse:
                     continue
                 if stop.is_set():
                     return
-                yield from self.staged_batches(db, sensors, scope, boundaries, commits, previous, settings, stop)
+                yield from self.staged_batches(
+                    db, sensors, scope, boundaries, commits, previous, settings, stop, active_hours=active_hours
+                )
             start = finish
 
     def _boundaries(self, start, finish, settings):
@@ -460,7 +503,8 @@ class OpcWarehouse:
                 boundaries.append(min(batch_end, boundaries[-1] + self.read_window))
         return boundaries, commits
 
-    def staged_batches(self, db, sensors, scope, boundaries, commits, previous, settings, stop):
+    def staged_batches(self, db, sensors, scope, boundaries, commits, previous, settings, stop,
+                       *, active_hours=None):
         ordered = db.execute("SELECT * FROM raw_data ORDER BY block, code, at")
         groups = groupby(ordered, key=itemgetter(0))
         block, group = next(groups, (None, ()))
@@ -470,12 +514,15 @@ class OpcWarehouse:
                 return
             readings = ((c, datetime.fromisoformat(t), v, label)
                         for _, c, t, v, label in group if c in sensors) if block == index else ()
-            previous, rows, _ = self._window(
-                boundaries[index], right, sensors, scope, previous, settings, False, readings
+            previous, rows, observed = self._window(
+                boundaries[index], right, sensors, scope, previous, settings, active_hours is not None, readings
             )
             if block == index:
                 block, group = next(groups, (None, ()))
-            output.extend(rows)
+            if active_hours is None:
+                output.extend(rows)
+            else:
+                output.extend(r for r in rows if r[1] in active_hours or r[1] in observed)
             if right in commits:
                 yield right, output
                 output = []
@@ -516,8 +563,7 @@ class OpcWarehouse:
         raw = raw.drop_duplicates()
         if raw["t"].duplicated().any():
             raise ValueError(f"КХД: конфликтующие значения OPC {code} на одной отметке времени")
-        values = hourly_values(raw, "num" if numeric else "txt", edges, start,
-                               max_age_seconds=settings.carry_hours * 3600)
+        values = hourly_values(raw, "num" if numeric else "txt", edges, start)
         for hour, value in zip(hours, values):
             if pd.notna(value):
                 yield (sensor["id"], hour.to_pydatetime(), float(value) if numeric else None,
@@ -640,58 +686,74 @@ def write_hours(conn, rows, sensors, boiler_id, begin, end):
     return count
 
 
-def gap_window(conn, boiler, sensors, through, settings):
-    """Scan backwards, including history before the first warehouse checkpoint."""
-    first = conn.execute("SELECT min(timestamp) AS at FROM telemetry_hours WHERE boiler_id=%s",
-                         (boiler,)).fetchone()["at"]
+def gap_window(conn, boiler, through, settings):
+    """Scan hour labels inclusively from the configured local date, one batch per cycle."""
+    first = settings.gap_from
     if first is None:
-        return None
-    first = pd.Timestamp(first)
-    last = through - max(1, settings.overlap) * HOUR
+        first = conn.execute("SELECT min(timestamp) AS at FROM telemetry_hours WHERE boiler_id=%s",
+                             (boiler,)).fetchone()["at"]
+        if first is None:
+            return None
+        first = pd.Timestamp(first)
+    last = through - settings.overlap * HOUR
     if first > last:
         return None
-    right = min(last, settings.gap_cursor.get(boiler, last))
-    if right < first:
-        right = last
-    left = max(first, right - 743 * HOUR)
-    # Probe the composite primary key, stopping at the first non-empty channel.
-    gaps = conn.execute("""
-        SELECT h.at FROM generate_series(%s::timestamptz, %s::timestamptz, interval '-1 hour') h(at)
-        LEFT JOIN telemetry_hours t ON t.boiler_id=%s AND t.timestamp=h.at
-        WHERE t.timestamp IS NULL OR NOT EXISTS (
-            SELECT 1 FROM unnest(%s::bigint[]) s(id)
-            CROSS JOIN LATERAL (
-                SELECT 1 FROM sensor_measurements m
-                WHERE m.sensor_id=s.id AND m.timestamp=h.at LIMIT 1
-            ) hit
-        ) ORDER BY h.at DESC
-    """, (right, left, boiler, [s["id"] for s in sensors.values()])).fetchall()
-    if not gaps:
-        settings.gap_cursor[boiler] = left - HOUR
-        return None
-    end = pd.Timestamp(gaps[0]["at"])
-    begin = end - HOUR
-    for row in gaps[1:settings.batch_hours]:
-        if row["at"] != begin:
-            break
-        begin -= HOUR
-    settings.gap_cursor[boiler] = left - HOUR if gaps[-1]["at"] == begin + HOUR else begin
-    return begin, end
+    cursor = conn.execute("""
+        SELECT next_hour, pass_end FROM warehouse_gap_progress
+        WHERE boiler_id=%s AND first_hour=%s
+    """, (boiler, first)).fetchone()
+    left, limit = first, last
+    if cursor and first <= cursor["next_hour"] <= min(cursor["pass_end"], last):
+        left = pd.Timestamp(cursor["next_hour"])
+        limit = min(last, pd.Timestamp(cursor["pass_end"]))
+    end = min(limit, left + (settings.batch_hours - 1) * HOUR)
+    return first, left - HOUR, end, limit
 
 
-def repair_gap(conn, source, boiler, sensors, through, settings):
-    window = gap_window(conn, boiler, sensors, through, settings)
-    conn.commit()
+def repair_gap(conn, source, boiler, sensors, through, settings, stop):
+    window = gap_window(conn, boiler, through, settings)
     if not window:
+        conn.commit()
         return
-    begin, end = window
-    logger.info("КХД: котёл %s, пропуск в PostgreSQL (%s, %s]", boiler, begin, end)
-    rows = list(source.aggregate(sensors, begin, end, settings, require_samples=True))
-    if not rows:
-        logger.info("КХД: котёл %s, пропуск пока без данных", boiler)
+    first, begin, end, limit = window
+    # A new pass must see late readings even before the first requested hour.
+    # Isolate historical seeds from the live import and from other boilers.
+    if begin + HOUR == first:
+        settings.gap_seeds.pop(boiler, None)
+    source = copy(source)
+    source.seed_cache = settings.gap_seeds.setdefault(boiler, {})
+    source.carry = {}
+    # Read only the keys. A missing hour marker also needs repair, even if rows exist.
+    present = conn.execute("""
+        SELECT m.sensor_id, m.timestamp FROM sensor_measurements m
+        JOIN telemetry_hours h ON h.boiler_id=%s AND h.timestamp=m.timestamp
+        WHERE m.sensor_id=ANY(%s::bigint[]) AND m.timestamp>%s AND m.timestamp<=%s
+    """, (boiler, [s["id"] for s in sensors.values()], begin, end)).fetchall()
+    conn.commit()
+    existing = {(r["sensor_id"], r["timestamp"]) for r in present}
+    active = {at for _, at in existing}
+    hours = pd.date_range(begin + HOUR, end, freq="h")
+    missing = {code: s for code, s in sensors.items()
+               if any((s["id"], at) not in existing for at in hours)}
+    rows = []
+    if missing:
+        logger.info("КХД: котёл %s, проверка пропусков %s – %s, каналов %d",
+                    boiler, hours[0], end, len(missing))
+        # Carry alone is sufficient only for hours with existing local measurements.
+        evidence = None if len(active) == len(hours) else active
+        for _, batch in source.batches(missing, begin, end, settings, stop, active_hours=evidence):
+            rows.extend(r for r in batch if r[:2] not in existing)
+    if stop.is_set():
         return
-    inserted = insert_missing(conn, boiler, rows)
-    logger.info("КХД: котёл %s, догрузка пропуска, добавлено значений %s", boiler, inserted)
+    with conn.transaction():
+        count = insert_missing(conn, boiler, rows) if rows else 0
+        conn.execute("""
+            INSERT INTO warehouse_gap_progress(boiler_id,first_hour,next_hour,pass_end)
+            VALUES (%s,%s,%s,%s) ON CONFLICT (boiler_id) DO UPDATE SET
+            first_hour=EXCLUDED.first_hour, next_hour=EXCLUDED.next_hour, pass_end=EXCLUDED.pass_end
+        """, (boiler, first, end + HOUR, limit))
+    logger.info("КХД: котёл %s, проверка пропусков до %s, добавлено %d, проход до %s",
+                boiler, end, count, limit)
 
 
 def insert_missing(conn, boiler, rows):
@@ -927,7 +989,7 @@ def sync_once(store, settings, through, stop, *, finished=None, schedule=None) -
                         if stop.is_set():
                             return False
                         try:
-                            repair_gap(local, source, boiler, matching, through, settings)
+                            repair_gap(local, source, boiler, matching, through, settings, stop)
                         except Exception:
                             local.rollback()
                             logger.exception("КХД: ошибка догрузки пропуска котла %s", boiler)
