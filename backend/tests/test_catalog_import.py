@@ -857,6 +857,10 @@ class CatalogImportTest(unittest.TestCase):
             grid, _, _ = dashboard_details.read_hourly(source)
             times = pd.DatetimeIndex(frame.TimeValue)
             view = 'mean::instant'
+            # Additional raw telemetry columns are independent of the AAKR input list.
+            for name, value in zip(("КПД", "Тух средняя", "Альфа", "Присосы воздуха в КШ",
+                                    "Разрежение в топке слева", "Разрежение в топке справа", "Q4"), (87,195,1.2,.15,-4,-2,.7)):
+                grid[name] = value
             calls = []
 
             def score(raw):
@@ -902,13 +906,13 @@ class CatalogImportTest(unittest.TestCase):
             hour = self.runtime.dashboard_hour(boiler.key, times[-1], 'dashboard', source=file_version(source),
                                                accept_prior_source=True)
             self.assertEqual(hour['score'], 3.)
-            self.assertEqual(hour['health_coefficient'], 38.)
+            self.assertEqual(hour['health_coefficient'], 82.)
             self.assertTrue(hour['is_anomaly'])
             self.assertTrue(hour['classifier']['risk'])
             self.assertEqual({r['channel_name'] for r in hour['sensors']}, {'Давление', 'Режим'})
             restored = main.runtime.presenter.render_hourly_dashboard(self.runtime, boiler, times[-1],
                                                    {'start': times[0].isoformat()}, hour)
-            self.assertEqual(restored['summary']['healthScore'], 38.)
+            self.assertEqual(restored['summary']['healthScore'], 82.)
             self.assertIsNone(restored['parameters']['Давление']['current'])
             first_hour = self.runtime.dashboard_hour(boiler.key, times[0], 'dashboard', source=file_version(source),
                                                    accept_prior_source=True)
@@ -968,11 +972,11 @@ class CatalogImportTest(unittest.TestCase):
                     self.assertIsNone(station['loadPct'])
                     self.assertIsNone(station['efficiencyPct'])
                     self.assertIsNone(station['boilerGrossEfficiencyPct'])
-                    self.assertEqual(station['units'][0]['healthScore'], 38.)
+                    self.assertEqual(station['units'][0]['healthScore'], 82.)
                     response = client.get('/api/health-series', params=params)
                     self.assertEqual(response.status_code, 200, response.text)
                     graph = response.json()['healthSeries']
-                    self.assertEqual([p['value'] for p in graph], [None, None, 38.])
+                    self.assertEqual([p['value'] for p in graph], [None, None, 82.])
                     service.evaluate.assert_not_called()
 
                     version = source.version()

@@ -65,7 +65,7 @@ export default function FleetOverview({
           </strong>
         </article>
         <article>
-          <span>Средний КТС</span>
+          <span>Средняя оценка ААКР</span>
           <strong>
             {formatValue(s.averageHealth, 0)}
             <small> / 100</small>
@@ -142,7 +142,7 @@ export default function FleetOverview({
                         {unit.name}
                         <span className={`fleet-boiler-score tone-${tone}`}>
                           {pending ? "—" : formatValue(unit.healthScore, 0)}
-                          <small> КТС</small>
+                          <small> {unit.healthMethod === "aakr-ratio-v1" ? "ААКР" : "КОС"}</small>
                         </span>
                       </span>
                       {pending ? (

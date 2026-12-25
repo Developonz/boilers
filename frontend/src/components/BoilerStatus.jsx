@@ -8,7 +8,7 @@ export function BoilerStatus({ openParameter, overview, summary }) {
   return (
     <section
       className="equipment-status-strip"
-      aria-label="Режим и техническое состояние агрегата"
+      aria-label="Режим и оперативное состояние агрегата"
     >
       <div className="is-big">
         <span>Состояние работы</span>
@@ -20,14 +20,19 @@ export function BoilerStatus({ openParameter, overview, summary }) {
         )}
       </div>
       <div className="is-big health-status">
-        <span>Коэффициент технического состояния</span>
+        <span>{summary?.healthMethod === "aakr-ratio-v1" ? "Оценка ААКР" : "КОС · оперативное состояние"}</span>
         <strong className={`tone-${healthTone(summary?.healthScore)}`}>
           {isNum(summary?.healthScore)
             ? formatValue(summary.healthScore, 0)
-            : "Нет оценки"}
+            : summary?.kos?.coverage
+              ? summary.kos.minimum + "–" + summary.kos.maximum
+              : "Нет оценки"}
           {isNum(summary?.healthScore) && <small> / 100</small>}
         </strong>
-        {!isNum(summary?.healthScore) && (summary?.healthTrend || overview?.dataError) && (
+        {summary?.kos && !isNum(summary.healthScore) && (
+          <small>Покрытие {summary.kos.coverage}% · {summary.kos.coverage ? "диапазон" : "нет показаний"}</small>
+        )}
+        {!summary?.kos && !isNum(summary?.healthScore) && (summary?.healthTrend || overview?.dataError) && (
           <small>{summary?.healthTrend || overview.dataError}</small>
         )}
         <span className="health-meter">

@@ -1,6 +1,8 @@
 **
 !backend/
 !backend/**
+!diagnostics/
+!diagnostics/*.py
 !frontend/
 !frontend/Dockerfile
 !frontend/frontend.mjs

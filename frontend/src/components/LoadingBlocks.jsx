@@ -31,7 +31,7 @@ export function DashboardSkeleton({ tab, status, operatingState }) {
       <section className="equipment-status-strip">
         {[
           "Состояние работы",
-          "Коэффициент технического состояния",
+          "Оценка состояния",
           "Риск останова",
           "Наибольшее отклонение",
         ].map((title) => (
@@ -63,7 +63,7 @@ export function DashboardSkeleton({ tab, status, operatingState }) {
         <div className="overview-content">
           <div className="overview-primary">
             <section className="panel loading-block skeleton-chart">
-              <h2>Коэффициент технического состояния</h2>
+              <h2>Оценка состояния</h2>
               <div className="ghost-chart" />
               <BlockLoading label={paused ? 'Загрузка данных…' : undefined} />
             </section>
@@ -107,7 +107,7 @@ export function FleetSkeleton({ stations = [] }) {
         {[
           "Станций",
           "Котлоагрегатов в работе",
-          "Средний КТС",
+          "Средняя оценка ААКР",
           "Агрегатов с отклонениями",
         ].map((title) => (
           <article className="loading-block" key={title}>

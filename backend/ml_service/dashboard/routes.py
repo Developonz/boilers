@@ -179,7 +179,7 @@ def monitoring_router(runtime):
         try:
             moment, data_range = service_call(telemetry_moment, path, requested_at)
         except (DatabaseUnavailable, OSError, ValueError, KeyError) as exc:
-            raise HTTPException(503, "Не удалось прочитать даты истории КТС") from exc
+            raise HTTPException(503, "Не удалось прочитать даты истории оценки") from exc
         start = max(pd.Timestamp(data_range["minAsOf"]), moment - pd.Timedelta(hours=167))
         hours = pd.date_range(start, moment, freq="h")
         store = runtime.presenter.store
@@ -196,7 +196,7 @@ def monitoring_router(runtime):
             try:
                 pending = missing_health_hours(hours, saved, paused, source)
             except DatabaseUnavailable as exc:
-                raise HTTPException(503, "Не удалось прочитать часы истории КТС") from exc
+                raise HTTPException(503, "Не удалось прочитать часы истории оценки") from exc
             return saved, paused, pending
 
         saved, paused, pending = history_window()

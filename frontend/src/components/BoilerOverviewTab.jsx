@@ -28,6 +28,7 @@ export function BoilerOverviewTab({
     <div className="overview-content">
       <div className="overview-primary">
         <HistoryChart
+          aakr={summary?.healthMethod === "aakr-ratio-v1"}
           points={summary?.healthSeries || []}
           historyPending={changingDate ? false : summary?.healthHistoryPending}
           tppId={dashboard?.overview?.tppId}

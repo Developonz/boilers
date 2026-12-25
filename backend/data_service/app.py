@@ -12,8 +12,10 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 from shared.storage.database import DatabaseSettings, DatabaseUnavailable, PostgresStore
 from shared.telemetry.importer import TelemetryImportWorker
+from shared.telemetry.kos_source import kos_enabled
 from shared.telemetry.postgres_source import PostgresTelemetry
 
+from data_service.kos_import import kos_loop
 from data_service.repair_import import repair_loop
 from data_service.warehouse import WarehouseSettings, warehouse_enabled, warehouse_loop
 
@@ -38,6 +40,8 @@ async def lifespan(app):
     if not enabled or not table:
         logging.getLogger("uvicorn.error.repairs").warning("КХД: заявки отключены. %s", reason)
     importer = None
+    warehouse = None
+    app.state.diagnostics = None
     try:
         store.initialize()
         app.state.store = store
@@ -53,6 +57,13 @@ async def lifespan(app):
                 name="warehouse-import", daemon=True,
             )
             threads.append(thread)
+            if kos_enabled() and os.getenv("KHD_KOS_TABLE", "").strip():
+                kos_status = {"state": "starting"}
+                app.state.warehouse["kos"] = kos_status
+                threads.append(threading.Thread(
+                    target=kos_loop, args=(store, warehouse, stop, kos_status),
+                    name="kos-import", daemon=True,
+                ))
             if table:
                 status = app.state.warehouse["repairs"]
                 status.clear()
@@ -66,6 +77,18 @@ async def lifespan(app):
                 worker.start()
         elif importer is not None:
             importer.start()
+        book = os.getenv("DIAGNOSTIC_BOOK")
+        if book:
+            try:
+                from data_service.diagnostic_service import Diagnostics
+                service = Diagnostics(store, book)
+                app.state.diagnostics = service
+                worker = threading.Thread(target=service.worker, args=(warehouse, stop),
+                                          name="diagnostics", daemon=True)
+                threads.append(worker)
+                worker.start()
+            except Exception:
+                logging.getLogger("uvicorn.error").exception("Диагностика КА: проверьте справочник")
         yield
     finally:
         stop.set()
@@ -78,6 +101,19 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/diagnostics")
+def diagnostics(tpp_id: str, ka_id: str, at: str, request: Request):
+    service = request.app.state.diagnostics
+    if service is None:
+        raise HTTPException(503, "Справочник диагностики не загружен")
+    try:
+        return service.read(tpp_id, ka_id, at)
+    except ValueError as error:
+        raise HTTPException(422, "Проверьте час и доступность телеметрии") from error
+    except (DatabaseUnavailable, RuntimeError) as error:
+        raise HTTPException(503, "Телеметрия обновляется или недоступна") from error
 
 
 class Projection(BaseModel):

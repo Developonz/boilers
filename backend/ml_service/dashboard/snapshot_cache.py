@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from ml_service.regression.kos import VERSION as KOS_VERSION, method
 from shared.model_packages.runtime import package_files
 from shared.storage.database import DatabaseUnavailable
 from shared.storage.keys import digest
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 # Change only when saved results are numerically incompatible or required fields
 # cannot be reconstructed. Editing the application or upgrading its environment
 # is not a new trained model and must not invalidate persistent predictions.
-RESULT_CONTRACT = "dashboard-result-v2"
+RESULT_CONTRACT = "dashboard-result-v3-" + KOS_VERSION
 
 
 class DashboardSnapshotCache:
@@ -81,7 +82,7 @@ class DashboardSnapshotCache:
                             if (folder / name).exists()]
             except (OSError, RuntimeError):
                 metadata = []
-            return digest([RESULT_CONTRACT, "paused", metadata, state, boiler.tpp, boiler.unit,
+            return digest([RESULT_CONTRACT, method(service), "paused", metadata, state, boiler.tpp, boiler.unit,
                            service.window_h,
                            [(p.name, self.file_hash(p)) if p.exists() else (p.name, "missing")
                             for p in self.presentation_files]])
@@ -106,7 +107,7 @@ class DashboardSnapshotCache:
         return digest(
             [
                 RESULT_CONTRACT,
-                "detector",
+                method(service), "detector",
                 self.package_hash(selected),
                 options,
                 state,

@@ -447,6 +447,11 @@ class NormalizedStorageTests(unittest.TestCase):
             registry = pd.read_csv(folder / "out/models.csv")
             model_path = Path(registry.iloc[-1]["model_dir"])
             path = folder / "source/К-1/hourly.parquet"
+            raw = pd.read_parquet(path)
+            for name, value in zip(("КПД", "Тух средняя", "Альфа", "Присосы воздуха в КШ",
+                                    "Разрежение в топке слева", "Разрежение в топке справа", "Q4"), (87,195,1.2,.15,-4,-2,.7)):
+                raw[name] = value
+            raw.to_parquet(path, index=False)
             service = RegressorService(
                 folder,
                 str(path),

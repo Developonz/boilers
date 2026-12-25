@@ -92,7 +92,7 @@ def save_history_block(store, scope, boiler_id, token, source_version, rows):
             ON CONFLICT(calculation_key) DO NOTHING""", (boiler_id, boiler_id))
         conn.execute("""INSERT INTO regressor_results(calculation_id,score,threshold,health_coefficient,is_anomaly)
             SELECT c.id,x.score,x.threshold,x.health,x.anomaly FROM history_batch_hour x
-            JOIN calculations c ON c.calculation_key=x.reg_key WHERE x.reg_status='ok'
+            JOIN calculations c ON c.calculation_key=x.reg_key WHERE x.reg_status='ok' OR x.health IS NOT NULL
             ON CONFLICT(calculation_id) DO NOTHING""")
         conn.execute("""INSERT INTO classifier_results(calculation_id,probability,threshold,threshold_rule,risk,confirmed,details)
             SELECT c.id,x.probability,x.risk_threshold,x.threshold_rule,x.risk,x.confirmed,x.risk_details

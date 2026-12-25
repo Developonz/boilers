@@ -15,7 +15,8 @@ const timeFormat = new Intl.DateTimeFormat("ru-RU", {
   minute: "2-digit",
 });
 
-function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId, at, calculationId }) {
+function HistoryChart({ aakr, points: saved = emptyPoints, historyPending, tppId, kaId, at, calculationId }) {
+  const label = aakr ? "Оценка ААКР" : "Коэффициент оперативного состояния";
   const [hours, setHours] = useState(72);
   const [hover, setHover] = useState(null);
   const [history, setHistory] = useState(null);
@@ -33,7 +34,7 @@ function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId
       signal: controller.signal,
       errorMessage: async (response) => {
         const body = await response.json().catch(() => ({}));
-        return body.detail || "Не удалось рассчитать историю КТС";
+        return body.detail || "Не удалось рассчитать историю оценки";
       },
     })
       .then(({ healthSeries }) => {
@@ -99,8 +100,8 @@ function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId
   return (
     <section className="panel history-panel">
       <PanelHeader
-        title="Динамика технического состояния"
-        subtitle="Коэффициент технического состояния, 0–100"
+        title={aakr ? "Динамика оценки ААКР" : "Динамика оперативного состояния"}
+        subtitle={label + ", 0–100"}
       >
         <div className="period-toggle" aria-label="Период графика">
           {[24, 72, 168].map((value) => (
@@ -120,7 +121,7 @@ function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId
         </div>
       </PanelHeader>
       {key && needsHistory && !result && (
-        <p className="chart-caption" role="status">Загружаем историю КТС до выбранного часа…</p>
+        <p className="chart-caption" role="status">Загружаем историю оценки до выбранного часа…</p>
       )}
       {result?.error && <p className="chart-caption">{result.error}</p>}
       {shorterHistory && (
@@ -130,14 +131,14 @@ function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId
       )}
       {!segments.length ? (
         <div className="chart-empty">
-          За выбранный период нет оценок технического состояния
+          За выбранный период нет доступных оценок
         </div>
       ) : (
         <div className="health-history">
           <svg
             viewBox={`0 0 ${W} ${H}`}
             role="img"
-            aria-label={`Динамика коэффициента технического состояния за ${hours} ч`}
+            aria-label={`${label} за ${hours} ч`}
             onMouseLeave={() => setHover(null)}
           >
             <defs>
@@ -154,7 +155,7 @@ function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId
               <g key={value}>
                 <line
                   className={
-                    value === 50 ? "history-threshold" : "history-grid"
+                    "history-grid"
                   }
                   x1={pad.left}
                   y1={y(value)}
@@ -221,7 +222,7 @@ function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId
               >
                 <title>
                   {formatTime(p.time)}:{" "}
-                  {hasValue(p) ? `КТС ${p.value}` : "Нет оценки"}
+                  {hasValue(p) ? `${label} ${p.value}` : "Нет оценки"}
                 </title>
               </rect>
             ))}
@@ -240,11 +241,7 @@ function HistoryChart({ points: saved = emptyPoints, historyPending, tppId, kaId
           <div className="chart-legend">
             <span>
               <i className="legend-line" />
-              Коэффициент технического состояния
-            </span>
-            <span>
-              <i className="legend-line dashed" />
-              Граница отклонения
+              {label}
             </span>
             {active && (
               <strong>

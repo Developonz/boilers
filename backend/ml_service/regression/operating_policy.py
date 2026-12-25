@@ -63,7 +63,8 @@ def paused_evaluation(service, at, reason):
         for c in numeric
     }
     service.last_performance = dict(inference_skipped=True, skip_reason=reason, score_seconds=0)
-    return Evaluation(at=at, lm=lm, hist=history, window=window, numeric=numeric, text=text,
+    from ml_service.regression.kos import method
+    return Evaluation(health_method=method(service), at=at, lm=lm, hist=history, window=window, numeric=numeric, text=text,
                       mode=pd.Series(M_STOP, index=history.index), ratio=missing, alarm=missing.eq(1),
                       health=missing.copy(), errors=None, errors_smooth=None, expected=None,
                       episodes=[], sensors=sensors, frozen_hours={}, missing=[], mode_now=M_STOP,

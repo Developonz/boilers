@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+from ml_service.regression.kos import Kos, use_kos, aakr_health, method
 
 from shared.model_packages.identity import artifact_identity
 from shared.model_packages.scheduled import models_root
@@ -19,7 +20,6 @@ from ml_service.regression.types import (
     M_RUN,
     M_STOP,
     HistoricalModelUnavailable,
-    health_from_ratio,
     no_estimate_reason,
 )
 from ml_service.risk.artifacts import load_classifier
@@ -340,6 +340,9 @@ class HistoricalBatch:
         identities = {}
         valid_hours = [at for at in hours if at not in failures]
         risk_revisions = self.cache.risk_revisions(boiler, valid_hours) if not paused and valid_hours else {}
+        kos = Kos(frame.reindex(hours), getattr(service, "hourly_path", None)) if use_kos(service) and not paused else None
+        scores = kos.scores if kos else aakr_health(hourly.get("отношение",pd.Series(np.nan,index=hours)),service)
+        health_method=method(service)
         for i, at in enumerate(hours):
             repair = repairs[at]
             mode = modes.at[at]
@@ -348,13 +351,14 @@ class HistoricalBatch:
             score, threshold = _finite(hour.get('сглаженная')), _finite(hour.get('порог'))
             evaluated = ratio is not None and score is not None and threshold is not None
             alarm = bool(hour.get('тревога', False)) if evaluated else None
-            health = health_from_ratio(ratio, service.health_good, service.health_zero) if evaluated else None
+            active = not paused and mode in (M_RUN, M_PRESTOP)
+            health = int(scores.iloc[i]) if active and pd.notna(scores.iloc[i]) else None
             reason = None if evaluated else (
                 'Оценка не выполняется: ' + repair['operatingStateLabel'] if paused else
                 'Нет доступной исторической модели' if lm is None else
                 no_estimate_reason(mode, lm, frame.loc[at], hour, result.missing))
             state = self.state_of(SimpleNamespace(mode_now=mode, lm=SimpleNamespace(cfg=config), ratio_now=ratio,
-                                    not_scored_reason=reason, alarm_now=bool(alarm), health_now=health))
+                                    not_scored_reason=reason, alarm_now=bool(alarm), health_method=health_method, kos=kos.details(i) if active and kos else None, health_now=health))
             detector = dict(kind='regressor', artifact=artifact, method=config.get('method') or config.get('title') or
                 ('paused' if paused else 'unavailable'),
                 available=config.get('available_at') or config.get('trained_until'), settings=settings,

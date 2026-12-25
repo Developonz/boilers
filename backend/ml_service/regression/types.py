@@ -73,23 +73,6 @@ def no_estimate_reason(mode, lm, inputs, hour, missing=()):
     return "модель не выдала оценку для этого часа"
 
 
-def health_from_ratio(ratio: Optional[float], good: float, zero: float) -> Optional[int]:
-    """Коэффициент технического состояния 0…100 из отношения «сглаженная ошибка / порог модели»:
-    ≤ good -> 100; порог (1) -> 50; ≥ zero -> 0; между точками — линейно. Ниже 50 — модель видит аномалию."""
-    r = _finite(ratio)
-    if r is None:
-        return None
-    if r <= good:
-        value = 100.0
-    elif r <= 1.0:
-        value = 100.0 - 50.0 * (r - good) / (1.0 - good)
-    elif r >= zero:
-        value = 0.0
-    else:
-        value = 50.0 - 50.0 * (r - 1.0) / (zero - 1.0)
-    return int(round(value))
-
-
 @dataclass
 class LoadedModel:
     folder: Path
@@ -177,7 +160,7 @@ class Evaluation:
     mode: pd.Series  # режим котла по часам истории
     ratio: pd.Series  # сглаженная ошибка / порог (1 — порог)
     alarm: pd.Series  # тревога модели (выше порога persist ч подряд)
-    health: pd.Series  # коэффициент технического состояния по часам (NaN — не оценивается)
+    health: pd.Series  # коэффициент оперативного состояния по часам (NaN — не оценивается)
     errors: Optional[pd.DataFrame]  # ошибка / обычная по часам и датчикам (невалидные значения — NaN)
     errors_smooth: Optional[pd.DataFrame]
     expected: Optional[pd.DataFrame]  # (датчик, ожидание/разброс/факт) по оценённым часам
@@ -189,6 +172,8 @@ class Evaluation:
     ratio_now: Optional[float]
     alarm_now: bool
     health_now: Optional[int]
+    kos: Optional[dict] = None
+    health_method: str = ""
     not_scored_reason: str = ""  # почему час at не оценён моделью
     alarm_sensors: List[Tuple[str, float]] = field(default_factory=list)
     score_now: Optional[float] = None  # агрегированное сглаженное отклонение до деления на порог

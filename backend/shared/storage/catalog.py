@@ -47,7 +47,7 @@ class CatalogQueries:
     def catalog_channels(self, boiler_id):
         with self.connection() as conn:
             rows = conn.execute(
-                """SELECT s.source_column,s.kod_itemopc AS external_id,s.signal_type,
+                """SELECT s.source_column,s.name,s.kod_itemopc AS external_id,s.signal_type,
                        COALESCE(jsonb_agg(jsonb_build_object('code',e.external_id,'name',e.name)
                                    ORDER BY e.id) FILTER (WHERE e.id IS NOT NULL),'[]') AS equipment
                    FROM sensors s LEFT JOIN sensor_equipment se ON se.sensor_id=s.id

@@ -92,7 +92,7 @@ def database_report(store, at):
         for r in conn.execute("""SELECT last_error,count(*) AS hours FROM hourly_backfill
                 WHERE status='retry' GROUP BY last_error ORDER BY hours DESC LIMIT 6"""):
             print("Повторы", r)
-        print("Котёл | час | показания | очередь | КТС | причина | сохранённый дашборд")
+        print("Котёл | час | показания | очередь | КОС / ААКР | причина | сохранённый дашборд")
         for b in conn.execute("""SELECT b.id,b.name,(SELECT max(timestamp) FROM telemetry_hours
                 WHERE boiler_id=b.id) AS last FROM boilers b ORDER BY b.id""").fetchall():
             if not b["last"]:

@@ -250,7 +250,7 @@ export function AlertList({
                     <div className="alert-reading">
                       <span>
                         {alert.valueLabel ||
-                          "Коэффициент технического состояния"}
+                          "Оценка состояния"}
                       </span>
                       <strong>
                         {isNum(alert.value)

@@ -97,7 +97,7 @@ export function BoilerStrip({ units, selected, onSelect, loading }) {
                 </strong>
               </span>
               <span className="boiler-value">
-                <span>КТС</span>
+                <span>{unit.healthMethod === "aakr-ratio-v1" ? "ААКР" : "КОС"}</span>
                 <strong
                   className={
                     unit.healthScore === null || unit.healthScore === undefined

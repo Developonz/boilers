@@ -24,6 +24,8 @@ import {
   useDashboardQuery,
 } from "./dashboard/useDashboardLocation.js";
 import "./styles.css";
+import KosDetails from "./components/KosDetails.jsx";
+import { DiagnosticRules, useDiagnostics } from "./components/DiagnosticRules.jsx";
 
 export default function App() {
   const { urlParams, asOf, setAsOf, activeTab, setActiveTab, theme, setTheme } =
@@ -106,6 +108,7 @@ export default function App() {
     ? {
         ...visibleDashboard?.summary,
         healthScore: null,
+        kos: null,
         worst: null,
         classifier: preliminaryState.classifier,
       }
@@ -125,6 +128,7 @@ export default function App() {
       previewPaused ? [] : Object.values(visibleDashboard?.parameters || {}),
     [visibleDashboard, previewPaused],
   );
+  const diagnostics = useDiagnostics(previewMode || activeTab === "fleet" ? null : overview, allParameters, visibleDashboard?.storage?.calculationId);
 
   const {
     search,
@@ -232,6 +236,7 @@ export default function App() {
     { id: "overview", label: "Обзор" },
     { id: "parameters", label: "Параметры", count: allParameters.length },
     { id: "alerts", label: "Предупреждения", count: alerts.length },
+    { id: "diagnostics", label: "Диагностика", count: diagnostics.count },
   ];
 
   return (
@@ -371,6 +376,9 @@ export default function App() {
                   overview={overview}
                   summary={summary}
                 />
+                {summary?.kos && (
+                  <KosDetails kos={summary.kos} parameters={allParameters} openParameter={openParameter} />
+                )}
                 {overview?.operatingStateWarning && (
                   <div className="inline-notice">
                     <Icon name="warning" />
@@ -432,6 +440,10 @@ export default function App() {
                   </div>
                 )}
 
+                {["overview", "diagnostics"].includes(activeTab) && (
+                  <DiagnosticRules data={diagnostics} compact={activeTab === "overview"}
+                    showAll={() => setActiveTab("diagnostics")} openParameter={openParameter} />
+                )}
                 {activeTab === "overview" && (
                   <BoilerOverviewTab
                     allParameters={allParameters}
@@ -507,6 +519,7 @@ export default function App() {
       </div>
       {selectedName && (
         <ParameterModal
+          diagnostics={diagnostics}
           parameterName={selectedName}
           detail={detail}
           loading={detailLoading}

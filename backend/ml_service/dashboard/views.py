@@ -106,6 +106,8 @@ def technical_state(ev: Evaluation) -> Dict[str, Any]:
         "technicalStatusLabel": label,
         "riskLevel": level,
         "healthScore": ev.health_now,
+        "kos": getattr(ev, "kos", None),
+        "healthMethod": getattr(ev,"health_method",""),
         "healthTrend": trend,
         "modelRatio": fnum(ratio, 3),
         "modelAlarm": ev.alarm_now,
@@ -423,7 +425,7 @@ def station_overview(tpp, units):
         station_status, station_label = "normal", "Норма"
     else:
         station_status, station_label = "unknown", "Нет оценки" if available else "Нет данных"
-    health = _average([u["healthScore"] for u in available], 0)
+    health = _average([u["healthScore"] for u in available if u.get("healthMethod")=="aakr-ratio-v1"], 0)
     trend = aggregate_trend(units)
     station = {
         "id": tpp["id"],
@@ -505,6 +507,14 @@ def public_dashboard_payload(payload):
                 if k
                 in ("role", "evaluated", "notEvaluatedReason", "errorRatio", "contributionPct", "mainInAlarm")
             }
+            model = param["model"]
+            if model.get("evaluated") and param.get("type") == "numeric":
+                fact = model.get("fact")
+                if fact is None:
+                    fact = param.get("current")
+                expected = model.get("expected")
+                if fact is not None and expected is not None:
+                    p["model"].update(fact=fnum(fact), deviation=fnum(fact - expected))
         parameters[name] = p
     result["parameters"] = parameters
     if "summary" in result:

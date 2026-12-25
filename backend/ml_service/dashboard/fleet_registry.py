@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ml_service.regression.service import RegressorService
+from ml_service.regression.kos import target
 from ml_service.regression.types import DataUnavailable
 from ml_service.risk.classifier import ClassifierHeads
 from shared.storage.fleet_import import read_fleet_json
@@ -102,6 +103,7 @@ def load_fleet(base_dir, configured, fallback, service_defaults, *, store=None):
         service = RegressorService(base_dir, cfg['data_path'], cfg['model_dir'], cfg.get('alarm_view') or cfg.get('view', 'mean::instant'), history,
                             window, cfg['health_good'], cfg['health_zero'], cfg['levels'],
                             months_dir=cfg.get('history_dir', ''), model_unit=cfg.get('model_unit', ''))
+        service.use_kos = target(cfg["tpp_id"],cfg["name"])
         classifier = (ClassifierHeads(base_dir, cfg['data_path'], {**cfg['classifier'], 'primary_horizon': 168})
                       if cfg.get('classifier') else None)
         catalog = None

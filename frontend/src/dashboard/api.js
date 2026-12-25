@@ -24,6 +24,10 @@ async function getJson(path, signal, errorMessage = apiError) {
   return response.json();
 }
 
+export function fetchDiagnostics(tppId, kaId, at, signal) {
+  return getJson(`/api/diagnostics?${scopeQuery(tppId, kaId, at)}`, signal);
+}
+
 export async function fetchBoilerSnapshot(
   tppId,
   kaId,

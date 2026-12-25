@@ -8,6 +8,7 @@ COPY backend/shared/storage ./shared/storage
 COPY backend/shared/migrations ./shared/migrations
 COPY backend/shared/telemetry ./shared/telemetry
 COPY backend/data_service ./data_service
+COPY diagnostics/*.py ./diagnostics/
 WORKDIR /app
 USER 65532:65532
 CMD ["uvicorn", "data_service.app:app", "--host", "0.0.0.0", "--port", "8002", "--workers", "1"]

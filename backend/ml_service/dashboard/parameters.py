@@ -320,9 +320,9 @@ class SensorPresentation:
                     "parameter": "Тревога" if active else "Тревога (завершилась)",
                     "column": None,
                     "value": ev.health_now if active else health_min,
-                    "valueLabel": "Коэффициент технического состояния"
+                    "valueLabel": "Оценка состояния"
                     if active
-                    else "Минимальный коэффициент технического состояния",
+                    else "Минимальная оценка состояния",
                     "unit": "",
                     "riskLevel": "A" if active else "V",
                     "riskScore": ep["peak"],
@@ -353,7 +353,7 @@ class SensorPresentation:
                     "parameter": "Отклонение выше допустимого",
                     "column": None,
                     "value": ev.health_now,
-                    "valueLabel": "Коэффициент технического состояния",
+                    "valueLabel": "Оценка состояния",
                     "unit": "",
                     "riskLevel": "B",
                     "riskScore": ev.ratio_now,
@@ -363,7 +363,7 @@ class SensorPresentation:
                     "isKpi": False,
                     "active": True,
                     "sensors": self.episode_sensors(ev, ev.at, ev.at + step, prefix, lookup),
-                    "message": f"Коэффициент технического состояния ниже 50: тревога, если отклонение продержится {persist} ч подряд.",
+                    "message": f"Отклонение ААКР выше порога, тревога, если отклонение продержится {persist} ч подряд.",
                     "reasons": [],
                     "recommendation": "Проверить оборудование котлоагрегата.",
                 }

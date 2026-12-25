@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 
-const TABS = ["fleet", "overview", "parameters", "alerts"];
+const TABS = ["fleet", "overview", "parameters", "alerts", "diagnostics"];
 
 export function useDashboardLocation() {
   const urlParams = useMemo(

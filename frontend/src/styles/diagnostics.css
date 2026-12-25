@@ -1,0 +1,124 @@
+.diag-panel {
+  padding: 16px 20px;
+  margin-bottom: 16px;
+  min-width: 0;
+}
+.diag-head,
+.diag-rule summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.diag-head h3,
+.diag-rule summary > span {
+  flex: 1 1 240px;
+  margin: 0;
+}
+.diag-head input,
+.diag-head select {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--fg);
+  max-width: 100%;
+}
+.diag-panel p,
+.diag-panel small,
+.diag-branch > span,
+.diag-linked p {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+.diag-rule {
+  border-top: 1px solid var(--line);
+}
+.diag-rule summary,
+.diag-linked summary {
+  cursor: pointer;
+  font-size: 14px;
+  padding: 10px 0;
+}
+.diag-rule summary::before {
+  content: "+";
+  color: var(--cyan);
+}
+.diag-rule[open] summary::before {
+  content: "−";
+}
+.diag-rule summary:hover,
+.diag-channel:hover:enabled {
+  background: var(--hover);
+}
+.diag-panel .diag-note {
+  color: var(--amber);
+}
+.diag-branch {
+  background: var(--raised);
+  border-radius: 8px;
+  padding: 14px;
+  margin: 10px 0;
+  font-size: 13px;
+}
+.diag-branch code {
+  display: block;
+  margin: 9px 0;
+  color: var(--blue);
+  overflow-wrap: anywhere;
+}
+.diag-channel {
+  display: grid;
+  width: 100%;
+  grid-template-columns: 2fr 1fr 1.6fr;
+  text-align: left;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  color: var(--fg);
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+.diag-channel small {
+  display: block;
+  margin: 0;
+}
+.diag-strip {
+  display: flex;
+  gap: 1px;
+  margin: 8px 0 14px;
+}
+.diag-strip i {
+  flex: 1;
+  height: 14px;
+  background: var(--subtle);
+}
+.diag-strip [data-v="1"] {
+  background: var(--orange);
+}
+.diag-strip [data-v="0"] {
+  background: var(--cyan);
+  opacity: 0.45;
+}
+.unit-tabs {
+  overflow-x: auto;
+}
+.unit-tabs button {
+  white-space: nowrap;
+}
+@media (max-width: 680px) {
+  .diag-channel {
+    grid-template-columns: 1fr;
+  }
+  .diag-panel {
+    padding: 12px;
+  }
+  .diag-strip {
+    gap: 0;
+  }
+}

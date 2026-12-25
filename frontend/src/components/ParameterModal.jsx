@@ -20,6 +20,7 @@ import { Badge } from "./RiskLabels.jsx";
 import React, { useEffect, useRef } from "react";
 
 export function ParameterModal({
+  diagnostics,
   parameterName,
   detail,
   loading,
@@ -67,6 +68,7 @@ export function ParameterModal({
   const isNumeric = detail?.type === "numeric";
   const stateAssessment = detail && !isNumeric ? mechanismStatus(detail) : null;
   const model = detail?.model || null;
+  const related = diagnostics?.rules?.filter(r => r.parameters.some(p => p.name === parameterName)) || [];
   const distribution = detail?.distribution
     ? Object.entries(detail.distribution).map(([label, count]) => ({
         label,
@@ -106,6 +108,12 @@ export function ParameterModal({
         </div>
 
         <div className="modal-body">
+          {related.length > 0 && (
+            <details className="diag-linked">
+              <summary>Связанные правила · {related.length}</summary>
+              {related.map(r => <p key={r.id}>{r.id} · {r.event} — {r.label}</p>)}
+            </details>
+          )}
           {loading && <LoadingSpinner text="Загрузка параметра..." />}
 
           {!loading && error && (

@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 import pandas as pd
 from fastapi import HTTPException
 
+from ml_service.regression.kos import method
 from shared.profiling import measure_stage
 from ml_service.regression.operating_policy import assessment_paused, paused_evaluation
 from ml_service.regression.types import DataUnavailable, HistoricalModelUnavailable
@@ -365,6 +366,7 @@ class SnapshotService:
         service = boiler.service
         return digest(
             [
+                method(service),
                 service._model_stamp(include_scheduled=False),
                 self.cache.risk_identity(boiler, base_only=True),
                 service.view_name,

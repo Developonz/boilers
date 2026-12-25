@@ -33,7 +33,17 @@ services:
       KHD_REPAIRS_STATION: ${KHD_REPAIRS_STATION:-}
       POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-digital_toir_predict}
       DASHBOARD_TIMEZONE: ${DASHBOARD_TIMEZONE:-Asia/Irkutsk}
+      KOS_ENABLED: "${KOS_ENABLED:-true}"
+      KHD_KOS_SCHEMA: ${KHD_KOS_SCHEMA:-${KHD_SCHEMA:-dw_gen}}
+      KHD_KOS_TABLE: ${KHD_KOS_TABLE:-}
+      KHD_KOS_STATION: ${KHD_KOS_STATION:-}
+      KHD_KOS_ALPHA: ${KHD_KOS_ALPHA:-}
+      KHD_KOS_LEAKAGE: ${KHD_KOS_LEAKAGE:-}
+      KHD_KOS_SHIFT_H: ${KHD_KOS_SHIFT_H:-0}
       KHD_ENABLED: ${KHD_ENABLED:-false}
+      DIAGNOSTIC_BOOK: /app/rules/KA_rules.xlsx
+      DIAGNOSTIC_ITEM_COLUMN: ${DIAGNOSTIC_ITEM_COLUMN:-itemid}
+      DIAGNOSTIC_STATION_ID: ${DIAGNOSTIC_STATION_ID:-}
       KHD_HOST: ${KHD_HOST:-}
       KHD_PORT: ${KHD_PORT:-5432}
       KHD_USER: ${KHD_USER:-}
@@ -56,6 +66,7 @@ services:
       KHD_SOURCE_SYSTEM_ID_5_6: ${KHD_SOURCE_SYSTEM_ID_5_6:-}
       KHD_SOURCE_SYSTEM_ID_7_8: ${KHD_SOURCE_SYSTEM_ID_7_8:-}
     volumes:
+      - ./diagnostics:/app/rules:ro
       - ${MONITORING_DATA_DIR:-./data}:/app/data:ro
       - ${MONITORING_MODELS_DIR:-./models}:/app/models:ro
     healthcheck:
@@ -89,6 +100,15 @@ services:
       ML_INTERNAL_TOKEN: ${ML_INTERNAL_TOKEN:?Set ML_INTERNAL_TOKEN in .env}
       MONTHLY_TRAIN_CONFIG: ${MONTHLY_TRAIN_CONFIG:-}
       MONTHLY_TRAIN_WORKDIR: /app/training-state
+      KOS_ENABLED: "${KOS_ENABLED:-true}"
+      KHD_KOS_SCHEMA: ${KHD_KOS_SCHEMA:-${KHD_SCHEMA:-dw_gen}}
+      KHD_KOS_TABLE: ${KHD_KOS_TABLE:-}
+      KHD_KOS_STATION: ${KHD_KOS_STATION:-}
+      KHD_KOS_ALPHA: ${KHD_KOS_ALPHA:-}
+      KHD_KOS_LEAKAGE: ${KHD_KOS_LEAKAGE:-}
+      KHD_KOS_SHIFT_H: ${KHD_KOS_SHIFT_H:-0}
+      KHD_KOS_LEAKAGE_DIVISOR: "${KHD_KOS_LEAKAGE_DIVISOR:-1}"
+      KHD_STATION_ID: ${KHD_STATION_ID:-}
       MONTHLY_MODELS_ROOT: /app/models
       MONTHLY_TRAIN_DAY: ${MONTHLY_TRAIN_DAY:-2}
       MONTHLY_TRAIN_HOUR: ${MONTHLY_TRAIN_HOUR:-2}
@@ -120,6 +140,7 @@ services:
       POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-digital_toir_predict}
       DASHBOARD_TIMEZONE: ${DASHBOARD_TIMEZONE:-Asia/Irkutsk}
       ML_SERVICE_URL: http://ml-service:8001
+      DATA_SERVICE_URL: http://data-service:8002
       ML_INTERNAL_TOKEN: ${ML_INTERNAL_TOKEN:?Set ML_INTERNAL_TOKEN in .env}
       KEYCLOAK_SERVER_URL: ${KEYCLOAK_SERVER_URL:-https://kc.enplus.group}
       KEYCLOAK_REALM: ${KEYCLOAK_REALM:-ENTAPP}

@@ -4,7 +4,7 @@ import os
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 
 from shared.auth import KeycloakClient, require_authentication
@@ -57,6 +57,18 @@ def forwarded(headers, excluded):
     }
     return [(key, value) for key, value in headers
             if key.lower() not in HOP_HEADERS | nominated | excluded]
+
+
+@app.get("/api/diagnostics", dependencies=[Depends(require_authentication)])
+async def diagnostics(tpp_id: str, ka_id: str, at: str):
+    url = os.getenv("DATA_SERVICE_URL", "http://data-service:8002").rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+            result = await client.get(f"{url}/diagnostics", params=dict(tpp_id=tpp_id, ka_id=ka_id, at=at))
+    except httpx.HTTPError as error:
+        raise HTTPException(503, "Сервис диагностики недоступен") from error
+    return Response(result.content, status_code=result.status_code, media_type="application/json",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "HEAD"])

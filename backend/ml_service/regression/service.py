@@ -12,6 +12,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from ml_service.regression.kos import Kos, method, use_kos, aakr_health
+
 from shared.profiling import numerical_budget
 from shared.model_packages.runtime import package_files
 from shared.telemetry.access import file_version, telemetry_moment
@@ -43,7 +45,6 @@ from .types import (
     LoadedModel,
     SensorEval,
     _finite,
-    health_from_ratio,
     no_estimate_reason,
 )
 
@@ -473,19 +474,13 @@ class RegressorService:
         ratio = hourly[(vname, "отношение")].astype(float).reindex(hist.index)
         alarm = hourly[(vname, "тревога")].reindex(hist.index).fillna(False).astype(bool)
         scored_mode = mode.isin([M_RUN, M_PRESTOP])
-        health = pd.Series(
-            [
-                health_from_ratio(x, self.health_good, self.health_zero) if ok else None
-                for x, ok in zip(ratio.to_numpy(), scored_mode.to_numpy())
-            ],
-            index=hist.index,
-            dtype=float,
-        )
+        kos = Kos(hist, self.hourly_path) if use_kos(self) else None
+        health = (kos.scores if kos else aakr_health(ratio,self)).where(scored_mode)
 
         mode_now = str(mode.iloc[-1])
         ratio_now = _finite(ratio.iloc[-1]) if mode_now in (M_RUN, M_PRESTOP) else None
         alarm_now = bool(alarm.iloc[-1]) and ratio_now is not None
-        health_now = health_from_ratio(ratio_now, self.health_good, self.health_zero)
+        health_now = int(health.iloc[-1]) if pd.notna(health.iloc[-1]) else None
 
         # ---- ошибки датчиков: только валидные значения (есть факт и ожидание), сглаживание как у модели
         M = r.sensor_errors.get(vname)
@@ -624,6 +619,8 @@ class RegressorService:
             ratio_now=ratio_now,
             alarm_now=alarm_now,
             health_now=health_now,
+            kos=kos.details() if kos and scored_mode.iloc[-1] else None,
+            health_method=method(self),
             not_scored_reason=not_scored,
             alarm_sensors=alarm_sensors,
             health_window_start=health_start,
@@ -668,7 +665,7 @@ class RegressorService:
             "quality": {
                 k: (v if isinstance(v, (str, int)) or v is None else _finite(v)) for k, v in quality.items()
             },
-            "healthAnchors": {"good": self.health_good, "zero": self.health_zero},
+            "healthMethod": method(self),
             "spikeMasking": bool(cfg.get("dashboard_mask_spikes", False)),
             "levelThresholds": {"V": self.levels[0], "B": self.levels[1], "A": self.levels[2]},
             "historyHours": self.history_h,
@@ -685,6 +682,7 @@ def regressor_settings(service):
                 history_hours=getattr(service, "history_h", None),
                 window_hours=getattr(service, "window_h", None),
                 model_unit=getattr(service, "model_unit", None),
-                health_good=getattr(service, "health_good", None),
-                health_zero=getattr(service, "health_zero", None),
+                health_method=method(service),
+                health_good=getattr(service,"health_good",None),
+                health_zero=getattr(service,"health_zero",None),
                 levels=getattr(service, "levels", None))

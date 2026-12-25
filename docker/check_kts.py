@@ -1,7 +1,7 @@
-"""docker compose exec -T ml-service python - --boiler 4 < check_kts.py"""
+"""docker compose exec -T ml-service python - --boiler 4 < ./docker/check_kts.py"""
 import argparse
 import gc
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -43,8 +43,71 @@ def trace_scale(core):
             trace["effective"][valid] = current[valid]
         return result
 
-    with patch.object(kernel, "_spread", measured), patch.object(kernel, "_estimate", observe):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(kernel, "_spread", measured))
+        stack.enter_context(patch.object(kernel, "_estimate", observe))
+        if trace["mode"] == "conditions_only" and hasattr(kernel, "_weights"):
+            cond, weights = kernel._cond, kernel._weights
+
+            def coordinates(*args, **kwargs):
+                result = cond(*args, **kwargs)
+                trace["query"] = result[-1].astype(np.float32)
+                return result
+
+            def capture(dc, ds, cnt, q, h, distance_offset=None):
+                result = weights(dc, ds, cnt, q, h, distance_offset)
+                trace["weights"] = result[-1].copy()
+                trace["offset"] = None if distance_offset is None else distance_offset[-1:].copy()
+                trace["h"] = float(np.asarray(h).reshape(-1)[-1])
+                trace["dc"] = dc[-1].copy()
+                trace["q"] = q
+                return result
+
+            stack.enter_context(patch.object(kernel, "_cond", coordinates))
+            stack.enter_context(patch.object(kernel, "_weights", capture))
         yield trace
+
+
+def explain_weights(core, trace):
+    """Hold normalization and penalties fixed and remove one distance term at a time."""
+    if "weights" not in trace or "query" not in trace:
+        return
+    model = core.state["model"]
+    kernel = model.kernel
+    weights = trace["weights"].astype(float)
+    if not np.isfinite(weights).all() or weights.sum() <= 0:
+        print("  Не удалось нормировать веса памяти")
+        return
+    top = weights.argmax()
+    effective = weights.sum() ** 2 / (weights @ weights)
+    print(f"  Версия расчёта расстояния {getattr(model, 'aakr_distance_contract', 'не указана')} | "
+          f"главный аналог {model.memory_f.index[top]} | доля веса {weights[top]/weights.sum():.2%} | "
+          f"эффективных аналогов до отбора по каналам {effective:.3f}")
+    columns = getattr(kernel, "distance_columns", None)
+    if columns is None:
+        columns = np.arange(kernel.Mc.shape[1])
+    names = []
+    for column in model.encoder.columns:
+        if column in model.encoder.categories:
+            names.extend([column] * (len(model.encoder.categories[column]) + 1))
+        else:
+            names.extend([column, column + " (пропуск)"])
+    if len(names) != kernel.Mc.shape[1] or trace["q"] != len(columns):
+        print("  Разметка признаков экспорта не совпала с координатами ядра")
+        return
+    terms = np.square(trace["query"][columns] - kernel.Mc[:, columns])
+    if not np.allclose(terms.sum(axis=1), trace["dc"], rtol=1e-5):
+        print("  Не удалось воспроизвести расстояние ядра для разбора признаков")
+        return
+    ranks = []
+    for j, col in enumerate(columns):
+        without = np.maximum(trace["dc"].astype(float) - terms[:, j], 0)
+        w = kernel._weights(without[None], 0, 0, trace["q"], trace["h"], trace["offset"])[0]
+        if np.isfinite(w).all() and w.sum() > 0:
+            ranks.append((w.sum() ** 2 / (w @ w), names[col]))
+    print("  Эффективных аналогов при исключении одной координаты из расстояния")
+    for count, name in sorted(ranks, reverse=True)[:5]:
+        print(f"    {name} → {count:.3f}")
 
 
 def scale_report(hour, trace, has_prediction):
@@ -141,11 +204,13 @@ def diagnose(service, requested):
         has_prediction = any(key == "ожидание" and group.notna().any()
                              for key, group in expected.groupby(level=1))
     scale_report(hour, trace, has_prediction)
+    if has_prediction:
+        explain_weights(core, trace)
     print("  " + inputs_report(core, at))
 
 
 def main():
-    print("check_kts.py v3 | диагностика разброса ААКР", flush=True)
+    print("check_kts.py v4 | диагностика весов ААКР", flush=True)
     from ml_service.dashboard.fleet_registry import load_fleet
     from ml_service.dashboard.settings import BASE_DIR, DashboardSettings
     from shared.storage.database import DatabaseSettings, PostgresStore

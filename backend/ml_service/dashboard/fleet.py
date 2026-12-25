@@ -153,7 +153,7 @@ class FleetOverview:
                 "unitsCritical": critical,
                 "unitsWithDeviations": warning + critical,
                 "unitsReserve": reserve,
-                "averageHealth": _average([u["healthScore"] for u in available], 0),
+                "averageHealth": _average([u["healthScore"] for u in available if u.get("healthMethod")=="aakr-ratio-v1"], 0),
                 "activeAlerts": len(alerts),
                 "totalGenerationMw": _sum_or_none([u.get("outputMw") for u in available]),
                 "totalElectricPowerMw": _sum_or_none([u.get("outputMw") for u in available]),
