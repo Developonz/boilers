@@ -134,6 +134,15 @@ class HourlyTest(unittest.TestCase):
                 return next(r for r in result["rules"] if r["id"] == "KA1-П02")["state"]
 
             self.assertEqual(get(), "hit")
+            with store.connection() as c:
+                row = c.execute("""
+                    SELECT r->'tests'->0->'condition' AS expr
+                    FROM diagnostic_hours h JOIN diagnostic_catalogs d
+                      ON d.version=h.result->>'catalogVersion',
+                    jsonb_array_elements(d.rules) r WHERE r->>'id'='KA1-П02'
+                """).fetchone()
+                rule = next(r for r in svc.rules[1] if r["id"] == "KA1-П02")
+                self.assertEqual(row["expr"], rule["tests"][0]["condition"].to_dict())
             with patch.object(Engine, "snapshot", side_effect=AssertionError):
                 self.assertEqual(get(), "hit")
             with store.connection() as c:

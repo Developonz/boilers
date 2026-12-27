@@ -19,8 +19,9 @@ from shared.telemetry.repair_states import _unit
 
 from data_service.warehouse import column, column_names, source_system_id
 from diagnostics.catalog import load_rules
-from diagnostics.hourly import BASE, WINDOW, Engine, number
+from diagnostics.hourly import WINDOW, Engine, number
 
+ENGINE_VERSION = "hourly-v3"
 log = logging.getLogger("uvicorn.error.diagnostics")
 
 
@@ -83,7 +84,20 @@ class Diagnostics:
             self.rules[rule["boiler"]].append(rule)
             if rule["reason"].startswith("Ошибка"):
                 log.error("%s %s", rule["id"], rule["reason"])
-        self.version = hashlib.sha256(b"hourly-v2" + self.path.read_bytes()).hexdigest()
+        self.catalogs = {}
+        self.history = {}
+        for num, rules in self.rules.items():
+            encoded = json.dumps(
+                rules,
+                default=lambda expr: expr.to_dict(),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            version = hashlib.sha256((ENGINE_VERSION + encoded).encode()).hexdigest()
+            self.catalogs[num] = (version, encoded)
+            self.history[num] = max(
+                (t["condition"].history for r in rules for t in r["tests"]), default=0
+            )
         log.info(
             "Диагностика КА: %s правил, %s условий",
             sum(map(len, self.rules.values())),
@@ -107,6 +121,12 @@ class Diagnostics:
         if not units:
             raise ValueError(f"Не найдены котлы станции {self.station}")
         with self.store.connection() as db:
+            for version, encoded in self.catalogs.values():
+                db.execute(
+                    """INSERT INTO diagnostic_catalogs(version,engine,rules)
+                              VALUES (%s,%s,%s::jsonb) ON CONFLICT(version) DO NOTHING""",
+                    (version, ENGINE_VERSION, encoded),
+                )
             for u in units:
                 sensors = db.execute(
                     """SELECT id,kod_itemopc FROM sensors WHERE boiler_id=%s
@@ -180,6 +200,7 @@ class Diagnostics:
 
     def calculate(self, u, stamp):
         boiler = u["id"]
+        catalog_version, _ = self.catalogs[u["num"]]
         with self.store.connection() as db:
             rows = db.execute(
                 """SELECT d.item_id,s.source_column,s.kod_itemopc FROM diagnostic_bindings d
@@ -188,7 +209,7 @@ class Diagnostics:
                 (boiler,),
             ).fetchall()
             version = hashlib.sha256(
-                (self.version + json.dumps(rows, sort_keys=True)).encode()
+                (catalog_version + json.dumps(rows, sort_keys=True)).encode()
             ).hexdigest()
             if not db.execute(
                 "SELECT 1 FROM telemetry_hours WHERE boiler_id=%s AND timestamp=%s",
@@ -207,7 +228,9 @@ class Diagnostics:
             .tz_convert(self.store.settings.timezone)
             .tz_localize(None)
         )
-        index = pd.date_range(end=end, periods=BASE + WINDOW, freq="h")
+        index = pd.date_range(
+            end=end, periods=self.history[u["num"]] + WINDOW, freq="h"
+        )
         columns = {r["source_column"]: r["item_id"] for r in rows}
         if columns:
             source = PostgresTelemetry(self.store, boiler, {})
@@ -219,6 +242,7 @@ class Diagnostics:
         engine = Engine(frame)
         result = {
             "at": end.isoformat(),
+            "catalogVersion": catalog_version,
             "channels": {
                 r["item_id"]: {
                     "column": r["source_column"],
