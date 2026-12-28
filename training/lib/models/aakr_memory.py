@@ -1,5 +1,7 @@
 """Bounded normal memory with hierarchical unit/season/regime coverage."""
 
+import re
+
 import numpy as np
 import pandas as pd
 
@@ -24,8 +26,68 @@ def regime_columns(frame, policy):
         )
     ]
     return list(
-        dict.fromkeys(policy["regime_inputs"] or (frame.attrs.get("state_columns", []) + automatic))
+        dict.fromkeys(
+            policy["regime_inputs"]
+            or (frame.attrs.get("state_columns", []) + automatic)
+        )
     )
+
+
+def operating_counts(frame, columns):
+    """Count confirmed states per mechanism family. Never guess numeric OPC codes."""
+    groups = {}
+    for col in columns:
+        match = re.search(
+            r"\b(дв|дс|дрг|вгд|мв|ммт|псу|кор|ос|мф|мн|мо)\b", col.lower()
+        )
+        if match and col in frame:
+            groups.setdefault(match[1], []).append(col)
+    result = {}
+    for family, names in groups.items():
+        states = {}
+        for col in names:
+            x = (
+                frame[col]
+                .astype("string")
+                .str.strip()
+                .str.lower()
+                .str.replace("ё", "е")
+            )
+            on = x.isin(
+                [
+                    "вкл",
+                    "вкл.",
+                    "включен",
+                    "включена",
+                    "включено",
+                    "работа",
+                    "работает",
+                    "в работе",
+                    "on",
+                    "running",
+                ]
+            )
+            off = x.isin(
+                [
+                    "откл",
+                    "откл.",
+                    "отключен",
+                    "отключена",
+                    "отключено",
+                    "выкл",
+                    "выкл.",
+                    "останов",
+                    "остановлен",
+                    "стоит",
+                    "не работает",
+                    "выключен",
+                    "off",
+                    "stopped",
+                ]
+            )
+            states[col] = on.astype(float).where(on | off)
+        result[family] = pd.DataFrame(states).sum(axis=1, min_count=len(names))
+    return pd.DataFrame(result, index=frame.index)
 
 
 def labels(frame, policy):
@@ -38,14 +100,31 @@ def labels(frame, policy):
         else np.repeat("unit", len(frame))
     )
     t = times(frame)
-    season = pd.Index((t.month % 12) // 3).map({0: "Зима", 1: "Весна", 2: "Лето", 3: "Осень"})
+    season = pd.Index((t.month % 12) // 3).map(
+        {0: "Зима", 1: "Весна", 2: "Лето", 3: "Осень"}
+    )
     out = pd.DataFrame({"unit": np.asarray(units), "season": season}, index=ix)
     cols = [c for c in regime_columns(frame, policy) if c in frame]
     out["regime"] = (
-        ["|".join(row) for row in frame[cols].astype("string").fillna("__MISSING__").to_numpy()]
+        [
+            "|".join(row)
+            for row in frame[cols].astype("string").fillna("__MISSING__").to_numpy()
+        ]
         if cols
         else "all"
     )
+    if policy.get("operating_counts"):
+        counts = operating_counts(frame, cols)
+        if not counts.empty:
+            # Preserve explicit fuel/operating modes and fall back to raw labels if unrecognised.
+            other = [c for c in cols if c not in frame.attrs.get("state_columns", [])]
+            grouped = (
+                pd.concat([frame[other], counts], axis=1).astype("string").fillna("?")
+            )
+            known = counts.notna().any(axis=1)
+            out.loc[known, "regime"] = [
+                "|".join(row) for row in grouped.loc[known].to_numpy()
+            ]
     load = frame.attrs.get("load_column")
     out["load_bin"] = "all"
     if load in frame:
@@ -83,7 +162,9 @@ def _representatives(frame, positions, count, policy, targets=None):
         return recent
     pool = older[
         np.linspace(
-            0, len(older) - 1, min(len(older), max(remaining, policy["diversity_candidates"]))
+            0,
+            len(older) - 1,
+            min(len(older), max(remaining, policy["diversity_candidates"])),
         ).astype(int)
     ]
     if len(pool) == remaining:
@@ -112,7 +193,9 @@ def _representatives(frame, positions, count, policy, targets=None):
     temporal = np.abs(pool - pool[0])
     distance[0] = -1
     while len(chosen) < remaining:
-        ties = np.flatnonzero(np.isclose(distance, distance.max(), rtol=1e-10, atol=1e-12))
+        ties = np.flatnonzero(
+            np.isclose(distance, distance.max(), rtol=1e-10, atol=1e-12)
+        )
         # Constant conditions need temporal coverage, not an oldest-row prefix.
         j = int(ties[np.argmax(temporal[ties])])
         chosen.append(j)
@@ -129,9 +212,13 @@ def select_memory(frame, policy, targets=None, *, strata=None):
     if len(frame) <= budget:
         return np.arange(len(frame))
     strata = labels(frame, policy).reset_index(drop=True) if strata is None else strata
-    units = [np.asarray(ix) for ix in strata.groupby("unit", sort=True).indices.values()]
+    units = [
+        np.asarray(ix) for ix in strata.groupby("unit", sort=True).indices.values()
+    ]
     if len(units) > budget:
-        raise ValueError("AAKR memory cannot represent every selected unit; increase memory_rows")
+        raise ValueError(
+            "AAKR memory cannot represent every selected unit; increase memory_rows"
+        )
     selected = []
     for unit_rows, unit_quota in zip(units, _allocate(units, budget)):
         # Seasons are allocated before detailed regimes, protecting rare seasons.
@@ -149,27 +236,40 @@ def select_memory(frame, policy, targets=None, *, strata=None):
             # More regimes than slots: spread slots over the whole set, not its prefix.
             if len(groups) > season_quota:
                 groups = (
-                    [groups[i] for i in np.linspace(0, len(groups) - 1, season_quota).astype(int)]
+                    [
+                        groups[i]
+                        for i in np.linspace(0, len(groups) - 1, season_quota).astype(
+                            int
+                        )
+                    ]
                     if season_quota
                     else []
                 )
             for rows, quota in zip(groups, _allocate(groups, season_quota)):
                 if quota:
-                    selected.extend(_representatives(frame, rows, quota, policy, targets))
+                    selected.extend(
+                        _representatives(frame, rows, quota, policy, targets)
+                    )
     return np.sort(np.asarray(selected, dtype=int))
 
 
 def _proportional_quotas(capacities, budget, weights=None):
     """Capped largest-remainder allocation; never exceed the available examples."""
     capacities = np.asarray(capacities, dtype=int)
-    weights = capacities.astype(float) if weights is None else np.asarray(weights, dtype=float)
+    weights = (
+        capacities.astype(float)
+        if weights is None
+        else np.asarray(weights, dtype=float)
+    )
     quotas = np.zeros(len(capacities), dtype=int)
     remaining = min(int(budget), int(capacities.sum()))
     while remaining:
         active = np.flatnonzero(quotas < capacities)
         mass = weights[active]
         ideal = remaining * mass / mass.sum()
-        take = np.minimum(np.floor(ideal).astype(int), capacities[active] - quotas[active])
+        take = np.minimum(
+            np.floor(ideal).astype(int), capacities[active] - quotas[active]
+        )
         if not take.any():
             order = np.argsort(-ideal, kind="stable")
             take[order[:remaining]] = 1
@@ -189,17 +289,24 @@ def _representative_memory(frame, policy, *, strata=None):
     if not len(frame):
         return np.empty(0, dtype=int)
     strata = labels(frame, policy).reset_index(drop=True) if strata is None else strata
-    units = [np.asarray(ix) for ix in strata.groupby("unit", sort=True).indices.values()]
+    units = [
+        np.asarray(ix) for ix in strata.groupby("unit", sort=True).indices.values()
+    ]
     budget = policy["memory_rows"]
     if len(units) > budget:
-        raise ValueError("AAKR memory cannot represent every selected unit; increase memory_rows")
+        raise ValueError(
+            "AAKR memory cannot represent every selected unit; increase memory_rows"
+        )
     blocks = (
-        times(frame).as_unit("ns").asi8 // pd.Timedelta(hours=policy["memory_block_hours"]).value
+        times(frame).as_unit("ns").asi8
+        // pd.Timedelta(hours=policy["memory_block_hours"]).value
     )
     rng = np.random.default_rng(policy["memory_seed"])
     candidates, occupancy = [], []
     for unit_rows in units:
-        groups = strata.loc[unit_rows].groupby(["season", "regime", "load_bin"], sort=True)
+        groups = strata.loc[unit_rows].groupby(
+            ["season", "regime", "load_bin"], sort=True
+        )
         cells, counts = [], []
         for positions in groups.groups.values():
             positions = np.asarray(positions, dtype=int)
@@ -225,7 +332,9 @@ def _representative_memory(frame, policy, *, strata=None):
                     1,
                     int(
                         np.floor(
-                            weights.sum() * np.min(np.array(list(map(len, cells))) / weights) + 1e-9
+                            weights.sum()
+                            * np.min(np.array(list(map(len, cells))) / weights)
+                            + 1e-9
                         )
                     ),
                 ),
@@ -237,10 +346,15 @@ def _representative_memory(frame, policy, *, strata=None):
     selected = []
     for cells, weights, quota in zip(candidates, occupancy, unit_quotas):
         capacity = np.array(list(map(len, cells)))
-        reserve = min(int(quota), int(np.ceil(quota * policy["memory_coverage_fraction"])))
+        reserve = min(
+            int(quota), int(np.ceil(quota * policy["memory_coverage_fraction"]))
+        )
         coverage = _proportional_quotas(
             np.minimum(
-                capacity, policy.get("memory_coverage_cap", policy.get("memory_min_per_regime", 5))
+                capacity,
+                policy.get(
+                    "memory_coverage_cap", policy.get("memory_min_per_regime", 5)
+                ),
             ),
             reserve,
         )

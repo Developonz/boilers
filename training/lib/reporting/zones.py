@@ -58,7 +58,7 @@ def paired_views(frames, context, cfg):
         for b, d in data.items()
     }
     shared = pd.DataFrame(masks).all(axis=1)
-    level = context["zones"].max(axis=1).reindex(index).where(eligible, -1)
+    level = context["zones"].max(axis=1).reindex(index).fillna(-1).where(eligible, -1)
     for branch, timeline in data.items():
         timeline["score"] = timeline.score.where(shared)
         for col in ("active", "notification", "load_observed", "background_eligible"):

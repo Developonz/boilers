@@ -23,6 +23,8 @@ DEFAULTS = dict(
     recent_fraction=0.2,
     diversity_candidates=512,
     regime_gate=False,
+    operating_counts=False,
+    stable_context=False,
     regime_inputs=[],
     categorical_weight=1.0,
     season_weight=0.1,
@@ -89,7 +91,7 @@ def options(overrides=None, *, allow_grid=False):
             o[key] = list(dict.fromkeys(values))
         elif not isinstance(values, str) or values not in choices:
             raise ValueError("aakr_policy." + key + ": choose from " + str(choices))
-    for key in ("enabled", "regime_gate"):
+    for key in ("enabled", "regime_gate", "operating_counts", "stable_context"):
         if not isinstance(o[key], bool):
             raise ValueError("aakr_policy." + key + " must be bool")
     if (

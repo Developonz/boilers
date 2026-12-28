@@ -344,10 +344,21 @@ class WarehouseIntegrationTest(unittest.TestCase):
                 with store.connection() as conn:
                     conn.execute("DELETE FROM sensor_measurements WHERE timestamp=%s", (second,))
                     conn.execute("DELETE FROM telemetry_hours WHERE timestamp=%s", (second,))
-                manual = replace(options, batch_hours=1)
+                manual = replace(options, batch_hours=1, compact_gaps=True, gap_hours=168)
                 with patch.object(WarehouseSettings, "through", return_value=target):
                     self.assertEqual(fill_history(store, manual, first, second + pd.Timedelta(hours=1)), 2)
                     self.assertEqual(fill_history(store, manual, first, second + pd.Timedelta(hours=1)), 0)
+                self.assertEqual(positions(), before)
+                self.assertEqual([r["value_numeric"] for r in results() if r["timestamp"] == second], [100, None])
+                # Late corrected sample. Ordinary gap fill preserves the stored
+                # value, explicit refresh corrects it once without moving cursors.
+                with store.connection() as conn:
+                    conn.execute("UPDATE sensor_measurements SET value_numeric=-1 WHERE timestamp=%s AND value_numeric IS NOT NULL", (second,))
+                with patch.object(WarehouseSettings, "through", return_value=target):
+                    until = second + pd.Timedelta(hours=1)
+                    self.assertEqual(fill_history(store, manual, first, until), 0)
+                    self.assertEqual(fill_history(store, manual, first, until, refresh=True), 1)
+                    self.assertEqual(fill_history(store, manual, first, until, refresh=True), 0)
                 self.assertEqual(positions(), before)
                 self.assertEqual([r["value_numeric"] for r in results() if r["timestamp"] == second], [100, None])
                 # Both boilers delayed: retry with a single probe, then commit only the ready boiler.

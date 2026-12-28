@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from ..preprocessing.encoding import categorical_values
-from .aakr_memory import regime_columns, select_memory, times
+from .aakr_memory import operating_counts, regime_columns, select_memory, times
 
 
 def configure_distance(model):
@@ -19,7 +19,9 @@ def configure_distance(model):
         "regime::observed_run_hours",
         "regime::since_stop_hours",
     }
-    excluded = {c for c in model.encoder.columns if c in clocks or c.endswith("::held_hours")}
+    excluded = {
+        c for c in model.encoder.columns if c in clocks or c.endswith("::held_hours")
+    }
     model.aakr_distance_contract = 5
     model.aakr_distance_excluded_columns = sorted(excluded)
     model.aakr_category_columns = list(
@@ -55,12 +57,34 @@ def categorical_distance(model, features):
         ref = categorical_values(model.memory_f[c]).to_numpy(str)
         equal = (q[:, None] == ref[None]) & (q[:, None] != "__MISSING__")
         distance += ~equal
-    return distance * model.aakr_settings["categorical_weight"] / len(columns)
+    if not model.aakr_settings.get("operating_counts"):
+        return distance * model.aakr_settings["categorical_weight"] / len(columns)
+    distance /= len(columns)
+    states = model.memory_f.attrs.get("state_columns", columns)
+    query = operating_counts(features, states)
+    ref_counts = model.aakr_memory_counts
+    mismatch = np.zeros_like(distance)
+    known = np.zeros_like(distance)
+    for family in ref_counts:
+        if family not in query:
+            continue
+        delta = query[family].to_numpy()[:, None] - ref_counts[family].to_numpy()[None]
+        valid = np.isfinite(delta)
+        known += valid
+        mismatch += valid & (delta != 0)
+    distance = np.where(
+        known > 0, 0.25 * distance + 0.75 * mismatch / np.maximum(known, 1), distance
+    )
+    return distance * model.aakr_settings["categorical_weight"]
 
 
 def fit_context(model):
     f = model.memory_f
     o = model.aakr_settings
+    if o.get("operating_counts"):
+        model.aakr_memory_counts = operating_counts(
+            f, f.attrs.get("state_columns", model.aakr_category_columns)
+        )
     cols = regime_columns(f, o)
     absent = set(cols) - set(f)
     if absent:
@@ -81,7 +105,12 @@ def fit_context(model):
     )
     sample = f.iloc[
         select_memory(
-            f, {**o, "memory_rows": min(len(f), max(96, units)), "diversity_candidates": 128}
+            f,
+            {
+                **o,
+                "memory_rows": min(len(f), max(96, units)),
+                "diversity_candidates": 128,
+            },
         )
     ]
     distance, allowed = context_distance(model, sample)
@@ -94,12 +123,16 @@ def fit_context(model):
     nearest = np.min(np.where(allowed, distance, np.inf), axis=1)
     known = nearest[np.isfinite(nearest)]
     model.aakr_support_limit = (
-        max(float(np.quantile(known, o["support_quantile"])), 1e-6) if len(known) else 1.0
+        max(float(np.quantile(known, o["support_quantile"])), 1e-6)
+        if len(known)
+        else 1.0
     )
     model.aakr_density_k = min(o["adaptive_neighbors"], max(1, len(f) - 1))
     density = neighborhood_distance(distance, allowed, model.aakr_density_k)
     density = density[np.isfinite(density)]
-    model.aakr_density_reference = max(float(np.median(density)), 1e-6) if len(density) else None
+    model.aakr_density_reference = (
+        max(float(np.median(density)), 1e-6) if len(density) else None
+    )
 
 
 def context_distance(model, features, *, include_categories=True):
@@ -112,8 +145,15 @@ def context_distance(model, features, *, include_categories=True):
         q = pd.to_numeric(features[c], errors="coerce").to_numpy(float)
         ref = pd.to_numeric(m[c], errors="coerce").to_numpy(float)
         finite = np.isfinite(q[:, None]) & np.isfinite(ref[None])
-        difference = np.subtract(q[:, None], ref[None], where=finite, out=np.zeros_like(distance))
-        distance += np.square(difference / scale)
+        difference = np.subtract(
+            q[:, None], ref[None], where=finite, out=np.zeros_like(distance)
+        )
+        penalty = np.square(difference / scale)
+        if model.aakr_settings.get("stable_context"):
+            penalty = np.minimum(penalty, 9.0)
+            if c == m.attrs.get("load_column"):
+                penalty *= 4
+        distance += penalty
         counts += finite
     distance /= np.maximum(counts, 1)
     if model.aakr_context_columns:
@@ -164,11 +204,28 @@ def query_context(model, features):
         / 365.25
     )
     offset = o["season_weight"] * (1 - np.cos(angle)) + category_penalty
+    if getattr(model.kernel, "context_only_distance", False):
+        # Use the same metric for kernel and support. Avoid double standardisation
+        # of sparse deltas and extrapolation by the linear model.
+        offset += distance - category_penalty
+        offset = np.where(allowed, offset, np.inf)
+        k = min(o["adaptive_neighbors"], offset.shape[1])
+        kth = np.partition(offset, k - 1, axis=1)[:, k - 1]
+        gap = np.subtract(
+            kth, np.min(offset, axis=1), where=np.isfinite(kth), out=np.zeros_like(kth)
+        )
+        h = np.maximum(h, np.sqrt(np.where(np.isfinite(gap), gap, 0.0) / 2))
     offset = np.where(allowed, offset, np.inf)
-    stable = np.where(allowed, distance, np.inf)
+    stable = (
+        offset
+        if getattr(model.kernel, "context_only_distance", False)
+        else np.where(allowed, distance, np.inf)
+    )
     minimum = stable.min(axis=1, keepdims=True)
     shifted = np.where(
-        np.isfinite(minimum), stable - np.where(np.isfinite(minimum), minimum, 0), np.inf
+        np.isfinite(minimum),
+        stable - np.where(np.isfinite(minimum), minimum, 0),
+        np.inf,
     )
     w = np.exp(-shifted / np.square(h[:, None]))
     eff = np.square(w.sum(axis=1)) / np.maximum(np.square(w).sum(axis=1), 1e-30)
@@ -197,10 +254,14 @@ def fault_probe(model, features, targets, expected, scale):
         return None
     columns = [
         candidates[i]
-        for i in np.linspace(0, len(candidates) - 1, min(3, len(candidates))).astype(int)
+        for i in np.linspace(0, len(candidates) - 1, min(3, len(candidates))).astype(
+            int
+        )
     ]
     moments = times(features).unique().sort_values()
-    chosen = moments[np.linspace(0, len(moments) - 1, min(24, len(moments))).astype(int)]
+    chosen = moments[
+        np.linspace(0, len(moments) - 1, min(24, len(moments))).astype(int)
+    ]
     keep = times(features).isin(chosen)
     f, y = features.loc[keep], targets.loc[keep]
     injected = y.copy()
@@ -245,7 +306,9 @@ def tune(model, features, targets):
     ).min() - pd.Timedelta(hours=o["tuning_gap_hours"]):
         raise ValueError("AAKR tuning must follow the training history and its embargo")
     unique = times(features).unique().sort_values()
-    chosen = unique[np.linspace(0, len(unique) - 1, min(len(unique), o["tuning_rows"])).astype(int)]
+    chosen = unique[
+        np.linspace(0, len(unique) - 1, min(len(unique), o["tuning_rows"])).astype(int)
+    ]
     keep = times(features).isin(chosen)
     f, y = features.loc[keep], targets.loc[keep]
     original = model.kernel.h
@@ -255,7 +318,9 @@ def tune(model, features, targets):
     def aggregate(series, quantile=None):
         if isinstance(series.index, pd.MultiIndex) and "unit" in series.index.names:
             groups = series.groupby(level="unit")
-            per_unit = groups.median() if quantile is None else groups.quantile(quantile)
+            per_unit = (
+                groups.median() if quantile is None else groups.quantile(quantile)
+            )
             return float(per_unit.mean())
         return float(series.median() if quantile is None else series.quantile(quantile))
 
@@ -301,7 +366,9 @@ def tune(model, features, targets):
                 continue
             follow, spill = (aggregate(values) for values in probe)
             spill = float(spill) if np.isfinite(spill) else 0.0
-            objective = normal + 0.2 * tail + 0.1 * follow + 0.1 * spill + 10 * (1 - coverage)
+            objective = (
+                normal + 0.2 * tail + 0.1 * follow + 0.1 * spill + 10 * (1 - coverage)
+            )
             rows.append(
                 dict(
                     h=h,
@@ -317,12 +384,18 @@ def tune(model, features, targets):
                     last=str(times(f).max()),
                 )
             )
-        usable = [r for r in rows if np.isfinite(r["objective"]) and r["coverage"] >= 0.7]
+        usable = [
+            r for r in rows if np.isfinite(r["objective"]) and r["coverage"] >= 0.7
+        ]
         model.kernel.h = (
-            min(usable, key=lambda r: (r["objective"], r["h"]))["h"] if usable else original
+            min(usable, key=lambda r: (r["objective"], r["h"]))["h"]
+            if usable
+            else original
         )
         model.aakr_tuning = rows
-        model.aakr_tuning_status = "selected" if usable else "retained_insufficient_support"
+        model.aakr_tuning_status = (
+            "selected" if usable else "retained_insufficient_support"
+        )
         if usable:
             model.aakr_tuning_indices = set(f.index.tolist())
     except BaseException:

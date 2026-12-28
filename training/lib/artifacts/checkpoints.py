@@ -28,6 +28,9 @@ def semantic_config(cfg, model_only=False, method=None):
         for k, v in result["aakr_policy"].items()
         if k not in ("spread_modes", "memory_selections")
     }
+    for flag in ("operating_counts","stable_context"):
+        if not result["aakr_policy"].get(flag):
+            result["aakr_policy"].pop(flag,None)
     if result["aakr_policy"].get("memory_selection", "diverse") == "diverse":
         result["aakr_policy"] = {
             k: v
@@ -90,6 +93,9 @@ def _data_chunks(contexts, cutoff, cfg, spec):
         past = context["frame"].loc[lambda d: d.index < cutoff]
         yield unit.encode()
         if cfg.get("zone_policy"):
+            if cfg["zone_policy"].get("rule_screen"):
+                excluded = context["rule_rejected"].reindex(past.index)
+                yield pd.util.hash_pandas_object(excluded, index=True).to_numpy().tobytes()
             labels = context["zones"].reindex(past.index)
             yield json.dumps(list(labels.columns)).encode()
             yield pd.util.hash_pandas_object(labels, index=True).to_numpy().tobytes()

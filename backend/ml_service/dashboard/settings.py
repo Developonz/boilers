@@ -46,6 +46,7 @@ class DashboardSettings:
     repair_max_age: float
     bulk_history: bool
     bulk_workers: int
+    recompute: bool = False
 
     @property
     def dist_dir(self):
@@ -54,6 +55,9 @@ class DashboardSettings:
     @classmethod
     def from_environment(cls, base_dir, store):
         dashboard_start()
+        recompute = os.getenv("ML_RECOMPUTE", "false").strip().lower()
+        if recompute not in {"true", "false", "1", "0"}:
+            raise ValueError("ML_RECOMPUTE должен быть true или false")
         database_catalog = store.enabled and store.settings.catalog_required
         history = os.getenv("MODEL_HISTORY_DAYS", "11").strip()
         service_defaults = dict(
@@ -68,6 +72,7 @@ class DashboardSettings:
         )
         return cls(
             base_dir=base_dir,
+            recompute=recompute in {"true", "1"},
             mapping_path=base_dir / "data" / "Связи_элементов_OPC_mapping.csv",
             database_catalog=database_catalog,
             fleet_config=os.getenv("FLEET_CONFIG", "").strip(),

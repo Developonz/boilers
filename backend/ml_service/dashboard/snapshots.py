@@ -28,7 +28,8 @@ from .views import classifier_alert, empty_unit, overview_of, technical_state, u
 
 
 class SnapshotService:
-    def __init__(self, fleet, presenter, database_catalog, mapping_path, residents):
+    def __init__(self, fleet, presenter, database_catalog, mapping_path, residents, *, recompute=False):
+        self.recompute = recompute
         self.fleet = fleet
         self.presenter = presenter
         self.database_catalog = database_catalog
@@ -82,6 +83,7 @@ class SnapshotService:
 
     def get_bundle(self, at: Optional[pd.Timestamp], boiler=None, apply_reviews=True) -> Dict[str, Any]:
         boiler = boiler or self.fleet.select()
+        apply_reviews = apply_reviews and not self.recompute
         moment, _ = telemetry_moment(boiler.service.hourly_path, at)
         repair = self.presenter.repairs.lookup(boiler.tpp, boiler.unit, moment)
         if assessment_paused(repair):
@@ -120,6 +122,8 @@ class SnapshotService:
 
     def persist_without_regressor(self, boiler, at, risk):
         """Weekly risk remains recordable when the independent detector cannot score."""
+        if self.recompute:
+            return self.preview_storage()
         if not self.presenter.store.enabled:
             return {"status": "disabled", "reason": "PostgreSQL не настроен"}
         try:
@@ -161,6 +165,10 @@ class SnapshotService:
             }
         except (DatabaseUnavailable, DataUnavailable) as exc:
             return {"status": "unavailable", "reason": str(exc)}
+
+    @staticmethod
+    def preview_storage():
+        return {"status": "preview", "reason": "Проверка моделей. Оценки рассчитаны без записи в БД."}
 
     def compute_dashboard_snapshot(self, at, boiler, *, allow_inference=True):
         """Calculate one boiler, independently of any fleet or HTTP request."""
@@ -229,13 +237,19 @@ class SnapshotService:
                 summary={"classifier": risk, "healthScore": None, "alertsTotal": len(warnings)},
                 unit={**empty, "classifier": risk},
             )
-        annotated = self.presenter.persistence.annotate(bundle, boiler, apply_reviews=False)
+        if self.recompute:
+            # observations() also writes detector output, independently of the snapshot cache.
+            annotated = {"parameters": {}, "storage": self.preview_storage()}
+            review_key = None
+        else:
+            annotated = self.presenter.persistence.annotate(bundle, boiler, apply_reviews=False)
+            review_key = self.presenter.persistence.detector_key(bundle, boiler)
         payload = {
             "overview": overview_of(bundle),
             "kpis": bundle["kpis"],
             "alerts": bundle["alerts"],
             "parameters": {
-                name: dict(p, observations=annotated["parameters"][name].get("observations", []))
+                name: dict(p, observations=annotated["parameters"].get(name, {}).get("observations", []))
                 for name, p in bundle["parameters"].items()
             },
             "summary": bundle["summary"],
@@ -243,7 +257,7 @@ class SnapshotService:
             "classifier": bundle.get("classifier"),
             "assessment": bundle.get("classifier"),
             "storage": annotated["storage"],
-            "_review_model_key": self.presenter.persistence.detector_key(bundle, boiler),
+            "_review_model_key": review_key,
             "_parameter_order": list(bundle["parameters"]),
             "_boiler_key": list(boiler.key),
             "_telemetry_state": technical_state(bundle["ev"]),
@@ -279,6 +293,12 @@ class SnapshotService:
                     return self.compute_dashboard_snapshot(moment, boiler)
             return self.compute_dashboard_snapshot(moment, boiler)
 
+        if self.recompute:
+            result = calculate(at)
+            result["cacheSource"] = "computed"
+            # The series endpoint checks repair intervals and model boundaries for the whole week.
+            result["summary"] = dict(result["summary"], healthHistoryPending=True)
+            return result
         result = cache.get(at, boiler, calculate)
         return (
             self.refresh_snapshot_risk(result, boiler)
@@ -335,6 +355,8 @@ class SnapshotService:
 
     def restore_dashboard_snapshot(self, at, boiler):
         """Read a complete saved snapshot; a cache miss never starts native inference."""
+        if self.recompute:
+            return None
         cache = self.cache if self.cache.store is self.presenter.store else self.new_snapshot_cache()
         try:
             moment, _ = telemetry_moment(boiler.service.hourly_path, at)

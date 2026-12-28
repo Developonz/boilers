@@ -72,12 +72,16 @@ class ZoneComparison:
             raise ValueError(
                 "Для сравнения нужны неполные векторы. Для ААКР выберите conditions или conditions_neighbors."
             )
-        content = Path(workbook).read_bytes()
+        content = Path(workbook).read_bytes() if workbook is not None else None
         root = Path(output) / ("red_yellow" if exclude_yellow else "red")
         contexts, _ = load_sources(config, root / "audit")
-        rules = read_limits(content, contexts)
+        rules = read_limits(content, contexts) if content is not None else {}
         audits = []
         for unit, context in contexts.items():
+            if content is None:
+                context["zones"] = pd.DataFrame(index=context["frame"].index)
+                audits.append(pd.DataFrame())
+                continue
             labels, audit = label_unit(context, rules[unit])
             context["zones"] = labels
             folder = root / "audit" / unit
@@ -88,9 +92,11 @@ class ZoneComparison:
             audits.append(audit)
         policy = {
             "contract": 1,
-            "sha256": sha256(content).hexdigest(),
+            "sha256": sha256(content or b"without-zones").hexdigest(),
             "exclude_yellow": exclude_yellow,
         }
+        if content is None and len(calibration_methods) > 1:
+            raise ValueError("Для калибровки по зонам требуется форма.xlsx")
         configs = {
             branch: load(
                 overrides={
@@ -99,7 +105,7 @@ class ZoneComparison:
                     "zone_policy": dict(policy, branch=branch),
                 }
             )
-            for branch in BRANCHES
+            for branch in (BRANCHES if content is not None else ("baseline",))
         }
         for method in calibration_methods:
             if method == "baseline":
@@ -135,16 +141,21 @@ class ZoneComparison:
 
     def summary(self):
         rows = []
-        limit = 1 if self.configs["hour"]["zone_policy"]["exclude_yellow"] else 2
+        limit = 1 if self.configs["baseline"]["zone_policy"]["exclude_yellow"] else 2
         for unit, context in self.contexts.items():
-            level = context["zones"].loc[context["eligible"]].max(axis=1)
-            rows.append(dict(
-                unit=unit, parsed_sensors=len(context["zones"].columns),
-                eligible=len(level), green=int(level.eq(0).sum()),
-                yellow_only=int(level.eq(1).sum()), red=int(level.eq(2).sum()),
-                unknown_only=int(level.lt(0).sum()),
-                hour_remaining=int(level.lt(limit).sum()),
-            ))
+            level = context["zones"].loc[context["eligible"]].max(axis=1).fillna(-1)
+            rows.append(
+                dict(
+                    unit=unit,
+                    parsed_sensors=len(context["zones"].columns),
+                    eligible=len(level),
+                    green=int(level.eq(0).sum()),
+                    yellow_only=int(level.eq(1).sum()),
+                    red=int(level.eq(2).sum()),
+                    unknown_only=int(level.lt(0).sum()),
+                    hour_remaining=int(level.lt(limit).sum()),
+                )
+            )
         return pd.DataFrame(rows)
 
     def blocking_sensors(self):
@@ -154,26 +165,28 @@ class ZoneComparison:
             zones = context["zones"].loc[context["eligible"]]
             red = zones.eq(2)
             values = context["cleaned"].loc[zones.index, zones.columns]
-            frame = pd.DataFrame({
-                "eligible": len(zones),
-                "red_hours": red.sum(),
-                "red_pct": (100 * red.mean()).round(2),
-                "only_red_sensor": red.loc[red.sum(axis=1).eq(1)].sum(),
-                "yellow_hours": zones.eq(1).sum(),
-                "value_min": values.min(),
-                "value_median": values.median(),
-                "value_max": values.max(),
-            })
+            frame = pd.DataFrame(
+                {
+                    "eligible": len(zones),
+                    "red_hours": red.sum(),
+                    "red_pct": (100 * red.mean()).round(2),
+                    "only_red_sensor": red.loc[red.sum(axis=1).eq(1)].sum(),
+                    "yellow_hours": zones.eq(1).sum(),
+                    "value_min": values.min(),
+                    "value_median": values.median(),
+                    "value_max": values.max(),
+                }
+            )
             frame.index.name = "sensor"
             rows.append(frame.reset_index().assign(unit=unit))
         keys = ["unit", "sensor", "code", "original", "red"]
         rules = self.audit.loc[self.audit.status.eq("parsed"), keys]
-        return rules.merge(pd.concat(rows), on=["unit", "sensor"], validate="1:1").sort_values(
-            ["unit", "red_hours"], ascending=[True, False]
-        )
+        return rules.merge(
+            pd.concat(rows), on=["unit", "sensor"], validate="1:1"
+        ).sort_values(["unit", "red_hours"], ascending=[True, False])
 
     def run(self):
-        if not self.summary().hour_remaining.any():
+        if "hour" in self.configs and not self.summary().hour_remaining.any():
             raise ValueError(
                 "Для hour не осталось ни одного допустимого часа по всем котлам. "
                 "Проверьте blocking_sensors() и границы в форме. "
@@ -193,8 +206,15 @@ class ZoneComparison:
         marker = self.output / "comparison.id"
         if not marker.exists() or marker.read_text(encoding="ascii") != self.identity:
             raise ValueError("Нет завершённого сравнения для этих данных и настроек.")
-        branches = ("baseline", "sensor") if baseline_sensor_only else tuple(self.configs)
+        branches = (
+            ("baseline", "sensor") if baseline_sensor_only else tuple(self.configs)
+        )
         return compare(
-            self.output, self.contexts, self.configs["baseline"], branches,
-            report_dir=self.output / "baseline_sensor" if baseline_sensor_only else self.output,
+            self.output,
+            self.contexts,
+            self.configs["baseline"],
+            branches,
+            report_dir=self.output / "baseline_sensor"
+            if baseline_sensor_only
+            else self.output,
         )

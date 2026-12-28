@@ -22,7 +22,7 @@ services:
       dockerfile: backend/data_service/Dockerfile
     image: cd-data:local
     env_file:
-      # KHD_GAP_REPAIR_ENABLED и KHD_GAP_REPAIR_FROM из корневого .env.
+      # Настройки KHD_GAP_* из корневого .env.
       # Явные настройки в backend/data.env сохраняют приоритет.
       - path: ./backend/gap-defaults.env
       - path: ./backend/data.env
@@ -97,6 +97,7 @@ services:
       TELEMETRY_IMPORT_ENABLED: "false"
       DATA_SERVICE_URL: http://data-service:8002
       DATA_SOURCE: hourly
+      ML_RECOMPUTE: "${ML_RECOMPUTE:-false}"
       ML_INTERNAL_TOKEN: ${ML_INTERNAL_TOKEN:?Set ML_INTERNAL_TOKEN in .env}
       MONTHLY_TRAIN_CONFIG: ${MONTHLY_TRAIN_CONFIG:-}
       MONTHLY_TRAIN_WORKDIR: /app/training-state

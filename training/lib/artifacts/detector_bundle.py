@@ -304,7 +304,16 @@ def write_diagnostics(state, context, cfg, folder, importance_dir=None):
                         dict(
                             columns=model.aakr_category_columns,
                             weight=model.aakr_settings["categorical_weight"],
-                            metric="mean_original_feature_mismatch",
+                            metric=(
+                                "mechanism_count_and_identity"
+                                if model.aakr_settings.get("operating_counts")
+                                else "mean_original_feature_mismatch"
+                            ),
+                            direct_context_columns=(
+                                model.aakr_context_columns
+                                if getattr(model.kernel, "context_only_distance", False)
+                                else []
+                            ),
                             numeric_coordinates=model.kernel.distance_columns.tolist(),
                         )
                         if hasattr(model, "aakr_category_columns")

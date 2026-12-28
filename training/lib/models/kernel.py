@@ -39,7 +39,12 @@ class KernelPredictor(NormalModel):
             policy = options(self.cfg["aakr_policy"])
             continuous = (
                 targets.loc[
-                    :, [c for c in targets if self.target_kinds.get(c) not in ("rare", "discrete")]
+                    :,
+                    [
+                        c
+                        for c in targets
+                        if self.target_kinds.get(c) not in ("rare", "discrete")
+                    ],
                 ]
                 if targets is not None
                 else None
@@ -60,9 +65,9 @@ class KernelPredictor(NormalModel):
             coverage["source_fraction"] = coverage.available_rows / coverage.groupby(
                 "unit"
             ).available_rows.transform("sum")
-            coverage["memory_fraction"] = coverage.rows / coverage.groupby("unit").rows.transform(
-                "sum"
-            )
+            coverage["memory_fraction"] = coverage.rows / coverage.groupby(
+                "unit"
+            ).rows.transform("sum")
             coverage["selection"] = policy["memory_selection"]
             return chosen
         return super()._memory_positions(features)
@@ -72,7 +77,8 @@ class KernelPredictor(NormalModel):
         from . import kernels as KM
 
         klass = getattr(
-            KM, self.kernel_name or ModelFactory.kernel_family(self.method) or self.method
+            KM,
+            self.kernel_name or ModelFactory.kernel_family(self.method) or self.method,
         )
         sensor_mode = getattr(self, "sensor_input_mode", None)
         all_other = sensor_mode == "all_other"
@@ -105,14 +111,20 @@ class KernelPredictor(NormalModel):
             if all_other or classic
             else "per_sensor",
             robust=not (all_other or classic or conditional or conditions_only),
-            linear=not (classic or conditional),
+            linear=not (
+                classic
+                or conditional
+                or (conditions_only and policy and policy["stable_context"])
+            ),
             seed=self.cfg["seed"],
         )
         if classic and self.method == "MSET":
             self.kernel.full_memory = True
             self.kernel.lam = 0.0
         fit_options = (
-            {"memory_indices": features.index.get_indexer(self.memory_f.index)} if policy else {}
+            {"memory_indices": features.index.get_indexer(self.memory_f.index)}
+            if policy
+            else {}
         )
         self.kernel.fit(y, c, np.empty((len(c), 0)), nb=nb, **fit_options)
         if self._modern_aakr():
@@ -121,22 +133,32 @@ class KernelPredictor(NormalModel):
             self.aakr_settings = options(self.cfg["aakr_policy"])
             self.uses_local_spread = self.aakr_settings["spread_mode"] == "local"
             self.kernel.spread_mode = self.aakr_settings["spread_mode"]
-            self.kernel.spread_min_effective = self.aakr_settings["spread_min_effective"]
+            self.kernel.spread_min_effective = self.aakr_settings[
+                "spread_min_effective"
+            ]
             if self.uses_local_spread:
                 self.floor = np.maximum(
-                    self.instrument_floor, self.scale * self.aakr_settings["spread_floor_fraction"]
+                    self.instrument_floor,
+                    self.scale * self.aakr_settings["spread_floor_fraction"],
                 )
                 self.engineering_floor = self.floor.copy()
             from .aakr_runtime import configure_distance
 
             configure_distance(self)
+            if conditions_only and self.aakr_settings["stable_context"]:
+                self.kernel.context_only_distance = True
+                self.kernel.distance_columns = np.array([], dtype=int)
             self.kernel.h = self.aakr_settings["h"]
-            self.kernel.soft_penalty = self.method == "AAKRRobust" and not conditions_only
+            self.kernel.soft_penalty = (
+                self.method == "AAKRRobust" and not conditions_only
+            )
             if self.kernel.soft_penalty:
                 self.kernel.robust = False
             self.kernel.penalty_threshold = self.aakr_settings["penalty_threshold"]
             self.kernel.penalty_power = self.aakr_settings["penalty_power"]
-            self.kernel.max_penalty_fraction = self.aakr_settings["max_penalty_fraction"]
+            self.kernel.max_penalty_fraction = self.aakr_settings[
+                "max_penalty_fraction"
+            ]
             self.aakr_tuning_status = (
                 "fixed"
                 if self.aakr_settings["bandwidth"] == "fixed"
@@ -169,7 +191,9 @@ class KernelPredictor(NormalModel):
         c = self._numeric_features(self.memory_f)
         y = self.memory_y.to_numpy(float)
         m = self.kernel
-        residual = y - (m.lin.predict(c, np.empty((len(c), 0))) if m.lin is not None else 0.0)
+        residual = y - (
+            m.lin.predict(c, np.empty((len(c), 0))) if m.lin is not None else 0.0
+        )
         m.Mx = ((residual - m.xm) / m.xs).astype(np.float32)
         m.Mc = m._cond(c, np.empty((len(c), 0))).astype(np.float32)
         m.__dict__.pop("_full_factor_cache", None)
@@ -182,14 +206,20 @@ class KernelPredictor(NormalModel):
         if not hasattr(self, "aakr_settings"):
             return
         keep = self._memory_positions(features, targets)
-        self.memory_f, self.memory_y = features.iloc[keep].copy(), targets.iloc[keep].copy()
+        self.memory_f, self.memory_y = (
+            features.iloc[keep].copy(),
+            targets.iloc[keep].copy(),
+        )
         from .aakr_memory import times
 
         self.aakr_fit_end = max(self.aakr_fit_end, times(features).max())
         self._rebuild_memory()
 
     def tune_bandwidth(self, features, targets):
-        if hasattr(self, "aakr_settings") and self.aakr_settings["bandwidth"] != "fixed":
+        if (
+            hasattr(self, "aakr_settings")
+            and self.aakr_settings["bandwidth"] != "fixed"
+        ):
             from .aakr_runtime import tune
 
             tune(self, features, targets)
@@ -201,7 +231,13 @@ class KernelPredictor(NormalModel):
         return med, spread
 
     def _predict_core(
-        self, features, actual, med, spread, prediction_input=None, diagnostic_start=None
+        self,
+        features,
+        actual,
+        med,
+        spread,
+        prediction_input=None,
+        diagnostic_start=None,
     ):
         n = len(features)
         c = self._numeric_features(features)
@@ -220,8 +256,12 @@ class KernelPredictor(NormalModel):
                 if self.kernel.mode == "conditions_only"
                 else len(self.targets)
             )
-            chunk = max(1, min(32, 2000000 // max(1, len(self.kernel.Mx) * max(1, width))))
-            context_chunk = max(chunk, min(128, 1_000_000 // max(1, len(self.kernel.Mx))))
+            chunk = max(
+                1, min(32, 2000000 // max(1, len(self.kernel.Mx) * max(1, width)))
+            )
+            context_chunk = max(
+                chunk, min(128, 1_000_000 // max(1, len(self.kernel.Mx)))
+            )
             support = []
             y = self._query_values(actual)
             for start in range(0, n, context_chunk):
@@ -237,9 +277,13 @@ class KernelPredictor(NormalModel):
                 )
                 if getattr(self, "uses_local_spread", False):
                     spread[sl] = np.where(
-                        diagnostics["aakr_supported"].to_numpy()[:, None], spread[sl], np.nan
+                        diagnostics["aakr_supported"].to_numpy()[:, None],
+                        spread[sl],
+                        np.nan,
                     )
-                    diagnostics["aakr_local_scale_coverage"] = np.isfinite(spread[sl]).mean(axis=1)
+                    diagnostics["aakr_local_scale_coverage"] = np.isfinite(
+                        spread[sl]
+                    ).mean(axis=1)
                 support.append(diagnostics)
             self._aakr_query_support = (
                 pd.concat(support) if support else pd.DataFrame(index=features.index)

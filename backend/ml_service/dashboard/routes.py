@@ -48,6 +48,7 @@ def monitoring_router(runtime):
                 "timestamp": datetime.now().isoformat(),
                 "source": "hourly",
                 "boilers": len(runtime.fleet.boilers),
+                "mlRecompute": runtime.settings.recompute,
             }
         try:
             boiler = runtime.check_selection(tpp_id, ka_id)
@@ -188,7 +189,7 @@ def monitoring_router(runtime):
         def history_window():
             paused = paused_health_hours(runtime.presenter.repairs, boiler, hours)
             saved = {}
-            if store.enabled:
+            if store.enabled and not runtime.settings.recompute:
                 try:
                     saved = saved_health(store, boiler.key, moment, settings, source)
                 except DatabaseUnavailable:

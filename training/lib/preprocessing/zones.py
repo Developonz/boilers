@@ -151,6 +151,15 @@ def training_view(context, policy, step):
     blocked = zones.ge(1 if policy["exclude_yellow"] else 2)
     selected = blocked.any(axis=1)
     view = dict(context)
+    if policy.get("rule_screen"):
+        # Exclusions apply only to training and its calibration, never to the scored timeline.
+        rejected = context["rule_rejected"].reindex(selected.index)
+        if rejected.isna().any():
+            raise ValueError("Missing diagnostic admission mask")
+        view["eligible"] = context["eligible"] & ~rejected
+        blocked = blocked.reindex(columns=list(context["roles"]), fill_value=False)
+        blocked.loc[rejected] = True
+        selected = selected | rejected
     if policy["branch"] == "sensor":
         # Admission coverage describes telemetry availability before deliberate masking.
         view["observed_cleaned"] = context["cleaned"]

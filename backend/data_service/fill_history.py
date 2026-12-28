@@ -6,15 +6,22 @@ from dataclasses import replace
 
 import pandas as pd
 import psycopg
-
-from data_service.warehouse import (
-    HOUR, OpcWarehouse, WarehouseSettings, gap_lock, logger, match_channels,
-    repair_history, source_groups, warehouse_sensors,
-)
 from shared.storage.database import DatabaseSettings, PostgresStore
 
+from data_service.warehouse import (
+    HOUR,
+    OpcWarehouse,
+    WarehouseSettings,
+    gap_lock,
+    logger,
+    match_channels,
+    repair_history,
+    source_groups,
+    warehouse_sensors,
+)
 
-def fill_history(store, settings, first, until):
+
+def fill_history(store, settings, first, until, *, refresh=False):
     """Process dashboard hour labels [first, until), leaving both scheduler cursors alone."""
     first, until = (pd.Timestamp(store.timestamp(t)) for t in (first, until))
     if any(pd.isna(t) or t != t.floor("h") for t in (first, until)) or first >= until:
@@ -40,11 +47,11 @@ def fill_history(store, settings, first, until):
             failures += len(group.keys() - assigned.keys())
             left = first
             while left < until:
-                end = min(left + settings.batch_hours * HOUR, until) - HOUR
+                end = min(left + settings.repair_hours * HOUR, until) - HOUR
                 try:
                     total += repair_history(
                         local, source, scope, assigned, end, store, settings, stop, set(),
-                        window=(first, left - HOUR, end, until - HOUR),
+                        window=(first, left - HOUR, end, until - HOUR), refresh=refresh,
                     )
                 except (psycopg.Error, ValueError, OSError) as exc:
                     local.rollback()
@@ -52,7 +59,7 @@ def fill_history(store, settings, first, until):
                     logger.error("КХД: ошибка дозагрузки %s — %s, источник %s, %s", left, end, scope, exc)
                     break
                 left = end + HOUR
-    logger.info("КХД: дозагрузка завершена, добавлено значений %d, ошибок %d", total, failures)
+    logger.info("КХД: дозагрузка завершена, записано значений %d, ошибок %d", total, failures)
     if failures:
         raise RuntimeError("Дозагрузка выполнена частично. После устранения ошибок повторите команду")
     return total
@@ -62,7 +69,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--from", dest="first", help="Первый час дашборда, по умолчанию KHD_GAP_REPAIR_FROM")
     parser.add_argument("--until", required=True, help="Исключающая правая граница по времени дашборда")
+    parser.add_argument("--refresh", action="store_true",
+                        help="Также исправить уже записанные значения в явно заданном диапазоне")
     args = parser.parse_args()
+    if args.refresh and not args.first:
+        parser.error("Для --refresh явно укажите --from и --until")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     store = PostgresStore(replace(DatabaseSettings.from_env(), manage_schema=False))
     try:
@@ -70,7 +81,7 @@ def main():
         first = args.first or settings.gap_from
         if first is None:
             parser.error("Укажите --from или KHD_GAP_REPAIR_FROM")
-        fill_history(store, settings, first, args.until)
+        fill_history(store, settings, first, args.until, refresh=args.refresh)
     finally:
         store.close()
 

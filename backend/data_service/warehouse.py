@@ -26,6 +26,7 @@ from shared.telemetry.importer import publish_telemetry_revision
 from shared.telemetry.repair_states import _unit
 
 from data_service.opc_hourly import STATUS_GOOD, hourly_values
+from data_service.warehouse_history import read_history
 
 logger = logging.getLogger("uvicorn.error.warehouse")
 HOUR = pd.Timedelta(hours=1)
@@ -86,6 +87,15 @@ class WarehouseSettings:
     seed_cache: dict = field(default_factory=dict, repr=False, compare=False)
     group_pause: dict = field(default_factory=dict, repr=False, compare=False)
 
+    compact_gaps: bool = False
+    gap_hours: int | None = None
+
+    @property
+    def repair_hours(self):
+        if self.compact_gaps:
+            return min(self.gap_hours or self.batch_hours, self.bulk_hours)
+        return self.batch_hours
+
     @classmethod
     def from_env(cls, dashboard_timezone):
         def bounded(key, default, minimum, maximum):
@@ -129,6 +139,8 @@ class WarehouseSettings:
             bulk_hours=bounded("BULK_HOURS", 168, 1, 168),
             group_read=_enabled("KHD_GROUP_READ_ENABLED", "true"),
             repair_gaps=_enabled("KHD_GAP_REPAIR_ENABLED"),
+            compact_gaps=_enabled("KHD_GAP_COMPACT", "true"),
+            gap_hours=bounded("GAP_BATCH_HOURS", batch_hours, 1, 168),
             gap_from=gap_from or None,
             discrete_table=os.getenv("KHD_DISCRETE_TABLE", "").strip(),
         )
@@ -731,7 +743,7 @@ def gap_window(conn, boiler, through, settings):
     if cursor and first <= cursor["next_hour"] <= min(cursor["pass_end"], last):
         left = pd.Timestamp(cursor["next_hour"])
         limit = min(last, pd.Timestamp(cursor["pass_end"]))
-    end = min(limit, left + (settings.batch_hours - 1) * HOUR)
+    end = min(limit, left + (settings.repair_hours - 1) * HOUR)
     return first, left - HOUR, end, limit
 
 
@@ -752,24 +764,56 @@ def plan_gap(conn, boiler, sensors, through, settings, *, window=None):
         logger.info("КХД: котёл %s, проверка пропусков отложена, нет интервала от %s до %s",
                     boiler, settings.gap_from or "первого локального часа", through - settings.overlap * HOUR)
         return
-    first, begin, end, limit = window
+    first, begin, end, _limit = window
     # A new pass must see late readings even before the first requested hour.
     # Isolate historical seeds from the live import and from other boilers.
     if begin + HOUR == first:
         settings.gap_seeds.pop(boiler, None)
-    # Read only the keys. A missing hour marker also needs repair, even if rows exist.
+    # Fetch keys only for incomplete channels. A complete week needs no remote read.
+    hours = pd.date_range(begin + HOUR, end, freq="h")
+    ids = [s["id"] for s in sensors.values()]
+    counts = conn.execute("""
+        SELECT m.sensor_id, count(*) AS n FROM sensor_measurements m
+        JOIN telemetry_hours h ON h.boiler_id=%s AND h.timestamp=m.timestamp
+        WHERE m.sensor_id=ANY(%s::bigint[]) AND m.timestamp>%s AND m.timestamp<=%s
+        GROUP BY m.sensor_id
+    """, (boiler, ids, begin, end)).fetchall()
+    complete = {r["sensor_id"] for r in counts if r["n"] == len(hours)}
+    missing = {code: s for code, s in sensors.items() if s["id"] not in complete}
+    if not missing:
+        conn.commit()
+        return GapTask(boiler, window, set(), set(hours), {})
+    partial = [r["sensor_id"] for r in counts if r["sensor_id"] not in complete]
     present = conn.execute("""
         SELECT m.sensor_id, m.timestamp FROM sensor_measurements m
         JOIN telemetry_hours h ON h.boiler_id=%s AND h.timestamp=m.timestamp
         WHERE m.sensor_id=ANY(%s::bigint[]) AND m.timestamp>%s AND m.timestamp<=%s
-    """, (boiler, [s["id"] for s in sensors.values()], begin, end)).fetchall()
+    """, (boiler, partial, begin, end)).fetchall() if partial else []
     conn.commit()
     existing = {(r["sensor_id"], r["timestamp"]) for r in present}
-    active = {at for _, at in existing}
-    hours = pd.date_range(begin + HOUR, end, freq="h")
-    missing = {code: s for code, s in sensors.items()
-               if any((s["id"], at) not in existing for at in hours)}
+    active = set(hours) if complete else {at for _, at in existing}
     return GapTask(boiler, window, existing, active, missing)
+
+
+def gap_report(conn, task, count, *, refresh=False):
+    _, begin, end, limit = task.window
+    ids = [s["id"] for s in task.missing.values()]
+    remaining = empty = 0
+    if ids:
+        result = conn.execute("""
+            SELECT count(*) AS total, count(DISTINCT m.timestamp) AS hours
+            FROM sensor_measurements m
+            JOIN telemetry_hours h ON h.boiler_id=%s AND h.timestamp=m.timestamp
+            WHERE m.sensor_id=ANY(%s::bigint[]) AND m.timestamp>%s AND m.timestamp<=%s
+        """, (task.boiler, ids, begin, end)).fetchone()
+        size = (end - begin) // HOUR
+        remaining = size * len(ids) - result["total"]
+        if len(task.active) < size:
+            empty = size - result["hours"]
+        conn.commit()
+    logger.info("КХД: котёл %s, проверка пропусков до %s, %s %d, осталось %d значений, "
+                "полностью пустых часов %d, проход до %s", task.boiler, end,
+                "изменено" if refresh else "добавлено", count, remaining, empty, limit)
 
 
 def finish_gap(conn, task, rows):
@@ -782,8 +826,7 @@ def finish_gap(conn, task, rows):
             VALUES (%s,%s,%s,%s) ON CONFLICT (boiler_id) DO UPDATE SET
             first_hour=EXCLUDED.first_hour, next_hour=EXCLUDED.next_hour, pass_end=EXCLUDED.pass_end
         """, (boiler, first, end + HOUR, limit))
-    logger.info("КХД: котёл %s, проверка пропусков до %s, добавлено %d, проход до %s",
-                boiler, end, count, limit)
+    gap_report(conn, task, count)
 
 
 def read_gap(source, task, settings, stop):
@@ -853,7 +896,9 @@ def gap_lock(conn, *, wait=False):
 
 
 def repair_history(conn, source, scope, assigned, through, store, settings, stop, checked,
-                   *, window=None, completed=None):
+                   *, window=None, completed=None, refresh=False):
+    if refresh and window is None:
+        raise ValueError("Обновлять записанные часы можно только за явный период")
     groups = {}
     added = 0
     for boiler, matching in assigned.items():
@@ -868,19 +913,26 @@ def repair_history(conn, source, scope, assigned, through, store, settings, stop
                 limit = min(through, watermark)
                 logger.info("КХД: котёл %s, проверка пропусков, местная граница %s, цель %s",
                             boiler, watermark, through)
-            task = plan_gap(conn, boiler, matching, limit, settings, window=window)
+            if refresh:
+                # Require a raw sample on this boiler before replacing any hour.
+                task = GapTask(boiler, window, set(), set(), matching)
+            else:
+                task = plan_gap(conn, boiler, matching, limit, settings, window=window)
             if task is None:
                 checked.add(boiler)
                 if completed is not None:
                     completed.add(boiler)
                 continue
             _, begin, end, _ = task.window
-            logger.info("КХД: котёл %s, проверка пропусков %s — %s, пустых часов %d, каналов с пропусками %d",
-                        boiler, begin + HOUR, end, (end - begin) // HOUR - len(task.active), len(task.missing))
+            if refresh:
+                logger.info("КХД: котёл %s, обновление истории %s — %s", boiler, begin + HOUR, end)
+            else:
+                logger.info("КХД: котёл %s, проверка пропусков %s — %s, пустых часов %d, каналов с пропусками %d",
+                            boiler, begin + HOUR, end, (end - begin) // HOUR - len(task.active), len(task.missing))
             if settings.group_read and task.missing and end - begin <= settings.bulk_hours * HOUR:
                 key = pair_key(scope, source, matching)
             else:
-                key = (scope, ("single", boiler))
+                key = (pair_key(scope, source, matching)[0], ("single", boiler))
             groups.setdefault((key, begin, end), []).append(task)
         except Exception:
             conn.rollback()
@@ -891,7 +943,15 @@ def repair_history(conn, source, scope, assigned, through, store, settings, stop
         if stop.is_set():
             return
         results = {}
-        if len(tasks) > 1:
+        if settings.compact_gaps is True and tasks[0].missing:
+            try:
+                results = read_history(copy(source), key, tasks, settings, stop)
+            except (psycopg.Error, ValueError, OSError):
+                if window is not None:
+                    raise
+                logger.exception("КХД: ошибка чтения пропусков, курсор проверки сохранён")
+                continue
+        elif len(tasks) > 1:
             try:
                 results = read_gap_pair(source, key, tasks, settings, stop)
             except (psycopg.Error, sqlite3.Error, ValueError, OSError):
@@ -910,11 +970,9 @@ def repair_history(conn, source, scope, assigned, through, store, settings, stop
                     if completed is not None and end >= task.window[3]:
                         completed.add(task.boiler)
                 else:
-                    count = insert_missing(conn, task.boiler, rows) if rows else 0
+                    count = insert_missing(conn, task.boiler, rows, refresh=refresh) if rows else 0
                     added += count
-                    remaining = ((end - begin) // HOUR) * len(assigned[task.boiler]) - len(task.existing) - count
-                    logger.info("КХД: котёл %s, добавлено %d, осталось пропусков в пакете %d",
-                                task.boiler, count, remaining)
+                    gap_report(conn, task, count, refresh=refresh)
                 checked.add(task.boiler)
             except Exception:
                 conn.rollback()
@@ -924,26 +982,33 @@ def repair_history(conn, source, scope, assigned, through, store, settings, stop
     return added
 
 
-def insert_missing(conn, boiler, rows):
-    """Add recovered readings without replacing existing values or moving the checkpoint."""
+def insert_missing(conn, boiler, rows, *, refresh=False):
+    """Keep existing readings unless an explicit manual refresh was requested."""
+    conflict = sql.SQL("DO NOTHING")
+    if refresh:
+        conflict = sql.SQL("""
+            DO UPDATE SET value_numeric=excluded.value_numeric, value_text=excluded.value_text
+            WHERE (sensor_measurements.value_numeric,sensor_measurements.value_text)
+                IS DISTINCT FROM (excluded.value_numeric,excluded.value_text)
+        """)
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (lock_number("monitoring/import"),))
         conn.execute("""CREATE TEMP TABLE gap_values (LIKE sensor_measurements) ON COMMIT DROP""")
         with conn.cursor().copy("COPY gap_values FROM STDIN") as copy:
             for row in rows:
                 copy.write_row(row)
-        result = conn.execute("""
+        result = conn.execute(sql.SQL("""
             WITH hours AS (
                 INSERT INTO telemetry_hours(boiler_id,timestamp)
                 SELECT DISTINCT %s, timestamp FROM gap_values
                 ON CONFLICT DO NOTHING RETURNING timestamp
             ), added AS (
                 INSERT INTO sensor_measurements SELECT * FROM gap_values
-                ON CONFLICT DO NOTHING RETURNING timestamp
+                ON CONFLICT(sensor_id,timestamp) {} RETURNING timestamp
             )
             SELECT LEAST((SELECT min(timestamp) FROM hours), min(timestamp)) AS first_changed,
                    count(*) AS inserted FROM added
-        """, (boiler,)).fetchone()
+        """).format(conflict), (boiler,)).fetchone()
         if result["first_changed"] is not None:
             publish_telemetry_revision(conn, boiler, result["first_changed"], restored=True)
     return result["inserted"]
@@ -975,6 +1040,11 @@ def match_channels(source, group, scope):
                 raise ValueError(f"КХД: источник {scope}, неоднозначный Kod_ItemOPC {code}")
         sensor = entries[0]
         assigned.setdefault(sensor["boiler_id"], {})[code] = sensor
+    for boiler, channels in assigned.items():
+        unmatched = {s["kod_itemopc"] for s in group[boiler]} - channels.keys()
+        if unmatched:
+            logger.warning("КХД: котёл %s, вне сопоставления %d OPC, первые %s",
+                           boiler, len(unmatched), sorted(unmatched)[:5])
     for boiler in group.keys() - assigned.keys():
         logger.warning("КХД: источник %s, котёл %s без совпавших OPC-кодов", scope, boiler)
     return assigned

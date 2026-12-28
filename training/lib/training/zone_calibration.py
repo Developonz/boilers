@@ -28,6 +28,8 @@ def held_out(context, state, cfg):
     block = index.as_unit("ns").asi8 // pd.Timedelta(hours=hp["block_hours"]).value
     scheduled = block % hp["calibration_every"] == hp["calibration_every"] - 1
     valid = healthy(context, state["cutoff"], cfg)
+    if cfg["zone_policy"].get("rule_screen"):
+        valid &= ~context["rule_rejected"]
     allowed = index.isin(reserved)
     if cfg["zone_policy"]["branch"] == "hour":
         excluded = (
@@ -131,7 +133,7 @@ def calibrated_month(runner, cutoff, token, state_token):
     cfg = runner.cfg
     policy = dict(cfg["zone_policy"])
     options = policy.pop("calibration")
-    base_root = Path(cfg["output"]).parent / policy["branch"]
+    base_root = Path(cfg["output"]).parent / policy.get("base_branch",policy["branch"])
     source_cfg = {**cfg, "zone_policy": policy, "output": str(base_root)}
     base_token, _ = signatures(runner.selected, cutoff, source_cfg, runner.spec)
     folder = base_root / "experiments" / runner.name

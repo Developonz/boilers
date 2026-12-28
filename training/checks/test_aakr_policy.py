@@ -267,10 +267,13 @@ class AAKRPolicyTests(unittest.TestCase):
             )
             registry = pd.read_csv(Path(cfg["output"]) / "models.csv")
             for directory in registry.model_dir:
-                table = pd.read_csv(Path(directory) / "aakr_bandwidth.csv")
+                from lib.reporting.conditions import diagnostics_for_model
+
+                audit = diagnostics_for_model(directory)
+                table = pd.read_csv(audit / "aakr_bandwidth.csv")
                 self.assertTrue(table.empty)
                 self.assertIn("coverage", table.columns)
-                metadata = json.loads((Path(directory) / "aakr.json").read_text(encoding="utf-8"))
+                metadata = json.loads((audit / "aakr.json").read_text(encoding="utf-8"))
                 self.assertEqual(
                     metadata["categorical_distance"]["metric"], "mean_original_feature_mismatch"
                 )

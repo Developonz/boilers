@@ -119,6 +119,7 @@ class DateNavigationTests(unittest.TestCase):
         queue._background_after = 0
         self.addCleanup(queue.close)
         runtime = SimpleNamespace(
+            settings=SimpleNamespace(recompute=False),
             check_selection=lambda *_: boiler,
             presenter=SimpleNamespace(
                 store=store, repairs=SimpleNamespace(lookup_many=lambda *_: {}),

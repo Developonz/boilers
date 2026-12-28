@@ -51,14 +51,15 @@ class DashboardRuntime:
         self.fleet_overview = FleetOverview(fleet, self.presenter)
         residents = HistoryResidents(settings.bulk_workers)
         self.snapshots = SnapshotService(
-            fleet, self.presenter, settings.database_catalog, settings.mapping_path, residents
+            fleet, self.presenter, settings.database_catalog, settings.mapping_path, residents,
+            recompute=settings.recompute,
         )
         residents.on_release = self.snapshots.forget_live_bundles
         self.calculations = DashboardCalculations(
             fleet,
             self.snapshots.dashboard_snapshot,
             revision=self.snapshots.cache.revision,
-            restore=self.snapshots.restore_dashboard_snapshot,
+            restore=None if settings.recompute else self.snapshots.restore_dashboard_snapshot,
             resolve_hour=resolve_queue_hour,
         )
         self.history = HistoricalBatch(
@@ -75,7 +76,7 @@ class DashboardRuntime:
             fleet,
             self.calculations.automatic_hour,
             operating_state=self.repair_at,
-            backlog=HistoricalHours(store, repairs) if settings.database_catalog else None,
+            backlog=HistoricalHours(store, repairs) if settings.database_catalog and not settings.recompute else None,
             recipe=self.snapshots.backfill_recipe,
             calculate_batch=self.calculate_history_block if settings.bulk_history else None,
             can_schedule=self.calculations.queue.has_background_slot,
@@ -112,7 +113,7 @@ class DashboardRuntime:
         equipment = EquipmentMapping(None if settings.database_catalog else settings.mapping_path)
         for boiler in fleet.boilers:
             for head in getattr(boiler.classifier, "heads", []):
-                head.persistence = ClassifierCache(store, boiler.key)
+                head.persistence = None if settings.recompute else ClassifierCache(store, boiler.key)
         return cls(settings, store, fleet, repairs, persistence, equipment)
 
     def repair_at(self, boiler, at):
@@ -136,7 +137,12 @@ class DashboardRuntime:
 
     @asynccontextmanager
     async def inference_lifespan(self, importer=None):
-        self.worker.start()
+        if self.settings.recompute:
+            logging.getLogger("uvicorn.error").info(
+                "ML_RECOMPUTE=true. Расчёт по запросу без сохранённых оценок и фонового пересчёта"
+            )
+        else:
+            self.worker.start()
         try:
             if importer is not None:
                 importer.start()
